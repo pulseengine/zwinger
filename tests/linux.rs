@@ -974,7 +974,7 @@ exit 0"#;
 #[test]
 fn the_runner_profile_decides_unix_sockets_as_its_header_says() {
     // The profile leaves unix_sockets confined. Pin both sides of what its header promises:
-    // as written, binding and connecting a UNIX socket in _tmp fails with EACCES (seccomp refuses
+    // as written, binding and connecting a UNIX socket in a write tree fails with EACCES (seccomp refuses
     // socket(AF_UNIX) below Landlock ABI 9; from ABI 9 Landlock refuses the connect in a write
     // tree); with unix_sockets: unfiltered added, it works. The test binary's directory is added
     // to read so the probe can run.
@@ -990,11 +990,14 @@ fn the_runner_profile_decides_unix_sockets_as_its_header_says() {
     let run = |profile_text: &str, sock: &str| {
         let profile = tree.0.join("etc/runner-unix.yaml");
         std::fs::write(&profile, profile_text).unwrap();
-        let _ = std::fs::remove_file(home.join("_tmp").join(sock));
+        // A short path under /tmp (a write grant of the profile): a UNIX socket address is limited
+        // to 108 bytes, and the runner tree can sit deep under a CI work directory.
+        let sock_path = PathBuf::from(format!("/tmp/zws-{}-{sock}", std::process::id()));
+        let _ = std::fs::remove_file(&sock_path);
         Command::new(ZWINGER)
             .env("ZWINGER_EVENTS_DIR", "")
             .env("ZWINGER_PROBE", "unix_selfconnect")
-            .env("ZWINGER_PROBE_ARG", home.join("_tmp").join(sock))
+            .env("ZWINGER_PROBE_ARG", &sock_path)
             .arg("run")
             .arg(&profile)
             .arg("--")
