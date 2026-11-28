@@ -307,6 +307,17 @@ fn probe_entry() {
                         .unwrap_or_else(|e| e.raw_os_error().unwrap_or(1)),
                 )
             }
+            // Bind a UNIX socket at the path and connect to it, as a .NET runtime does for its
+            // own IPC in TMPDIR.
+            "unix_selfconnect" => {
+                let p = std::path::Path::new(&arg);
+                let r = std::os::unix::net::UnixListener::bind(p)
+                    .and_then(|_l| std::os::unix::net::UnixStream::connect(p).map(|_| ()));
+                std::process::exit(
+                    r.map(|_| 0)
+                        .unwrap_or_else(|e| e.raw_os_error().unwrap_or(1)),
+                )
+            }
             "unix_connect" => {
                 let r = std::os::unix::net::UnixStream::connect(&arg);
                 std::process::exit(
@@ -954,6 +965,66 @@ exit 0"#;
     assert_eq!(
         o.status.code(),
         Some(3),
+        "{}",
+        String::from_utf8_lossy(&o.stderr)
+    );
+}
+
+// rivet: verifies REQ-ZW-046
+#[test]
+fn a_runner_can_use_unix_sockets_in_its_temp_directory() {
+    // The second canary stopped after "Connected to GitHub": below Landlock ABI 9 a profile
+    // with unix_sockets: confined refuses socket(AF_UNIX), and the .NET runner needs UNIX sockets
+    // for its own IPC. Bind and connect in _tmp under the rendered profile; the test binary's
+    // directory is added to read so the probe can run.
+    let template = include_str!("../profiles/github-runner.yaml");
+    let (tree, home) = runner_tree();
+    let exe = std::env::current_exe().unwrap();
+    let exe_dir = exe.parent().unwrap();
+    let text = template.replace("{{home}}", s(&home)).replacen(
+        "\nread:\n",
+        &format!("\nread:\n  - {:?}\n", s(exe_dir)),
+        1,
+    );
+    let run = |profile_text: &str, sock: &str| {
+        let profile = tree.0.join("etc/runner-unix.yaml");
+        std::fs::write(&profile, profile_text).unwrap();
+        let _ = std::fs::remove_file(home.join("_tmp").join(sock));
+        Command::new(ZWINGER)
+            .env("ZWINGER_EVENTS_DIR", "")
+            .env("ZWINGER_PROBE", "unix_selfconnect")
+            .env("ZWINGER_PROBE_ARG", home.join("_tmp").join(sock))
+            .arg("run")
+            .arg(&profile)
+            .arg("--")
+            .args([
+                s(&exe),
+                "--exact",
+                "probe_entry",
+                "--test-threads=1",
+                "--nocapture",
+            ])
+            .output()
+            .unwrap()
+    };
+    let o = run(&text, "s1");
+    assert_eq!(
+        o.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&o.stderr)
+    );
+    // Control: without unix_sockets: unfiltered the same bind-and-connect fails (refused outright
+    // below ABI 9, connect refused in a write tree from ABI 9 on).
+    let without = text.replace("  unix_sockets: unfiltered\n", "");
+    assert_ne!(
+        without, text,
+        "the template's unix_sockets line moved; update this control"
+    );
+    let o = run(&without, "s2");
+    assert_ne!(
+        o.status.code(),
+        Some(0),
         "{}",
         String::from_utf8_lossy(&o.stderr)
     );

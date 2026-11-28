@@ -1304,7 +1304,9 @@ artifacts:
       run-helper.sh before zwinger (ExecStartPre, unconfined) and runs run-helper.sh under
       zwinger, with a start limit so a profile gap fails the unit, and ZWINGER_EVENTS_DIR outside
       every write grant. A mount-namespace view showing only the runner's own home is the
-      target (#61); list is the interim, and whether to deploy it is the owner's decision.
+      target (#61); list is the interim, and whether to deploy it is the owner's decision. The profile also sets unix_sockets:
+      unfiltered: the runner's .NET runtime uses UNIX sockets for its own IPC, which a confined
+      setting refuses below Landlock ABI 9 (the second canary, 2026-11-28).
     rationale: >
       Landlock has no non-recursive listing right and / is an ancestor of every root, so a
       listing grant on the ancestors is a listing grant on everything the runner user may list.

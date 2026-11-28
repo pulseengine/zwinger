@@ -52,6 +52,10 @@
 #   wherever the runner user may traverse, as before;
 # - the network (mode: unfiltered): sccache and Bazel use loopback ports and Landlock filters
 #   by port, not address, so any port rule that admits them admits remote ones too;
+# - UNIX socket connections (unix_sockets: unfiltered): the runner's own IPC needs them, so a
+#   job can connect to any UNIX socket the runner user can reach (its systemd user bus, an
+#   ssh-agent, docker.sock when the user is in that group). Keep those out of the runner
+#   user's reach;
 # - the runner's own .runner and .credentials: Runner.Listener reads them, and every job
 #   inherits the Listener's confinement;
 # - at ABI 4 (Linux 6.8): device ioctls (ABI 5) and signals to the runner's own processes
@@ -112,3 +116,7 @@ write_if_present:
 
 network:
   mode: unfiltered
+  # The runner's .NET runtime uses UNIX sockets for its own IPC. Below Landlock ABI 9 a confined
+  # setting refuses socket(AF_UNIX) outright, and from ABI 9 it refuses connecting inside the
+  # write trees, where the runtime puts its sockets. See "What it does not confine" above.
+  unix_sockets: unfiltered
