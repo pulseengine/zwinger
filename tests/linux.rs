@@ -972,11 +972,12 @@ exit 0"#;
 
 // rivet: verifies REQ-ZW-046
 #[test]
-fn a_runner_can_use_unix_sockets_in_its_temp_directory() {
-    // The second canary stopped after "Connected to GitHub": below Landlock ABI 9 a profile
-    // with unix_sockets: confined refuses socket(AF_UNIX), and the .NET runner needs UNIX sockets
-    // for its own IPC. Bind and connect in _tmp under the rendered profile; the test binary's
-    // directory is added to read so the probe can run.
+fn the_runner_profile_decides_unix_sockets_as_its_header_says() {
+    // The profile leaves unix_sockets confined. Pin both sides of what its header promises:
+    // as written, binding and connecting a UNIX socket in _tmp fails with EACCES (seccomp refuses
+    // socket(AF_UNIX) below Landlock ABI 9; from ABI 9 Landlock refuses the connect in a write
+    // tree); with unix_sockets: unfiltered added, it works. The test binary's directory is added
+    // to read so the probe can run.
     let template = include_str!("../profiles/github-runner.yaml");
     let (tree, home) = runner_tree();
     let exe = std::env::current_exe().unwrap();
@@ -1007,22 +1008,29 @@ fn a_runner_can_use_unix_sockets_in_its_temp_directory() {
             .output()
             .unwrap()
     };
+    assert!(
+        !text.contains("\n  unix_sockets:"),
+        "the profile now sets unix_sockets; update this test and its header"
+    );
     let o = run(&text, "s1");
     assert_eq!(
         o.status.code(),
-        Some(0),
+        Some(libc::EACCES),
         "{}",
         String::from_utf8_lossy(&o.stderr)
     );
-    // Control: without unix_sockets: unfiltered the same bind-and-connect fails (refused outright
-    // below ABI 9, connect refused in a write tree from ABI 9 on).
-    let without = text.replace("  unix_sockets: unfiltered\n", "");
-    assert_ne!(
-        without, text,
-        "the template's unix_sockets line moved; update this control"
+    // The opt-in the header names.
+    let with = text.replacen(
+        "network:\n  mode: unfiltered\n",
+        "network:\n  mode: unfiltered\n  unix_sockets: unfiltered\n",
+        1,
     );
-    let o = run(&without, "s2");
     assert_ne!(
+        with, text,
+        "the template's network section moved; update this test"
+    );
+    let o = run(&with, "s2");
+    assert_eq!(
         o.status.code(),
         Some(0),
         "{}",

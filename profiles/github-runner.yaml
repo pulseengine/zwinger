@@ -36,6 +36,13 @@
 # cannot replace bin/Runner.Worker or run.sh for later jobs. That requires the runner to be
 # configured with --disableupdate and updated by redeploy.
 #
+# UNIX sockets stay confined (the default). Below Landlock ABI 9 that refuses socket(AF_UNIX)
+# with EACCES; from ABI 9 it allows connecting only in the per-session socket directory and
+# unix_socket_dirs. The runner starts without them (its runtime tolerates the refusal), but jobs
+# that need them fail: docker, an ssh-agent, D-Bus, some test harnesses. Adding
+# `unix_sockets: unfiltered` under network allows them, and then a job can connect to any UNIX
+# socket the runner user can reach; that is a deployment's explicit choice, not this profile's.
+#
 # What it does not confine:
 # - directory names: the runner checks that it can list its root and every directory above it,
 #   and Landlock's listing right covers a directory and everything beneath it, so `list: ["/"]`
@@ -52,10 +59,6 @@
 #   wherever the runner user may traverse, as before;
 # - the network (mode: unfiltered): sccache and Bazel use loopback ports and Landlock filters
 #   by port, not address, so any port rule that admits them admits remote ones too;
-# - UNIX socket connections (unix_sockets: unfiltered): the runner's own IPC needs them, so a
-#   job can connect to any UNIX socket the runner user can reach (its systemd user bus, an
-#   ssh-agent, docker.sock when the user is in that group). Keep those out of the runner
-#   user's reach;
 # - the runner's own .runner and .credentials: Runner.Listener reads them, and every job
 #   inherits the Listener's confinement;
 # - at ABI 4 (Linux 6.8): device ioctls (ABI 5) and signals to the runner's own processes
@@ -116,7 +119,3 @@ write_if_present:
 
 network:
   mode: unfiltered
-  # The runner's .NET runtime uses UNIX sockets for its own IPC. Below Landlock ABI 9 a confined
-  # setting refuses socket(AF_UNIX) outright, and from ABI 9 it refuses connecting inside the
-  # write trees, where the runtime puts its sockets. See "What it does not confine" above.
-  unix_sockets: unfiltered
