@@ -36,6 +36,13 @@
 # cannot replace bin/Runner.Worker or run.sh for later jobs. That requires the runner to be
 # configured with --disableupdate and updated by redeploy.
 #
+# UNIX sockets stay confined (the default). Below Landlock ABI 9 that refuses socket(AF_UNIX)
+# with EACCES; from ABI 9 it allows connecting only in the per-session socket directory and
+# unix_socket_dirs. The runner starts without them (its runtime tolerates the refusal), but jobs
+# that need them fail: docker, an ssh-agent, D-Bus, some test harnesses. Adding
+# `unix_sockets: unfiltered` under network allows them, and then a job can connect to any UNIX
+# socket the runner user can reach; that is a deployment's explicit choice, not this profile's.
+#
 # What it does not confine:
 # - directory names: the runner checks that it can list its root and every directory above it,
 #   and Landlock's listing right covers a directory and everything beneath it, so `list: ["/"]`

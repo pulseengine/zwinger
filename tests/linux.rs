@@ -307,6 +307,17 @@ fn probe_entry() {
                         .unwrap_or_else(|e| e.raw_os_error().unwrap_or(1)),
                 )
             }
+            // Bind a UNIX socket at the path and connect to it, as a .NET runtime does for its
+            // own IPC in TMPDIR.
+            "unix_selfconnect" => {
+                let p = std::path::Path::new(&arg);
+                let r = std::os::unix::net::UnixListener::bind(p)
+                    .and_then(|_l| std::os::unix::net::UnixStream::connect(p).map(|_| ()));
+                std::process::exit(
+                    r.map(|_| 0)
+                        .unwrap_or_else(|e| e.raw_os_error().unwrap_or(1)),
+                )
+            }
             "unix_connect" => {
                 let r = std::os::unix::net::UnixStream::connect(&arg);
                 std::process::exit(
@@ -954,6 +965,77 @@ exit 0"#;
     assert_eq!(
         o.status.code(),
         Some(3),
+        "{}",
+        String::from_utf8_lossy(&o.stderr)
+    );
+}
+
+// rivet: verifies REQ-ZW-046
+#[test]
+fn the_runner_profile_decides_unix_sockets_as_its_header_says() {
+    // The profile leaves unix_sockets confined. Pin both sides of what its header promises:
+    // as written, binding and connecting a UNIX socket in a write tree fails with EACCES (seccomp refuses
+    // socket(AF_UNIX) below Landlock ABI 9; from ABI 9 Landlock refuses the connect in a write
+    // tree); with unix_sockets: unfiltered added, it works. The test binary's directory is added
+    // to read so the probe can run.
+    let template = include_str!("../profiles/github-runner.yaml");
+    let (tree, home) = runner_tree();
+    let exe = std::env::current_exe().unwrap();
+    let exe_dir = exe.parent().unwrap();
+    let text = template.replace("{{home}}", s(&home)).replacen(
+        "\nread:\n",
+        &format!("\nread:\n  - {:?}\n", s(exe_dir)),
+        1,
+    );
+    let run = |profile_text: &str, sock: &str| {
+        let profile = tree.0.join("etc/runner-unix.yaml");
+        std::fs::write(&profile, profile_text).unwrap();
+        // A short path under /tmp (a write grant of the profile): a UNIX socket address is limited
+        // to 108 bytes, and the runner tree can sit deep under a CI work directory.
+        let sock_path = PathBuf::from(format!("/tmp/zws-{}-{sock}", std::process::id()));
+        let _ = std::fs::remove_file(&sock_path);
+        Command::new(ZWINGER)
+            .env("ZWINGER_EVENTS_DIR", "")
+            .env("ZWINGER_PROBE", "unix_selfconnect")
+            .env("ZWINGER_PROBE_ARG", &sock_path)
+            .arg("run")
+            .arg(&profile)
+            .arg("--")
+            .args([
+                s(&exe),
+                "--exact",
+                "probe_entry",
+                "--test-threads=1",
+                "--nocapture",
+            ])
+            .output()
+            .unwrap()
+    };
+    assert!(
+        !text.contains("\n  unix_sockets:"),
+        "the profile now sets unix_sockets; update this test and its header"
+    );
+    let o = run(&text, "s1");
+    assert_eq!(
+        o.status.code(),
+        Some(libc::EACCES),
+        "{}",
+        String::from_utf8_lossy(&o.stderr)
+    );
+    // The opt-in the header names.
+    let with = text.replacen(
+        "network:\n  mode: unfiltered\n",
+        "network:\n  mode: unfiltered\n  unix_sockets: unfiltered\n",
+        1,
+    );
+    assert_ne!(
+        with, text,
+        "the template's network section moved; update this test"
+    );
+    let o = run(&with, "s2");
+    assert_eq!(
+        o.status.code(),
+        Some(0),
         "{}",
         String::from_utf8_lossy(&o.stderr)
     );
