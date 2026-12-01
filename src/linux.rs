@@ -487,6 +487,11 @@ pub fn user_manager_unreachable(runtime_dir: &Path) -> Result<(), String> {
 
 /// Resolve the profile's paths and refuse anything Landlock cannot enforce as written.
 pub fn plan(p: &Profile) -> Result<Plan, String> {
+    plan_in(p, &user_runtime_dir())
+}
+
+/// [`plan`] with the user's runtime directory given, so the guard can be tested anywhere.
+fn plan_in(p: &Profile, runtime_dir: &Path) -> Result<Plan, String> {
     if !p.network.allow.is_empty() {
         return Err(format!(
             "network.allow lists {} host(s); Landlock filters ports, not hosts, and the Linux \
@@ -511,7 +516,7 @@ pub fn plan(p: &Profile) -> Result<Plan, String> {
         );
     }
     if p.network.unix_sockets == UnixSockets::Unfiltered {
-        user_manager_unreachable(&user_runtime_dir())?;
+        user_manager_unreachable(runtime_dir)?;
     }
     let mut skipped = Vec::new();
     let read = grants(p.reads(), &mut skipped)?;
@@ -1449,6 +1454,14 @@ mod tests {
             "{}",
             e.summary("r", &plan)
         );
+        // At ABI 9 the kernel could confine them, so the line names only the profile's choice.
+        let e = enforcement(9, &net(NetworkMode::None, UnixSockets::Unfiltered)).unwrap();
+        assert!(
+            e.summary("r", &plan)
+                .contains("unix sockets: unrestricted (unix_sockets = unfiltered);"),
+            "{}",
+            e.summary("r", &plan)
+        );
     }
 
     // ---- plan(profile) ----
@@ -1924,6 +1937,26 @@ mod tests {
         assert!(
             user_manager_unreachable(&run).is_err(),
             "with the manager's socket present"
+        );
+        // plan applies the guard to unfiltered only: confined passes with the directory present,
+        // and unfiltered passes once it is gone.
+        let unfiltered = profile(&t, "network:\n  unix_sockets: unfiltered\n");
+        let e = plan_in(&unfiltered, &run).unwrap_err();
+        assert!(e.contains("systemd-run --user"), "{e}");
+        assert!(plan_in(&profile(&t, ""), &run).is_ok(), "confined");
+        std::fs::remove_dir_all(&run).unwrap();
+        assert!(plan_in(&unfiltered, &run).is_ok(), "no runtime directory");
+    }
+
+    // rivet: verifies REQ-ZW-047
+    #[test]
+    fn the_runtime_directory_is_named_by_the_users_uid() {
+        use std::os::unix::fs::MetadataExt;
+        let t = tree();
+        let mine = std::fs::metadata(&t.0).unwrap().uid();
+        assert_eq!(
+            user_runtime_dir(),
+            PathBuf::from(format!("/run/user/{mine}"))
         );
     }
 
