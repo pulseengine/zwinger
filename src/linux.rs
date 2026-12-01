@@ -136,10 +136,18 @@ impl Enforcement {
 
     /// The single startup line written to stderr (the journal, under systemd).
     pub fn summary(&self, name: &str, plan: &Plan) -> String {
+        // Name the kernel limit, so a log shows why UNIX sockets are refused or unrestricted.
         let unix = match (self.unix_sockets, self.resolve_unix) {
-            (false, _) => "refused",
-            (true, true) => "confined to socket directories",
-            (true, false) => "unfiltered",
+            (false, _) => format!(
+                "refused (path rules need Landlock ABI {UNIX_SOCKET_ABI}; this kernel: {})",
+                self.abi
+            ),
+            (true, true) => "confined to socket directories".to_string(),
+            (true, false) if self.abi < UNIX_SOCKET_ABI => format!(
+                "unrestricted (unix_sockets = unfiltered; Landlock ABI {})",
+                self.abi
+            ),
+            (true, false) => "unrestricted (unix_sockets = unfiltered)".to_string(),
         };
         let network = match self.network {
             NetworkMode::None => "none",
@@ -449,6 +457,34 @@ pub fn check_carve_outs(
     }))
 }
 
+/// `/run/user/<uid>` of the user running zwinger, the uid read from `/proc/self` (no environment).
+pub fn user_runtime_dir() -> PathBuf {
+    use std::os::unix::fs::MetadataExt;
+    let uid = std::fs::metadata("/proc/self")
+        .map(|m| m.uid())
+        .unwrap_or(u32::MAX);
+    PathBuf::from(format!("/run/user/{uid}"))
+}
+
+/// `unix_sockets: unfiltered` lets the session connect to any UNIX socket its user can reach.
+/// If that user has a systemd manager, its sockets would let the session start a process
+/// outside the sandbox (`systemd-run --user`), so the profile is refused there (SC-ZW-23).
+pub fn user_manager_unreachable(runtime_dir: &Path) -> Result<(), String> {
+    for s in ["systemd/private", "bus"] {
+        let p = runtime_dir.join(s);
+        if std::fs::symlink_metadata(&p).is_ok() {
+            return Err(format!(
+                "network.unix_sockets: unfiltered would let the session reach {}, the user's \
+                 systemd manager, which starts processes outside the sandbox (systemd-run --user); \
+                 refusing. Keep unix_sockets confined, or run as a user without a manager \
+                 (no lingering, no session)",
+                p.display()
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Resolve the profile's paths and refuse anything Landlock cannot enforce as written.
 pub fn plan(p: &Profile) -> Result<Plan, String> {
     if !p.network.allow.is_empty() {
@@ -473,6 +509,9 @@ pub fn plan(p: &Profile) -> Result<Plan, String> {
              yet (zwinger#14); remove it, or use mode = \"unfiltered\" and say so"
                 .into(),
         );
+    }
+    if p.network.unix_sockets == UnixSockets::Unfiltered {
+        user_manager_unreachable(&user_runtime_dir())?;
     }
     let mut skipped = Vec::new();
     let read = grants(p.reads(), &mut skipped)?;
@@ -1379,8 +1418,8 @@ mod tests {
         assert_eq!(
             e.summary("runner19", &plan),
             "zwinger: runner19 confined: landlock abi 4; 0 read, 0 write grants (absent, \
-             skipped: /opt/x); network: unfiltered; unix sockets: refused; denial audit log: off \
-             (abi 7); not enforced: network (mode = unfiltered), device ioctls (abi 5), signal \
+             skipped: /opt/x); network: unfiltered; unix sockets: refused (path rules need Landlock ABI \
+             9; this kernel: 4); denial audit log: off (abi 7); not enforced: network (mode = unfiltered), device ioctls (abi 5), signal \
              scoping (abi 6)"
         );
         let plan = Plan {
@@ -1399,9 +1438,17 @@ mod tests {
         );
         let e = enforcement(10, &net(NetworkMode::None, UnixSockets::Unfiltered)).unwrap();
         assert!(e.summary("a", &plan).ends_with(
-            "unix sockets: unfiltered; denial audit log: on; not enforced: unix socket \
-             connections (unix_sockets = unfiltered)"
+            "unix sockets: unrestricted (unix_sockets = unfiltered); denial audit log: on; not \
+             enforced: unix socket connections (unix_sockets = unfiltered)"
         ));
+        let e = enforcement(4, &net(NetworkMode::Unfiltered, UnixSockets::Unfiltered)).unwrap();
+        assert!(
+            e.summary("r", &plan).contains(
+                "unix sockets: unrestricted (unix_sockets = unfiltered; Landlock ABI 4);"
+            ),
+            "{}",
+            e.summary("r", &plan)
+        );
     }
 
     // ---- plan(profile) ----
@@ -1857,6 +1904,28 @@ mod tests {
         ))
         .unwrap_err();
         assert!(e.contains("overlaps deny_read"), "{e}");
+    }
+
+    // rivet: verifies REQ-ZW-047
+    #[test]
+    fn unfiltered_unix_sockets_are_refused_where_a_user_manager_listens() {
+        let t = tree();
+        let run = t.0.join("run-user");
+        std::fs::create_dir_all(&run).unwrap();
+        assert!(
+            user_manager_unreachable(&run).is_ok(),
+            "no manager: allowed"
+        );
+        std::fs::create_dir_all(run.join("systemd")).unwrap();
+        std::fs::write(run.join("systemd/private"), "").unwrap();
+        let e = user_manager_unreachable(&run).unwrap_err();
+        assert!(e.contains("systemd-run --user"), "{e}");
+        std::fs::remove_file(run.join("systemd/private")).unwrap();
+        std::fs::write(run.join("bus"), "").unwrap();
+        assert!(
+            user_manager_unreachable(&run).is_err(),
+            "the user bus alone also refuses"
+        );
     }
 
     // rivet: verifies REQ-ZW-005

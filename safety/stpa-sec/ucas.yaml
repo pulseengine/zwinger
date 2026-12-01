@@ -678,3 +678,26 @@ artifacts:
         Tamper: the agent runs chmod 000 on operator files to block work, or chmod o+r on a secret
         to expose it to other users.
       attacker-type: insider
+
+  - id: SUCA-ZW-33
+    type: sec-uca
+    title: The agent connects to a UNIX socket of a service outside the session
+    status: approved
+    description: >
+      The agent connects to a UNIX socket that belongs to a service running outside the sandbox
+      and acts through it with that service's authority.
+    links:
+      - type: issued-by
+        target: CTRL-ZW-AGENT
+      - type: leads-to-sec-hazard
+        target: SH-ZW-4
+    fields:
+      uca-type: providing
+      context: >
+        Linux with unix_sockets unfiltered, or any kernel below Landlock ABI 9 where an
+        unfiltered setting is the only way to allow UNIX sockets at all.
+      adversarial-causation: >
+        Inject: injected instructions make the agent run systemd-run --user, docker run -v /:/host
+        or ssh-add -L against a reachable socket. Tamper: the agent uses the session bus or a
+        host service socket to change state outside its grants.
+      attacker-type: insider

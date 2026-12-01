@@ -76,7 +76,18 @@ jobs:
         run: cargo clippy --locked --all-targets -- -D warnings
 
       - name: Tests (unit, CLI, end-to-end confinement)
-        run: cargo test --locked --no-fail-fast
+        run: rm -rf target/tmp/skipped && cargo test --locked --no-fail-fast
+
+      # A test that cannot run its checks on this kernel records why (tests/linux.rs skipped());
+      # each record becomes a notice and a summary line, so a skip is not read as a pass.
+      - name: Skipped tests
+        if: always()
+        run: |
+          shopt -s nullglob
+          for f in target/tmp/skipped/*; do
+            echo "::notice title=Test skipped on this kernel::$(cat "$f")"
+            echo "- skipped: $(cat "$f")" >> "$GITHUB_STEP_SUMMARY"
+          done
 
       - name: Confine a process and show the refusals
         run: |
