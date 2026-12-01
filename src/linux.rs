@@ -467,20 +467,20 @@ pub fn user_runtime_dir() -> PathBuf {
 }
 
 /// `unix_sockets: unfiltered` lets the session connect to any UNIX socket its user can reach.
-/// If that user has a systemd manager, its sockets would let the session start a process
-/// outside the sandbox (`systemd-run --user`), so the profile is refused there (SC-ZW-23).
+/// A user with a runtime directory has, or can have, a systemd manager whose sockets would let
+/// the session start a process outside the sandbox (`systemd-run --user`), so the profile is
+/// refused while that directory exists (SC-ZW-23). This is checked once, before confining: a
+/// manager that starts later (a login, or lingering enabled by an administrator) is not seen,
+/// and closing that needs a mount namespace that hides the directory (#61).
 pub fn user_manager_unreachable(runtime_dir: &Path) -> Result<(), String> {
-    for s in ["systemd/private", "bus"] {
-        let p = runtime_dir.join(s);
-        if std::fs::symlink_metadata(&p).is_ok() {
-            return Err(format!(
-                "network.unix_sockets: unfiltered would let the session reach {}, the user's \
-                 systemd manager, which starts processes outside the sandbox (systemd-run --user); \
-                 refusing. Keep unix_sockets confined, or run as a user without a manager \
-                 (no lingering, no session)",
-                p.display()
-            ));
-        }
+    if std::fs::symlink_metadata(runtime_dir).is_ok() {
+        return Err(format!(
+            "network.unix_sockets: unfiltered would let the session reach the user's systemd \
+             manager under {}, which starts processes outside the sandbox (systemd-run --user); \
+             refusing. Keep unix_sockets confined, or run as a user without lingering or a \
+             login session",
+            runtime_dir.display()
+        ));
     }
     Ok(())
 }
@@ -1911,20 +1911,19 @@ mod tests {
     fn unfiltered_unix_sockets_are_refused_where_a_user_manager_listens() {
         let t = tree();
         let run = t.0.join("run-user");
-        std::fs::create_dir_all(&run).unwrap();
         assert!(
             user_manager_unreachable(&run).is_ok(),
-            "no manager: allowed"
+            "no runtime directory: allowed"
         );
-        std::fs::create_dir_all(run.join("systemd")).unwrap();
-        std::fs::write(run.join("systemd/private"), "").unwrap();
+        // An empty runtime directory already refuses: a manager can start in it later.
+        std::fs::create_dir_all(&run).unwrap();
         let e = user_manager_unreachable(&run).unwrap_err();
         assert!(e.contains("systemd-run --user"), "{e}");
-        std::fs::remove_file(run.join("systemd/private")).unwrap();
-        std::fs::write(run.join("bus"), "").unwrap();
+        std::fs::create_dir_all(run.join("systemd")).unwrap();
+        std::fs::write(run.join("systemd/private"), "").unwrap();
         assert!(
             user_manager_unreachable(&run).is_err(),
-            "the user bus alone also refuses"
+            "with the manager's socket present"
         );
     }
 

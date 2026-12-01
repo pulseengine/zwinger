@@ -1340,9 +1340,9 @@ artifacts:
     title: "Linux: unix_sockets unfiltered is refused where the user's service manager listens"
     status: implemented
     description: >
-      A profile with unix_sockets unfiltered is refused (exit 78) on Linux when
-      /run/user/<uid>/systemd/private or /run/user/<uid>/bus exists for the user running zwinger,
-      the uid read from /proc/self. The startup line names the UNIX-socket mode with the kernel
+      A profile with unix_sockets unfiltered is refused (exit 78) on Linux while
+      /run/user/<uid> exists for the user running zwinger (the uid read from /proc/self); checked
+      once before confining. The startup line names the UNIX-socket mode with the kernel
       limit: refused (path rules need Landlock ABI 9; this kernel: N), confined to socket
       directories, or unrestricted (unix_sockets = unfiltered; Landlock ABI N).
     links:
@@ -1355,8 +1355,9 @@ artifacts:
     status: implemented
     method: test
     description: >
-      src/linux.rs unfiltered_unix_sockets_are_refused_where_a_user_manager_listens: a runtime
-      directory without a manager is allowed, with systemd/private or bus present it is refused.
+      src/linux.rs unfiltered_unix_sockets_are_refused_where_a_user_manager_listens: no runtime
+      directory is allowed; an empty runtime directory, and one with the manager's socket, are
+      refused.
       summary_names_the_abi_mode_and_gaps pins the wording at ABI 4 and 10. tests/linux.rs: on a
       host with a manager, the unfiltered end-to-end tests check the refusal and record a skip,
       which CI reports as a notice; the ABI 9 path test records its skip the same way.
