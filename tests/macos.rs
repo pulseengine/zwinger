@@ -179,6 +179,20 @@ fn probe_entry() {
                 .and_then(|_l| std::os::unix::net::UnixStream::connect(&p).map(|_| ()))
         }
         "mkdir" => std::fs::create_dir(&arg),
+        // Signal 0: the permission check without a signal.
+        "kill" => sig(arg.parse().unwrap()),
+        // SAFETY: getpid has no preconditions.
+        "kill_self" => sig(unsafe { libc::getpid() }),
+        // A forked child of the probe: same sandbox, another PID. It exits by itself, since
+        // under signals: self nothing can signal it.
+        // SAFETY: the child only sleeps and exits.
+        "kill_child" => match unsafe { libc::fork() } {
+            0 => unsafe {
+                libc::sleep(2);
+                libc::_exit(0)
+            },
+            pid => sig(pid),
+        },
         other => panic!("unknown probe {other}"),
     };
     std::process::exit(r.map(|_| 0).unwrap_or_else(|e| {
@@ -794,4 +808,119 @@ exit 0"#;
         "{}",
         String::from_utf8_lossy(&o.stderr)
     );
+}
+
+fn sig(pid: i32) -> std::io::Result<()> {
+    // SAFETY: kill with signal 0 only checks permission.
+    if unsafe { libc::kill(pid, 0) } == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+
+/// The tenant preset rendered through `zwinger init` for this test binary, which is the tenant.
+fn tenant_profile(dir: &Path) -> PathBuf {
+    let exe = std::env::current_exe().unwrap();
+    let out = dir.join("tenant.yaml");
+    let o = Command::new(ZWINGER)
+        .args(["init", "--preset", "tenant", "--var"])
+        .arg(format!("binary={}", s(&exe)))
+        .arg("--output")
+        .arg(&out)
+        .output()
+        .unwrap();
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    out
+}
+
+fn tenant_probe(profile: &Path, what: &str, arg: &str) -> Output {
+    let exe = std::env::current_exe().unwrap();
+    Command::new(ZWINGER)
+        .env("ZWINGER_EVENTS_DIR", "")
+        .env("ZWINGER_PROBE", what)
+        .env("ZWINGER_PROBE_ARG", arg)
+        .arg("run")
+        .arg(profile)
+        .arg("--")
+        .args([
+            s(&exe),
+            "--exact",
+            "probe_entry",
+            "--test-threads=1",
+            "--nocapture",
+        ])
+        .output()
+        .unwrap()
+}
+
+// The paired test a host runtime's protection gate reuses (zwinger#80): each operation succeeds
+// unconfined and is refused under the rendered preset, and the tenant can still signal itself.
+// rivet: verifies REQ-ZW-048
+// rivet: verifies REQ-ZW-049
+#[test]
+fn the_tenant_preset_refuses_what_the_same_probe_does_unconfined() {
+    let dir =
+        Dir(PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+            .join(format!("tenant-{}", std::process::id())));
+    std::fs::create_dir_all(&dir.0).unwrap();
+    let secret = dir.0.join("secret");
+    std::fs::write(&secret, "secret-data\n").unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap().to_string();
+    let mut other = Command::new("/bin/sleep").arg("60").spawn().unwrap();
+    let other_pid = other.id().to_string();
+    let profile = tenant_profile(&dir.0);
+
+    for (what, arg) in [
+        ("read", s(&secret)),
+        ("tcp_connect", addr.as_str()),
+        ("kill", other_pid.as_str()),
+    ] {
+        assert_eq!(
+            probe_unconfined(what, arg),
+            Some(0),
+            "unconfined {what} {arg}"
+        );
+        let c = tenant_probe(&profile, what, arg);
+        assert_eq!(
+            c.status.code(),
+            Some(EPERM),
+            "tenant {what} {arg}: {}",
+            String::from_utf8_lossy(&c.stderr)
+        );
+    }
+    // signals: self is what refuses a child in the same sandbox: with the preset's line changed
+    // to sandbox, the same probe succeeds.
+    let c = tenant_probe(&profile, "kill_child", "");
+    assert_eq!(
+        c.status.code(),
+        Some(EPERM),
+        "tenant kill_child: {}",
+        String::from_utf8_lossy(&c.stderr)
+    );
+    let sandbox = dir.0.join("tenant-sandbox.yaml");
+    let text = std::fs::read_to_string(&profile).unwrap();
+    assert!(text.contains("\nsignals: self\n"), "{text}");
+    std::fs::write(
+        &sandbox,
+        text.replace("\nsignals: self\n", "\nsignals: sandbox\n"),
+    )
+    .unwrap();
+    let c = tenant_probe(&sandbox, "kill_child", "");
+    assert_eq!(
+        c.status.code(),
+        Some(0),
+        "control, signals: sandbox: {}",
+        String::from_utf8_lossy(&c.stderr)
+    );
+    let c = tenant_probe(&profile, "kill_self", "");
+    assert_eq!(
+        c.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&c.stderr)
+    );
+    other.kill().unwrap();
+    other.wait().unwrap();
 }

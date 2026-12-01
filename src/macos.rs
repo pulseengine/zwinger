@@ -38,7 +38,7 @@
 //! - `ioctl(TIOCSTI)` is denied, so the session cannot push input into the caller's terminal.
 
 use crate::linux::{Denied, Grant};
-use crate::profile::{NetworkMode, Profile, UnixSockets, normalize, within};
+use crate::profile::{NetworkMode, Profile, Signals, UnixSockets, normalize, within};
 
 use std::path::{Path, PathBuf};
 
@@ -364,6 +364,11 @@ pub fn policy_with_session(
 ) -> Result<String, String> {
     let mut s = String::from("(version 1)\n(deny default)\n");
     s += BASE;
+    if p.signals == Signals::OwnProcess {
+        // The last matching rule wins: this takes back BASE's same-sandbox signal rule.
+        s += ";; ---- signals: the process itself only (REQ-ZW-049) ----\n";
+        s += "(deny signal)\n(allow signal (target self))\n";
+    }
 
     s += ";; ---- grants ----\n";
     for (grants, ops) in [(&plan.read, READ_OPS), (&plan.write, WRITE_OPS)] {
@@ -1163,6 +1168,29 @@ mod tests {
                 "(allow system-socket (socket-domain AF_UNIX))",
                 "(deny file-ioctl (ioctl-command TIOCSTI))",
             ]
+        );
+    }
+
+    // rivet: verifies REQ-ZW-049
+    #[test]
+    fn signals_self_takes_back_the_same_sandbox_rule() {
+        let t = tree();
+        let s = generate(&t, "signals: self\n");
+        let r = rules(&s);
+        assert_eq!(
+            r[..2],
+            ["(deny signal)", "(allow signal (target self))"],
+            "right after the base, so every later rule still applies: {s}"
+        );
+        assert!(
+            !rules(&generate(&t, ""))
+                .iter()
+                .any(|l| l.contains("signal"))
+        );
+        assert!(
+            !rules(&generate(&t, "signals: sandbox\n"))
+                .iter()
+                .any(|l| l.contains("signal"))
         );
     }
 

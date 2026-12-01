@@ -1,0 +1,53 @@
+# zwinger profile for one tenant process: a program that needs no files beyond itself and the
+# system's shared libraries, no network and no signals to other processes (REQ-ZW-048). A host
+# runtime runs each tenant as its own process through `zwinger run`.
+#
+# Preset tenant. Render it with the tenant's executable:
+#   zwinger init --preset tenant --var binary=/opt/tenants/a/bin/tenant-a \
+#     --output /etc/zwinger/tenant-a.yaml
+# The unrendered preset fails `zwinger check` (its path is not absolute), so a missed variable
+# cannot run.
+#
+# What the tenant keeps:
+# - the descriptors its runtime passed it (stdin, stdout, stderr, a pty, a socket pair). Landlock
+#   and Seatbelt check opens and connects, not reads and writes on descriptors already held, so
+#   a channel set up before `zwinger run` keeps working;
+# - reading and executing its own binary, and the shared libraries a dynamically linked binary
+#   loads: the directories below on Linux (skipped where absent), the system libraries and dyld
+#   cache on macOS (zwinger's base policy). A statically linked tenant on Linux can drop the
+#   read_if_present list;
+# - signals to itself only (`signals: self`): on Linux a seccomp rule allows kill, tkill,
+#   tgkill, rt_sigqueueinfo and rt_tgsigqueueinfo only to the PID the tenant was started with,
+#   and refuses pidfd_send_signal, on every Landlock ABI. A forked child of the tenant has
+#   another PID and cannot signal anything, itself included. On macOS Seatbelt allows signals
+#   to the signalling process itself.
+#
+# What it is refused: opening any other file (EACCES), every socket but UNIX sockets in its
+# per-session socket directory (EACCES; below Landlock ABI 9 every UNIX socket), signals to any
+# other process (EPERM).
+#
+# A refusal to confine exits 78 and never runs the tenant. A tenant can exit 78 itself, so read
+# the zwinger.event.v1 record (`confined` or `refused`) to tell the two apart, not the status.
+#
+# What it does not confine:
+# - below Landlock ABI 5 (Linux 6.10): ioctls on device files the tenant already holds;
+# - file metadata (stat) anywhere the tenant's user may traverse: Landlock never restricts it,
+#   and zwinger's macOS base policy allows it for path resolution;
+# - CPU, memory and time: a tenant can spin or allocate until its runtime stops it.
+
+name: tenant
+
+read:
+  - "{{binary}}"
+
+read_if_present:
+  - "/lib"
+  - "/lib64"
+  - "/usr/lib"
+  - "/usr/lib64"
+  - "/etc/ld.so.cache"
+
+network:
+  mode: none
+
+signals: self

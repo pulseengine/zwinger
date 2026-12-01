@@ -113,6 +113,9 @@ pub struct Enforcement {
     pub ioctl_dev: bool,
     /// Landlock logs denials in the session to the audit log (ABI 7).
     pub audit_log: bool,
+    /// seccomp allows signals only to the process itself (`signals: self`, REQ-ZW-049), on any
+    /// ABI. Set from the profile by `preflight`; `enforcement` leaves it false.
+    pub self_signals: bool,
 }
 
 impl Enforcement {
@@ -128,7 +131,7 @@ impl Enforcement {
         if !self.ioctl_dev {
             gaps.push("device ioctls (abi 5)");
         }
-        if !self.scope_signals {
+        if !self.scope_signals && !self.self_signals {
             gaps.push("signal scoping (abi 6)");
         }
         gaps
@@ -171,6 +174,9 @@ impl Enforcement {
             s += &format!(" (no execution under: {})", names.join(", "));
         }
         s += &format!("; network: {network}; unix sockets: {unix}");
+        if self.self_signals {
+            s += "; signals: own process only";
+        }
         s += &format!(
             "; denial audit log: {}",
             if self.audit_log { "on" } else { "off (abi 7)" }
@@ -234,6 +240,7 @@ pub fn enforcement(abi: i32, network: &Network) -> Result<Enforcement, AbiRefusa
         scope_signals: abi >= 6,
         ioctl_dev: abi >= 5,
         audit_log: abi >= 7,
+        self_signals: false,
     })
 }
 
@@ -641,6 +648,11 @@ pub struct Arch {
     /// add_key, request_key and keyctl: the kernel keyrings, which hold secrets no path rule
     /// covers (REQ-ZW-025).
     pub keyrings: [u32; 3],
+    /// kill, tkill, tgkill, rt_sigqueueinfo and rt_tgsigqueueinfo: the signal syscalls whose
+    /// first argument names the target process (REQ-ZW-049).
+    pub signals: [u32; 5],
+    /// pidfd_send_signal: its target is a descriptor the filter cannot compare to a PID.
+    pub pidfd_send_signal: u32,
     /// Syscall numbers at or above this belong to a second ABI on the same audit arch (x32).
     pub foreign_from: Option<u32>,
 }
@@ -651,6 +663,8 @@ pub const X86_64: Arch = Arch {
     ioctl: 16,
     io_uring: [425, 426, 427],
     keyrings: [248, 249, 250],
+    signals: [62, 200, 234, 129, 297],
+    pidfd_send_signal: 424,
     foreign_from: Some(0x4000_0000),
 };
 
@@ -660,6 +674,8 @@ pub const AARCH64: Arch = Arch {
     ioctl: 29,
     io_uring: [425, 426, 427],
     keyrings: [217, 218, 219],
+    signals: [129, 130, 131, 138, 240],
+    pidfd_send_signal: 424,
     foreign_from: None,
 };
 
@@ -671,6 +687,8 @@ pub const RISCV64: Arch = Arch {
     ioctl: 29,
     io_uring: [425, 426, 427],
     keyrings: [217, 218, 219],
+    signals: [129, 130, 131, 138, 240],
+    pidfd_send_signal: 424,
     foreign_from: None,
 };
 
@@ -687,8 +705,9 @@ pub fn native_arch() -> Option<Arch> {
     }
 }
 
-/// Upper bound on the program length (x86_64 with AF_UNIX allowed and the network refused).
-pub const MAX_PROGRAM: usize = 23;
+/// Upper bound on the program length (x86_64 with AF_UNIX allowed, the network refused and
+/// signals limited to the process itself).
+pub const MAX_PROGRAM: usize = 32;
 
 /// A seccomp program in a fixed array, so building it allocates nothing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -745,17 +764,38 @@ const fn ret(k: u32) -> Insn {
 /// allow   ret ALLOW
 /// sock    one ret (both or neither family allowed), or ld arg0; jeq AF_UNIX +1; ret; ret
 /// ioctl   ld arg1; jeq TIOCSTI -> deny; jeq TIOCLINUX -> deny; ret ALLOW
+/// [sig    ld arg0; jeq SELF +0 / -> deny; ret ALLOW]
 /// deny    ret EPERM
 /// ```
-pub fn seccomp_program(arch: Arch, unix_sockets: bool, inet_sockets: bool) -> Program {
-    let n_checks =
-        usize::from(arch.foreign_from.is_some()) + 2 + arch.io_uring.len() + arch.keyrings.len();
+///
+/// With `self_pid`, the five signal syscalls that name their target process are allowed only
+/// when that target is `self_pid`, and pidfd_send_signal is refused; both fail with EPERM
+/// (REQ-ZW-049). The checks for them sit with the others: `[jeq signals x5 -> sig];
+/// [jeq pidfd_send_signal -> deny]`.
+pub fn seccomp_program(
+    arch: Arch,
+    unix_sockets: bool,
+    inet_sockets: bool,
+    self_pid: Option<u32>,
+) -> Program {
+    let sig_checks = if self_pid.is_some() {
+        arch.signals.len() + 1
+    } else {
+        0
+    };
+    let n_checks = usize::from(arch.foreign_from.is_some())
+        + 2
+        + arch.io_uring.len()
+        + arch.keyrings.len()
+        + sig_checks;
     let first_check = 4;
     let allow_at = first_check + n_checks;
     let sock_at = allow_at + 1;
     let sock_len = if unix_sockets == inet_sockets { 1 } else { 4 };
     let ioctl_at = sock_at + sock_len;
-    let deny_at = ioctl_at + 4;
+    let sig_at = ioctl_at + 4;
+    let sig_len = if self_pid.is_some() { 3 } else { 0 };
+    let deny_at = sig_at + sig_len;
 
     let mut p = Program {
         insns: [ret(0); MAX_PROGRAM],
@@ -787,6 +827,12 @@ pub fn seccomp_program(arch: Arch, unix_sockets: bool, inet_sockets: bool) -> Pr
     for nr in arch.keyrings {
         p.push(jump(BPF_JEQ_K, nr, p.len, deny_at));
     }
+    if self_pid.is_some() {
+        for nr in arch.signals {
+            p.push(jump(BPF_JEQ_K, nr, p.len, sig_at));
+        }
+        p.push(jump(BPF_JEQ_K, arch.pidfd_send_signal, p.len, deny_at));
+    }
     p.push(ret(RET_ALLOW));
     match (unix_sockets, inet_sockets) {
         (true, true) => p.push(ret(RET_ALLOW)),
@@ -813,6 +859,17 @@ pub fn seccomp_program(arch: Arch, unix_sockets: bool, inet_sockets: bool) -> Pr
     p.push(jump(BPF_JEQ_K, TIOCSTI, p.len, deny_at));
     p.push(jump(BPF_JEQ_K, TIOCLINUX, p.len, deny_at));
     p.push(ret(RET_ALLOW));
+    if let Some(pid) = self_pid {
+        // The target is the low 32 bits of arg0, which is all the kernel reads of a pid_t.
+        p.push(ld(OFF_ARG0));
+        p.push(Insn {
+            code: BPF_JEQ_K,
+            jt: 0,
+            jf: u8::try_from(deny_at - p.len - 1).expect("short program"),
+            k: pid,
+        });
+        p.push(ret(RET_ALLOW));
+    }
     p.push(ret(RET_ERRNO | EPERM));
     debug_assert_eq!(p.len, deny_at + 1);
     p
@@ -861,6 +918,9 @@ pub(crate) fn bpf_run(prog: &[Insn], arch: u32, nr: u32, arg0: u32, arg1: u32) -
 /// - ioctl with request TIOCSTI or TIOCLINUX (low 32 bits) fails with EPERM, any fd;
 /// - socket(AF_UNIX, ..) is allowed iff `unix_sockets`, any other family iff `inet_sockets`,
 ///   otherwise it fails with EACCES;
+/// - with `self_pid`: kill, tkill, tgkill, rt_sigqueueinfo and rt_tgsigqueueinfo are allowed
+///   iff their first argument (low 32 bits) is `self_pid`, else EPERM; pidfd_send_signal fails
+///   with EPERM;
 /// - every other syscall is allowed (Landlock, not seccomp, governs it).
 #[cfg(any(test, kani))]
 #[allow(clippy::too_many_arguments)]
@@ -868,6 +928,7 @@ pub(crate) fn seccomp_spec(
     arch: Arch,
     unix_sockets: bool,
     inet_sockets: bool,
+    self_pid: Option<u32>,
     audit_arch: u32,
     nr: u32,
     arg0: u32,
@@ -878,6 +939,18 @@ pub(crate) fn seccomp_spec(
     }
     if arch.foreign_from.is_some_and(|from| nr >= from) {
         return RET_ERRNO | EPERM;
+    }
+    if let Some(pid) = self_pid {
+        if arch.signals.contains(&nr) {
+            return if arg0 == pid {
+                RET_ALLOW
+            } else {
+                RET_ERRNO | EPERM
+            };
+        }
+        if nr == arch.pidfd_send_signal {
+            return RET_ERRNO | EPERM;
+        }
     }
     if arch.keyrings.contains(&nr) {
         return RET_ERRNO | EPERM;
@@ -933,7 +1006,8 @@ pub fn session_grants(profile: &Profile, plan: &Plan) -> crate::grants::Grants {
 pub fn preflight(profile: &Profile) -> Result<(Enforcement, Plan), String> {
     let plan = plan(profile)?;
     native_arch().ok_or("no seccomp syscall table for this architecture; refusing")?;
-    let enf = enforcement(kernel_abi(), &profile.network).map_err(|e| e.to_string())?;
+    let mut enf = enforcement(kernel_abi(), &profile.network).map_err(|e| e.to_string())?;
+    enf.self_signals = profile.signals == crate::profile::Signals::OwnProcess;
     Ok((enf, plan))
 }
 
@@ -1049,8 +1123,10 @@ pub fn confine(profile: &Profile, session_sockets: &Path) -> Result<(Enforcement
 
     sys::close_range_cloexec()
         .map_err(|e| format!("close_range: {e}; refusing to leak inherited descriptors"))?;
+    // signals: self (REQ-ZW-049): this PID is the command's after exec.
+    let self_pid = (profile.signals == crate::profile::Signals::OwnProcess).then(std::process::id);
     let mut filter: Vec<libc::sock_filter> =
-        seccomp_program(arch, enf.unix_sockets, enf.inet_sockets)
+        seccomp_program(arch, enf.unix_sockets, enf.inet_sockets, self_pid)
             .as_slice()
             .iter()
             .map(|i| libc::sock_filter {
@@ -1325,6 +1401,7 @@ mod tests {
                 scope_signals: false,
                 ioctl_dev: false,
                 audit_log: false,
+                self_signals: false,
             }
         );
         assert!(e(4).tcp && !e(4).ioctl_dev);
@@ -1894,9 +1971,17 @@ mod tests {
     const AF_NETLINK: u32 = 16;
     const AF_PACKET: u32 = 17;
 
+    const SELF: u32 = 4242;
+
     fn every_case(arch: Arch) {
+        for self_pid in [None, Some(SELF)] {
+            every_case_signals(arch, self_pid);
+        }
+    }
+
+    fn every_case_signals(arch: Arch, self_pid: Option<u32>) {
         for (unix, inet) in [(false, false), (true, false), (false, true), (true, true)] {
-            let program = seccomp_program(arch, unix, inet);
+            let program = seccomp_program(arch, unix, inet, self_pid);
             let prog = program.as_slice();
             let r = |nr, a0| run(prog, arch.audit_arch, nr, a0, 0);
             let inet_expect = if inet { RET_ALLOW } else { RET_ERRNO | EACCES };
@@ -1912,6 +1997,11 @@ mod tests {
                 arch.keyrings[2],
                 arch.keyrings[0] - 1,
                 arch.keyrings[2] + 1,
+                arch.signals[0],
+                arch.signals[1],
+                arch.signals[2],
+                arch.signals[3],
+                arch.signals[4],
                 424,
                 425,
                 426,
@@ -1920,12 +2010,21 @@ mod tests {
                 0x3fff_ffff,
                 0x4000_0000,
             ];
-            let vals = [0, AF_UNIX, AF_INET, TIOCSTI, TIOCLINUX, u32::MAX];
+            let vals = [
+                0,
+                AF_UNIX,
+                AF_INET,
+                TIOCSTI,
+                TIOCLINUX,
+                SELF,
+                SELF + 1,
+                u32::MAX,
+            ];
             for (&a, &nr) in audits.iter().flat_map(|a| nrs.iter().map(move |n| (a, n))) {
                 for (&a0, &a1) in vals.iter().flat_map(|x| vals.iter().map(move |y| (x, y))) {
                     assert_eq!(
                         run(prog, a, nr, a0, a1),
-                        seccomp_spec(arch, unix, inet, a, nr, a0, a1),
+                        seccomp_spec(arch, unix, inet, self_pid, a, nr, a0, a1),
                         "audit {a:#x} nr {nr} a0 {a0} a1 {a1:#x}"
                     );
                 }
@@ -1945,9 +2044,29 @@ mod tests {
             for nr in arch.keyrings {
                 assert_eq!(r(nr, 0), RET_ERRNO | EPERM, "keyring syscall {nr}");
             }
-            for nr in [0, 1, 59, 221, 424, 428] {
+            for nr in [0, 1, 59, 221, 428] {
                 assert_eq!(r(nr, AF_INET), RET_ALLOW, "nr {nr}");
             }
+            // Signals: without self_pid nothing is filtered; with it, only the process itself.
+            for nr in arch.signals {
+                let other = if self_pid.is_some() {
+                    RET_ERRNO | EPERM
+                } else {
+                    RET_ALLOW
+                };
+                assert_eq!(r(nr, SELF), RET_ALLOW, "signal {nr} to itself");
+                for target in [0, 1, SELF + 1, u32::MAX] {
+                    assert_eq!(r(nr, target), other, "signal {nr} to {target}");
+                }
+            }
+            assert_eq!(
+                r(arch.pidfd_send_signal, 3),
+                if self_pid.is_some() {
+                    RET_ERRNO | EPERM
+                } else {
+                    RET_ALLOW
+                }
+            );
             // ioctl: only the two terminal-injection requests are refused, on any fd.
             let io = |fd, req| run(prog, arch.audit_arch, arch.ioctl, fd, req);
             for fd in [0, 1, 2, 7] {
@@ -2016,6 +2135,17 @@ mod tests {
                 libc::SYS_keyctl as u32
             ]
         );
+        assert_eq!(
+            arch.signals,
+            [
+                libc::SYS_kill as u32,
+                libc::SYS_tkill as u32,
+                libc::SYS_tgkill as u32,
+                libc::SYS_rt_sigqueueinfo as u32,
+                libc::SYS_rt_tgsigqueueinfo as u32
+            ]
+        );
+        assert_eq!(arch.pidfd_send_signal, libc::SYS_pidfd_send_signal as u32);
         assert_eq!(TIOCSTI, libc::TIOCSTI as u32);
         assert_eq!(TIOCLINUX, libc::TIOCLINUX as u32);
         assert_eq!(AF_UNIX, libc::AF_UNIX as u32);
@@ -2046,14 +2176,15 @@ mod tests {
 mod proofs {
     use super::*;
 
-    // Unwind bound 30: the longest program (x86_64, AF_UNIX allowed, network refused) is 23
-    // instructions and the builder walks at most 29 ops. Kani fails if a loop needs more.
+    // Unwind bound 40: the longest program (x86_64, AF_UNIX allowed, network refused, signals
+    // limited to the process itself) is 32 instructions and the builder walks at most 38 ops.
+    // Kani fails if a loop needs more.
 
     /// Structure (every instruction in the emitted subset, every jump inside the program, a `ret`
     /// last), then the spec for every (audit_arch, nr, arg0, arg1). One harness per architecture
     /// and socket mode, so each program is concrete and only the syscall is symbolic.
-    fn meets_spec(arch: Arch, unix: bool, inet: bool) {
-        let program = seccomp_program(arch, unix, inet);
+    fn meets_spec(arch: Arch, unix: bool, inet: bool, self_pid: Option<u32>) {
+        let program = seccomp_program(arch, unix, inet, self_pid);
         let prog = program.as_slice();
         assert!(!prog.is_empty() && prog.len() <= MAX_PROGRAM);
         assert_eq!(prog[prog.len() - 1].code, BPF_RET_K, "ends in a return");
@@ -2073,7 +2204,10 @@ mod proofs {
         let (audit, nr, a0, a1): (u32, u32, u32, u32) =
             (kani::any(), kani::any(), kani::any(), kani::any());
         let got = bpf_run(prog, audit, nr, a0, a1);
-        assert_eq!(got, seccomp_spec(arch, unix, inet, audit, nr, a0, a1));
+        assert_eq!(
+            got,
+            seccomp_spec(arch, unix, inet, self_pid, audit, nr, a0, a1)
+        );
         // Non-vacuity: the verdicts this mode can produce are each reached.
         kani::cover!(got == RET_ALLOW, "allow");
         kani::cover!(got == RET_ERRNO | EPERM, "eperm");
@@ -2085,10 +2219,13 @@ mod proofs {
 
     macro_rules! meets_spec_harness {
         ($name:ident, $arch:expr, $unix:expr, $inet:expr) => {
+            meets_spec_harness!($name, $arch, $unix, $inet, None);
+        };
+        ($name:ident, $arch:expr, $unix:expr, $inet:expr, $pid:expr) => {
             #[kani::proof]
-            #[kani::unwind(30)]
+            #[kani::unwind(40)]
             fn $name() {
-                meets_spec($arch, $unix, $inet);
+                meets_spec($arch, $unix, $inet, $pid);
             }
         };
     }
@@ -2105,24 +2242,53 @@ mod proofs {
     meets_spec_harness!(seccomp_riscv64_unix_no_inet, RISCV64, true, false);
     meets_spec_harness!(seccomp_riscv64_no_unix_inet, RISCV64, false, true);
     meets_spec_harness!(seccomp_riscv64_unix_inet, RISCV64, true, true);
+    // signals: self (REQ-ZW-049), for every PID: the PID is symbolic too.
+    meets_spec_harness!(
+        seccomp_x86_64_self_signals,
+        X86_64,
+        false,
+        false,
+        Some(kani::any())
+    );
+    meets_spec_harness!(
+        seccomp_x86_64_unix_self_signals,
+        X86_64,
+        true,
+        false,
+        Some(kani::any())
+    );
+    meets_spec_harness!(
+        seccomp_aarch64_self_signals,
+        AARCH64,
+        false,
+        false,
+        Some(kani::any())
+    );
+    meets_spec_harness!(
+        seccomp_riscv64_self_signals,
+        RISCV64,
+        false,
+        false,
+        Some(kani::any())
+    );
 
     /// Vacuity controls: the same check must reject a program with one planted bug. Each takes the
     /// real x86_64 program (no AF_UNIX, no network: every verdict occurs), breaks one thing, and
     /// asserts the spec; Kani must find the counterexample (`should_panic`). If the spec or the
     /// interpreter stopped looking, a control would pass and the proof job would fail.
     fn planted(mutate: fn(&mut [Insn])) {
-        planted_in(false, false, mutate)
+        planted_in(false, false, None, mutate)
     }
 
-    fn planted_in(unix: bool, inet: bool, mutate: fn(&mut [Insn])) {
-        let mut program = seccomp_program(X86_64, unix, inet);
+    fn planted_in(unix: bool, inet: bool, self_pid: Option<u32>, mutate: fn(&mut [Insn])) {
+        let mut program = seccomp_program(X86_64, unix, inet, self_pid);
         mutate(program.as_mut_slice());
         let prog = program.as_slice();
         let (audit, nr, a0, a1): (u32, u32, u32, u32) =
             (kani::any(), kani::any(), kani::any(), kani::any());
         assert_eq!(
             bpf_run(prog, audit, nr, a0, a1),
-            seccomp_spec(X86_64, unix, inet, audit, nr, a0, a1)
+            seccomp_spec(X86_64, unix, inet, self_pid, audit, nr, a0, a1)
         );
     }
 
@@ -2142,7 +2308,7 @@ mod proofs {
     }
 
     #[kani::proof]
-    #[kani::unwind(30)]
+    #[kani::unwind(40)]
     #[kani::should_panic]
     fn planted_tiocsti_not_checked() {
         planted(|p| {
@@ -2156,49 +2322,49 @@ mod proofs {
     }
 
     #[kani::proof]
-    #[kani::unwind(30)]
+    #[kani::unwind(40)]
     #[kani::should_panic]
     fn planted_eperm_becomes_allow() {
         planted(|p| set_ret(p, RET_ERRNO | EPERM, RET_ALLOW));
     }
 
     #[kani::proof]
-    #[kani::unwind(30)]
+    #[kani::unwind(40)]
     #[kani::should_panic]
     fn planted_eacces_becomes_allow() {
         planted(|p| set_ret(p, RET_ERRNO | EACCES, RET_ALLOW));
     }
 
     #[kani::proof]
-    #[kani::unwind(30)]
+    #[kani::unwind(40)]
     #[kani::should_panic]
     fn planted_arch_check_skipped() {
         planted(|p| p[1].jf = p[1].jt);
     }
 
     #[kani::proof]
-    #[kani::unwind(30)]
+    #[kani::unwind(40)]
     #[kani::should_panic]
     fn planted_tioclinux_not_checked() {
         planted(|p| set_jeq(p, BPF_JEQ_K, TIOCLINUX, 0xffff_0000));
     }
 
     #[kani::proof]
-    #[kani::unwind(30)]
+    #[kani::unwind(40)]
     #[kani::should_panic]
     fn planted_x32_not_refused() {
         planted(|p| set_jeq(p, BPF_JGE_K, 0x4000_0000, u32::MAX));
     }
 
     #[kani::proof]
-    #[kani::unwind(30)]
+    #[kani::unwind(40)]
     #[kani::should_panic]
     fn planted_io_uring_register_not_refused() {
         planted(|p| set_jeq(p, BPF_JEQ_K, 427, 0xffff_ffff));
     }
 
     #[kani::proof]
-    #[kani::unwind(30)]
+    #[kani::unwind(40)]
     #[kani::should_panic]
     fn planted_keyctl_not_refused() {
         // x86_64 keyctl is 250 (planted() builds the x86_64 program).
@@ -2206,11 +2372,37 @@ mod proofs {
     }
 
     #[kani::proof]
-    #[kani::unwind(30)]
+    #[kani::unwind(40)]
     #[kani::should_panic]
     fn planted_af_unix_check_tests_af_inet() {
         // The mode where only AF_UNIX is allowed: the family test is the whole decision.
-        planted_in(true, false, |p| set_jeq(p, BPF_JEQ_K, AF_UNIX, 2));
+        planted_in(true, false, None, |p| set_jeq(p, BPF_JEQ_K, AF_UNIX, 2));
+    }
+
+    /// signals: self with PID 4242 on x86_64 (kill is 62, pidfd_send_signal 424).
+    fn planted_signals(mutate: fn(&mut [Insn])) {
+        planted_in(false, false, Some(4242), mutate)
+    }
+
+    #[kani::proof]
+    #[kani::unwind(40)]
+    #[kani::should_panic]
+    fn planted_signal_target_is_another_pid() {
+        planted_signals(|p| set_jeq(p, BPF_JEQ_K, 4242, 4243));
+    }
+
+    #[kani::proof]
+    #[kani::unwind(40)]
+    #[kani::should_panic]
+    fn planted_kill_not_checked() {
+        planted_signals(|p| set_jeq(p, BPF_JEQ_K, 62, 0xffff_ffff));
+    }
+
+    #[kani::proof]
+    #[kani::unwind(40)]
+    #[kani::should_panic]
+    fn planted_pidfd_send_signal_not_refused() {
+        planted_signals(|p| set_jeq(p, BPF_JEQ_K, 424, 0xffff_ffff));
     }
 
     /// REQ-ZW-005, REQ-ZW-006, REQ-ZW-009 end to end, from the profile and the kernel ABI to the
@@ -2237,7 +2429,7 @@ mod proofs {
             allow_loopback_ports: Vec::new(),
         };
         let e = enforcement(abi, &network).expect("abi >= MIN_ABI is accepted");
-        let program = seccomp_program(arch, e.unix_sockets, e.inet_sockets);
+        let program = seccomp_program(arch, e.unix_sockets, e.inet_sockets, None);
         let family: u32 = kani::any();
         let got = bpf_run(
             program.as_slice(),
@@ -2266,19 +2458,19 @@ mod proofs {
     }
 
     #[kani::proof]
-    #[kani::unwind(30)]
+    #[kani::unwind(40)]
     fn socket_verdict_follows_the_profile_x86_64() {
         socket_verdict_follows_the_profile(X86_64);
     }
 
     #[kani::proof]
-    #[kani::unwind(30)]
+    #[kani::unwind(40)]
     fn socket_verdict_follows_the_profile_aarch64() {
         socket_verdict_follows_the_profile(AARCH64);
     }
 
     #[kani::proof]
-    #[kani::unwind(30)]
+    #[kani::unwind(40)]
     fn socket_verdict_follows_the_profile_riscv64() {
         socket_verdict_follows_the_profile(RISCV64);
     }

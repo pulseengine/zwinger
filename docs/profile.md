@@ -6,11 +6,15 @@
 zwinger init --list                  # the built-in presets and their variables
 zwinger init --preset agent-macos --var repo=~/git/demo --var state=~/.agent \
   --var proxy_port=3128 --output ~/.config/zwinger/agent.yaml   # writes once, never overwrites
+```
+
 ```sh
 zwinger check profile.yaml           # everything run checks, without running; 78 with the reason
 zwinger explain profile.yaml PATH    # which grant allows PATH (or tcp:PORT), and why not
 zwinger run profile.yaml -- AGENT    # Linux, macOS: confined exec; elsewhere: refused (exit 78)
 ```
+
+A refusal exits 78 and never runs the command. The command can exit 78 itself, so a caller that must tell the two apart reads the `zwinger.event.v1` record (`confined` or `refused`, [telemetry](telemetry.md)), not the exit status.
 
 ## Profile
 
@@ -24,6 +28,7 @@ deny_read: [/home/me/.ssh]             # carve-outs
 deny_write: []
 noexec: [/tmp/demo]                 # nothing executes from here
 mach_lookup: [com.apple.server.bluetooth]  # macOS only
+signals: sandbox            # or self: signals only to the session's own process
 
 network:
   mode: none                 # none (default) or unfiltered (paths confined, network not)
@@ -49,7 +54,11 @@ On Linux a profile with `allow_loopback_ports` is refused (exit 78): Landlock fi
 
 ## Presets
 
-`zwinger init` writes a profile from a preset compiled into zwinger: `agent-macos`, `agent-linux` and `github-runner`. It fills each `{{name}}` from `--var name=value`. A missing, unknown or repeated variable is refused, and so is a value with a character outside letters, digits, space and `. _ - / ~ + @ :`, so a value cannot add a grant. The result must parse as a profile before anything is written, and `--output` never overwrites a file. Each preset's header says what it confines and what it does not.
+`zwinger init` writes a profile from a preset compiled into zwinger: `agent-macos`, `agent-linux`, `github-runner` and `tenant`. It fills each `{{name}}` from `--var name=value`. A missing, unknown or repeated variable is refused, and so is a value with a character outside letters, digits, space and `. _ - / ~ + @ :`, so a value cannot add a grant. The result must parse as a profile before anything is written, and `--output` never overwrites a file. Each preset's header says what it confines and what it does not.
+
+## Signals
+
+`signals: sandbox` (the default) leaves signals to the backend: Seatbelt allows them within the same sandbox, and Landlock scopes them to the session from ABI 6 (Linux 6.12) and not at all below it. `signals: self` allows signals only to the session's own process, on every ABI. On Linux a seccomp rule compares the target of `kill`, `tkill`, `tgkill`, `rt_sigqueueinfo` and `rt_tgsigqueueinfo` with the PID zwinger had when it confined, which the command keeps across exec, and refuses `pidfd_send_signal`; anything else fails with EPERM. A process the session forks has another PID and can signal nothing, itself included. On macOS Seatbelt allows signals whose target is the signalling process. Not covered: SIGIO and SIGURG that the kernel sends to an owner set with `fcntl(F_SETOWN)`. The `tenant` preset sets it: one process a host runtime starts per tenant, with its own binary, the shared libraries, no network and its own signals.
 
 ## Per-session temporary directory
 
