@@ -161,7 +161,7 @@ jobs:
             echo 'write inside: ok; read outside: refused'
           "
 
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: binary-${{ matrix.target }}
           path: ${{ env.ARCHIVE }}
@@ -240,7 +240,7 @@ jobs:
             echo 'write inside: ok; read outside: refused'
           "
 
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: binary-aarch64-apple-darwin
           path: ${{ env.ARCHIVE }}
