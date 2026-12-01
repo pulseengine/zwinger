@@ -632,6 +632,16 @@ pub const AF_UNIX: u32 = 1;
 /// opened before confinement and so outside Landlock's IoctlDev right.
 pub const TIOCSTI: u32 = 0x5412;
 pub const TIOCLINUX: u32 = 0x541C;
+/// Ways to have the kernel send a signal to another process, refused under `signals: self`
+/// (REQ-ZW-049): fcntl F_SETOWN, F_SETOWN_EX (the owner that receives SIGIO and SIGURG) and
+/// F_SETSIG (which signal that is, any number); ioctl FIOSETOWN and SIOCSPGRP (a socket's owner)
+/// and TIOCSIG (a signal to a pty slave's foreground process group, from its master).
+pub const F_SETOWN: u32 = 8;
+pub const F_SETSIG: u32 = 10;
+pub const F_SETOWN_EX: u32 = 15;
+pub const FIOSETOWN: u32 = 0x8901;
+pub const SIOCSPGRP: u32 = 0x8902;
+pub const TIOCSIG: u32 = 0x4004_5436;
 /// `struct seccomp_data` offsets: nr, arch, args[0] and args[1] (low halves on little-endian).
 pub const OFF_NR: u32 = 0;
 pub const OFF_ARCH: u32 = 4;
@@ -653,6 +663,8 @@ pub struct Arch {
     pub signals: [u32; 5],
     /// pidfd_send_signal: its target is a descriptor the filter cannot compare to a PID.
     pub pidfd_send_signal: u32,
+    /// fcntl, whose owner commands make the kernel signal another process.
+    pub fcntl: u32,
     /// Syscall numbers at or above this belong to a second ABI on the same audit arch (x32).
     pub foreign_from: Option<u32>,
 }
@@ -665,6 +677,7 @@ pub const X86_64: Arch = Arch {
     keyrings: [248, 249, 250],
     signals: [62, 200, 234, 129, 297],
     pidfd_send_signal: 424,
+    fcntl: 72,
     foreign_from: Some(0x4000_0000),
 };
 
@@ -676,6 +689,7 @@ pub const AARCH64: Arch = Arch {
     keyrings: [217, 218, 219],
     signals: [129, 130, 131, 138, 240],
     pidfd_send_signal: 424,
+    fcntl: 25,
     foreign_from: None,
 };
 
@@ -689,6 +703,7 @@ pub const RISCV64: Arch = Arch {
     keyrings: [217, 218, 219],
     signals: [129, 130, 131, 138, 240],
     pidfd_send_signal: 424,
+    fcntl: 25,
     foreign_from: None,
 };
 
@@ -707,7 +722,7 @@ pub fn native_arch() -> Option<Arch> {
 
 /// Upper bound on the program length (x86_64 with AF_UNIX allowed, the network refused and
 /// signals limited to the process itself).
-pub const MAX_PROGRAM: usize = 32;
+pub const MAX_PROGRAM: usize = 41;
 
 /// A seccomp program in a fixed array, so building it allocates nothing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -760,29 +775,30 @@ const fn ret(k: u32) -> Insn {
 /// ```text
 /// head    ld arch; jeq ARCH +1; ret KILL; ld nr
 /// checks  [jge X32 -> deny]; jeq socket -> sock; jeq ioctl -> ioctl; jeq io_uring x3 -> deny;
-///         jeq keyrings x3 -> deny
+///         jeq keyrings x3 -> deny; [jeq signals x5 -> sig; jeq pidfd_send_signal -> deny;
+///         jeq fcntl -> fcntl]
 /// allow   ret ALLOW
 /// sock    one ret (both or neither family allowed), or ld arg0; jeq AF_UNIX +1; ret; ret
-/// ioctl   ld arg1; jeq TIOCSTI -> deny; jeq TIOCLINUX -> deny; ret ALLOW
+/// ioctl   ld arg1; jeq TIOCSTI -> deny; jeq TIOCLINUX -> deny;
+///         [jeq FIOSETOWN -> deny; jeq SIOCSPGRP -> deny; jeq TIOCSIG -> deny]; ret ALLOW
 /// [sig    ld arg0; jeq SELF +0 / -> deny; ret ALLOW]
+/// [fcntl  ld arg1; jeq F_SETOWN -> deny; jeq F_SETSIG -> deny; jeq F_SETOWN_EX -> deny;
+///         ret ALLOW]
 /// deny    ret EPERM
 /// ```
 ///
-/// With `self_pid`, the five signal syscalls that name their target process are allowed only
-/// when that target is `self_pid`, and pidfd_send_signal is refused; both fail with EPERM
-/// (REQ-ZW-049). The checks for them sit with the others: `[jeq signals x5 -> sig];
-/// [jeq pidfd_send_signal -> deny]`.
+/// The bracketed parts are there with `self_pid` (`signals: self`, REQ-ZW-049): the five signal
+/// syscalls that name their target process are allowed only when that target is `self_pid`, and
+/// pidfd_send_signal and every way to make the kernel signal another process (the fcntl and
+/// ioctl owner commands, TIOCSIG) are refused, all with EPERM.
 pub fn seccomp_program(
     arch: Arch,
     unix_sockets: bool,
     inet_sockets: bool,
     self_pid: Option<u32>,
 ) -> Program {
-    let sig_checks = if self_pid.is_some() {
-        arch.signals.len() + 1
-    } else {
-        0
-    };
+    let own = self_pid.is_some();
+    let sig_checks = if own { arch.signals.len() + 2 } else { 0 };
     let n_checks = usize::from(arch.foreign_from.is_some())
         + 2
         + arch.io_uring.len()
@@ -793,9 +809,10 @@ pub fn seccomp_program(
     let sock_at = allow_at + 1;
     let sock_len = if unix_sockets == inet_sockets { 1 } else { 4 };
     let ioctl_at = sock_at + sock_len;
-    let sig_at = ioctl_at + 4;
-    let sig_len = if self_pid.is_some() { 3 } else { 0 };
-    let deny_at = sig_at + sig_len;
+    let ioctl_len = if own { 7 } else { 4 };
+    let sig_at = ioctl_at + ioctl_len;
+    let fcntl_at = sig_at + if own { 3 } else { 0 };
+    let deny_at = fcntl_at + if own { 5 } else { 0 };
 
     let mut p = Program {
         insns: [ret(0); MAX_PROGRAM],
@@ -827,11 +844,12 @@ pub fn seccomp_program(
     for nr in arch.keyrings {
         p.push(jump(BPF_JEQ_K, nr, p.len, deny_at));
     }
-    if self_pid.is_some() {
+    if own {
         for nr in arch.signals {
             p.push(jump(BPF_JEQ_K, nr, p.len, sig_at));
         }
         p.push(jump(BPF_JEQ_K, arch.pidfd_send_signal, p.len, deny_at));
+        p.push(jump(BPF_JEQ_K, arch.fcntl, p.len, fcntl_at));
     }
     p.push(ret(RET_ALLOW));
     match (unix_sockets, inet_sockets) {
@@ -858,6 +876,11 @@ pub fn seccomp_program(
     p.push(ld(OFF_ARG1));
     p.push(jump(BPF_JEQ_K, TIOCSTI, p.len, deny_at));
     p.push(jump(BPF_JEQ_K, TIOCLINUX, p.len, deny_at));
+    if own {
+        for req in [FIOSETOWN, SIOCSPGRP, TIOCSIG] {
+            p.push(jump(BPF_JEQ_K, req, p.len, deny_at));
+        }
+    }
     p.push(ret(RET_ALLOW));
     if let Some(pid) = self_pid {
         // The target is the low 32 bits of arg0, which is all the kernel reads of a pid_t.
@@ -868,6 +891,11 @@ pub fn seccomp_program(
             jf: u8::try_from(deny_at - p.len - 1).expect("short program"),
             k: pid,
         });
+        p.push(ret(RET_ALLOW));
+        p.push(ld(OFF_ARG1));
+        for cmd in [F_SETOWN, F_SETSIG, F_SETOWN_EX] {
+            p.push(jump(BPF_JEQ_K, cmd, p.len, deny_at));
+        }
         p.push(ret(RET_ALLOW));
     }
     p.push(ret(RET_ERRNO | EPERM));
@@ -920,7 +948,8 @@ pub(crate) fn bpf_run(prog: &[Insn], arch: u32, nr: u32, arg0: u32, arg1: u32) -
 ///   otherwise it fails with EACCES;
 /// - with `self_pid`: kill, tkill, tgkill, rt_sigqueueinfo and rt_tgsigqueueinfo are allowed
 ///   iff their first argument (low 32 bits) is `self_pid`, else EPERM; pidfd_send_signal fails
-///   with EPERM;
+///   with EPERM; fcntl with F_SETOWN, F_SETSIG or F_SETOWN_EX and ioctl with FIOSETOWN,
+///   SIOCSPGRP or TIOCSIG (low 32 bits of arg1) fail with EPERM;
 /// - every other syscall is allowed (Landlock, not seccomp, governs it).
 #[cfg(any(test, kani))]
 #[allow(clippy::too_many_arguments)]
@@ -949,6 +978,12 @@ pub(crate) fn seccomp_spec(
             };
         }
         if nr == arch.pidfd_send_signal {
+            return RET_ERRNO | EPERM;
+        }
+        if nr == arch.fcntl && [F_SETOWN, F_SETSIG, F_SETOWN_EX].contains(&arg1) {
+            return RET_ERRNO | EPERM;
+        }
+        if nr == arch.ioctl && [FIOSETOWN, SIOCSPGRP, TIOCSIG].contains(&arg1) {
             return RET_ERRNO | EPERM;
         }
     }
@@ -2002,6 +2037,7 @@ mod tests {
                 arch.signals[2],
                 arch.signals[3],
                 arch.signals[4],
+                arch.fcntl,
                 424,
                 425,
                 426,
@@ -2067,6 +2103,27 @@ mod tests {
                     RET_ALLOW
                 }
             );
+            // Owner commands that make the kernel signal another process: refused only with
+            // self_pid; every other fcntl and ioctl passes.
+            let owner = if self_pid.is_some() {
+                RET_ERRNO | EPERM
+            } else {
+                RET_ALLOW
+            };
+            let fc = |cmd| run(prog, arch.audit_arch, arch.fcntl, 3, cmd);
+            for cmd in [F_SETOWN, F_SETSIG, F_SETOWN_EX] {
+                assert_eq!(fc(cmd), owner, "fcntl {cmd}");
+            }
+            for cmd in [0, 1, 2, 3, 4, 9, 11, 16] {
+                assert_eq!(fc(cmd), RET_ALLOW, "fcntl {cmd}");
+            }
+            for req in [FIOSETOWN, SIOCSPGRP, TIOCSIG] {
+                assert_eq!(
+                    run(prog, arch.audit_arch, arch.ioctl, 0, req),
+                    owner,
+                    "ioctl {req:#x}"
+                );
+            }
             // ioctl: only the two terminal-injection requests are refused, on any fd.
             let io = |fd, req| run(prog, arch.audit_arch, arch.ioctl, fd, req);
             for fd in [0, 1, 2, 7] {
@@ -2146,6 +2203,13 @@ mod tests {
             ]
         );
         assert_eq!(arch.pidfd_send_signal, libc::SYS_pidfd_send_signal as u32);
+        assert_eq!(arch.fcntl, libc::SYS_fcntl as u32);
+        // The libc crate has no F_SETSIG or F_SETOWN_EX; both are 10 and 15 in
+        // asm-generic/fcntl.h, which x86_64, aarch64 and riscv64 share.
+        assert_eq!(F_SETOWN, libc::F_SETOWN as u32);
+        // FIOSETOWN and SIOCSPGRP (0x8901, 0x8902) are not in the libc crate for every target;
+        // they are the same on every Linux architecture (uapi/linux/sockios.h).
+        assert_eq!(TIOCSIG, libc::TIOCSIG as u32);
         assert_eq!(TIOCSTI, libc::TIOCSTI as u32);
         assert_eq!(TIOCLINUX, libc::TIOCLINUX as u32);
         assert_eq!(AF_UNIX, libc::AF_UNIX as u32);
@@ -2176,8 +2240,8 @@ mod tests {
 mod proofs {
     use super::*;
 
-    // Unwind bound 40: the longest program (x86_64, AF_UNIX allowed, network refused, signals
-    // limited to the process itself) is 32 instructions and the builder walks at most 38 ops.
+    // Unwind bound 48: the longest program (x86_64, AF_UNIX allowed, network refused, signals
+    // limited to the process itself) is 41 instructions and the builder walks at most 47 ops.
     // Kani fails if a loop needs more.
 
     /// Structure (every instruction in the emitted subset, every jump inside the program, a `ret`
@@ -2223,7 +2287,7 @@ mod proofs {
         };
         ($name:ident, $arch:expr, $unix:expr, $inet:expr, $pid:expr) => {
             #[kani::proof]
-            #[kani::unwind(40)]
+            #[kani::unwind(48)]
             fn $name() {
                 meets_spec($arch, $unix, $inet, $pid);
             }
@@ -2308,7 +2372,7 @@ mod proofs {
     }
 
     #[kani::proof]
-    #[kani::unwind(40)]
+    #[kani::unwind(48)]
     #[kani::should_panic]
     fn planted_tiocsti_not_checked() {
         planted(|p| {
@@ -2322,49 +2386,49 @@ mod proofs {
     }
 
     #[kani::proof]
-    #[kani::unwind(40)]
+    #[kani::unwind(48)]
     #[kani::should_panic]
     fn planted_eperm_becomes_allow() {
         planted(|p| set_ret(p, RET_ERRNO | EPERM, RET_ALLOW));
     }
 
     #[kani::proof]
-    #[kani::unwind(40)]
+    #[kani::unwind(48)]
     #[kani::should_panic]
     fn planted_eacces_becomes_allow() {
         planted(|p| set_ret(p, RET_ERRNO | EACCES, RET_ALLOW));
     }
 
     #[kani::proof]
-    #[kani::unwind(40)]
+    #[kani::unwind(48)]
     #[kani::should_panic]
     fn planted_arch_check_skipped() {
         planted(|p| p[1].jf = p[1].jt);
     }
 
     #[kani::proof]
-    #[kani::unwind(40)]
+    #[kani::unwind(48)]
     #[kani::should_panic]
     fn planted_tioclinux_not_checked() {
         planted(|p| set_jeq(p, BPF_JEQ_K, TIOCLINUX, 0xffff_0000));
     }
 
     #[kani::proof]
-    #[kani::unwind(40)]
+    #[kani::unwind(48)]
     #[kani::should_panic]
     fn planted_x32_not_refused() {
         planted(|p| set_jeq(p, BPF_JGE_K, 0x4000_0000, u32::MAX));
     }
 
     #[kani::proof]
-    #[kani::unwind(40)]
+    #[kani::unwind(48)]
     #[kani::should_panic]
     fn planted_io_uring_register_not_refused() {
         planted(|p| set_jeq(p, BPF_JEQ_K, 427, 0xffff_ffff));
     }
 
     #[kani::proof]
-    #[kani::unwind(40)]
+    #[kani::unwind(48)]
     #[kani::should_panic]
     fn planted_keyctl_not_refused() {
         // x86_64 keyctl is 250 (planted() builds the x86_64 program).
@@ -2372,7 +2436,7 @@ mod proofs {
     }
 
     #[kani::proof]
-    #[kani::unwind(40)]
+    #[kani::unwind(48)]
     #[kani::should_panic]
     fn planted_af_unix_check_tests_af_inet() {
         // The mode where only AF_UNIX is allowed: the family test is the whole decision.
@@ -2385,24 +2449,38 @@ mod proofs {
     }
 
     #[kani::proof]
-    #[kani::unwind(40)]
+    #[kani::unwind(48)]
     #[kani::should_panic]
     fn planted_signal_target_is_another_pid() {
         planted_signals(|p| set_jeq(p, BPF_JEQ_K, 4242, 4243));
     }
 
     #[kani::proof]
-    #[kani::unwind(40)]
+    #[kani::unwind(48)]
     #[kani::should_panic]
     fn planted_kill_not_checked() {
         planted_signals(|p| set_jeq(p, BPF_JEQ_K, 62, 0xffff_ffff));
     }
 
     #[kani::proof]
-    #[kani::unwind(40)]
+    #[kani::unwind(48)]
     #[kani::should_panic]
     fn planted_pidfd_send_signal_not_refused() {
         planted_signals(|p| set_jeq(p, BPF_JEQ_K, 424, 0xffff_ffff));
+    }
+
+    #[kani::proof]
+    #[kani::unwind(48)]
+    #[kani::should_panic]
+    fn planted_f_setsig_not_refused() {
+        planted_signals(|p| set_jeq(p, BPF_JEQ_K, F_SETSIG, 0xffff_ffff));
+    }
+
+    #[kani::proof]
+    #[kani::unwind(48)]
+    #[kani::should_panic]
+    fn planted_tiocsig_not_refused() {
+        planted_signals(|p| set_jeq(p, BPF_JEQ_K, TIOCSIG, 0xffff_ffff));
     }
 
     /// REQ-ZW-005, REQ-ZW-006, REQ-ZW-009 end to end, from the profile and the kernel ABI to the
@@ -2458,19 +2536,19 @@ mod proofs {
     }
 
     #[kani::proof]
-    #[kani::unwind(40)]
+    #[kani::unwind(48)]
     fn socket_verdict_follows_the_profile_x86_64() {
         socket_verdict_follows_the_profile(X86_64);
     }
 
     #[kani::proof]
-    #[kani::unwind(40)]
+    #[kani::unwind(48)]
     fn socket_verdict_follows_the_profile_aarch64() {
         socket_verdict_follows_the_profile(AARCH64);
     }
 
     #[kani::proof]
-    #[kani::unwind(40)]
+    #[kani::unwind(48)]
     fn socket_verdict_follows_the_profile_riscv64() {
         socket_verdict_follows_the_profile(RISCV64);
     }

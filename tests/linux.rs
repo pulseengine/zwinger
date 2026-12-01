@@ -339,6 +339,13 @@ fn probe_entry() {
             // Signal 0: the permission check without a signal.
             "kill" => libc::kill(arg.parse().unwrap(), 0),
             "kill_self" => libc::kill(libc::getpid(), 0),
+            // Make another process the owner of a pipe end, so SIGIO (or the F_SETSIG signal)
+            // would go to it.
+            "setown" => {
+                let mut fds = [0i32; 2];
+                assert_eq!(libc::pipe(fds.as_mut_ptr()), 0);
+                libc::fcntl(fds[0], libc::F_SETOWN, arg.parse::<i32>().unwrap())
+            }
             // A forked child of the probe: same sandbox, another PID. It exits by itself, since
             // under signals: self nothing can signal it.
             "kill_child" => {
@@ -1122,6 +1129,7 @@ fn the_tenant_preset_refuses_what_the_same_probe_does_unconfined() {
         ("open", s(&secret), libc::EACCES),
         ("tcp_connect", addr.as_str(), libc::EACCES),
         ("kill", other_pid.as_str(), libc::EPERM),
+        ("setown", other_pid.as_str(), libc::EPERM),
     ] {
         let u = probe_unconfined(what, arg);
         assert_eq!(

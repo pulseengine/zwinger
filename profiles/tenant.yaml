@@ -18,9 +18,11 @@
 #   read_if_present list;
 # - signals to itself only (`signals: self`): on Linux a seccomp rule allows kill, tkill,
 #   tgkill, rt_sigqueueinfo and rt_tgsigqueueinfo only to the PID the tenant was started with,
-#   and refuses pidfd_send_signal, on every Landlock ABI. A forked child of the tenant has
-#   another PID and cannot signal anything, itself included. On macOS Seatbelt allows signals
-#   to the signalling process itself.
+#   and refuses pidfd_send_signal and the calls that make the kernel signal another process
+#   later (fcntl F_SETOWN, F_SETOWN_EX, F_SETSIG; ioctl FIOSETOWN, SIOCSPGRP, TIOCSIG), on
+#   every Landlock ABI. A forked child of the tenant keeps the tenant's PID in its filter and
+#   cannot signal anything, itself included. On macOS Seatbelt allows signals to the
+#   signalling process itself.
 #
 # What it is refused: opening any other file (EACCES), every socket but UNIX sockets in its
 # per-session socket directory (EACCES; below Landlock ABI 9 every UNIX socket), signals to any
@@ -33,6 +35,10 @@
 # - below Landlock ABI 5 (Linux 6.10): ioctls on device files the tenant already holds;
 # - file metadata (stat) anywhere the tenant's user may traverse: Landlock never restricts it,
 #   and zwinger's macOS base policy allows it for path resolution;
+# - a forked child that outlives the tenant: below Landlock ABI 6, if the kernel reuses the
+#   tenant's PID, that child can signal the PID's new holder. End the tenant's descendants
+#   with it (start it in its own process group or cgroup and kill that);
+# - on macOS, SIGIO and SIGURG from an fcntl(F_SETOWN) owner: not measured;
 # - CPU, memory and time: a tenant can spin or allocate until its runtime stops it.
 
 name: tenant

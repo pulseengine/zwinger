@@ -369,10 +369,16 @@ artifacts:
       tkill, tgkill, rt_sigqueueinfo and rt_tgsigqueueinfo name the target process in their
       first argument, which the filter compares with that PID (the low 32 bits, all the kernel
       reads of a pid_t); pidfd_send_signal names it through a descriptor the filter cannot
-      compare, so it is refused. Consequence: a process the tenant forks has another PID and
-      can signal nothing, itself included. macOS takes back Seatbelt's same-sandbox rule with
-      (deny signal) and (allow signal (target self)), the last matching rule winning. Not
-      covered: SIGIO and SIGURG that the kernel sends to an owner set with fcntl(F_SETOWN).
+      compare, so it is refused. The calls that make the kernel signal another process later
+      are refused too: fcntl F_SETOWN, F_SETOWN_EX and F_SETSIG (the owner of SIGIO and
+      SIGURG, and any signal number in their place) and ioctl FIOSETOWN, SIOCSPGRP and TIOCSIG.
+      Consequences: a process the tenant forks keeps the filter with the tenant's PID and can
+      signal nothing, itself included; if the tenant exits and its PID is reused, below ABI 6
+      such a process can signal the PID's new holder (from ABI 6 Landlock's scoping refuses
+      it), which a host runtime closes by ending the tenant's descendants with it. macOS takes
+      back Seatbelt's same-sandbox rule with (deny signal) and (allow signal (target self)),
+      the last matching rule winning; whether that covers SIGIO from an F_SETOWN owner is not
+      measured.
     rationale: >
       Declaring the gap leaves tenants able to signal each other on the kernels CI and the
       runner fleet run (ABI 4). Refusing every signal also stops a tenant raising one at itself
@@ -393,7 +399,8 @@ artifacts:
       the_tenant_preset_refuses_what_the_same_probe_does_unconfined: the preset rendered
       through zwinger init for the test binary; opening a file, connecting to a TCP listener
       and signalling another process succeed unconfined and are refused under it (Linux:
-      EACCES, EACCES, EPERM; macOS: EPERM); signalling a forked child is refused under it and
+      EACCES, EACCES, EPERM; macOS: EPERM), and on Linux so is making another process the
+      F_SETOWN owner of a pipe (EPERM); signalling a forked child is refused under it and
       succeeds with signals: sandbox; signalling itself and writing to inherited stdout work.
       src/presets.rs: the rendered preset parses to exactly one read grant, no write grant,
       network none and signals self.
@@ -412,7 +419,8 @@ artifacts:
       src/linux.rs proofs: seccomp_{x86_64,aarch64,riscv64}_self_signals and
       seccomp_x86_64_unix_self_signals check the shipped program against seccomp_spec for a
       symbolic PID and every (audit_arch, nr, arg0, arg1). Planted controls (should_panic):
-      the compared PID changed, kill unchecked, pidfd_send_signal not refused. The unit tests
+      the compared PID changed, kill unchecked, pidfd_send_signal, F_SETSIG and TIOCSIG not
+      refused. The unit tests
       run the same comparison on a grid per architecture, and the_native_table_matches_libc
       checks the syscall numbers against the C library on each CI architecture.
     links:
