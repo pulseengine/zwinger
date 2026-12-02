@@ -77,12 +77,12 @@ Outside zwinger's code, it trusts:
 - `thiserror-impl v2.0.21 (proc-macro)`
 - `typenum v1.20.1`
 - `unicode-ident v1.0.27`
-- `verus_builtin v0.0.0-2026-11-01-0251`
-- `verus_builtin_macros v0.0.0-2026-11-01-0251 (proc-macro)`
+- `verus_builtin v0.0.0-2026-11-22-0344`
+- `verus_builtin_macros v0.0.0-2026-11-22-0344 (proc-macro)`
 - `verus_prettyplease v0.0.0-2026-11-01-0251`
-- `verus_state_machines_macros v0.0.0-2026-11-01-0251 (proc-macro)`
+- `verus_state_machines_macros v0.0.0-2026-11-22-0344 (proc-macro)`
 - `verus_syn v0.0.0-2026-11-01-0251`
-- `vstd v0.0.0-2026-11-01-0251`
+- `vstd v0.0.0-2026-11-22-0344`
 - `zmij v1.0.23`
 <!-- trusted-base:end -->
 
