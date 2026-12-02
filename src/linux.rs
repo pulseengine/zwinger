@@ -1949,6 +1949,8 @@ mod tests {
     }
 
     // rivet: verifies REQ-ZW-047
+    // /proc/self exists only on Linux; elsewhere the uid falls back to u32::MAX.
+    #[cfg(target_os = "linux")]
     #[test]
     fn the_runtime_directory_is_named_by_the_users_uid() {
         use std::os::unix::fs::MetadataExt;
