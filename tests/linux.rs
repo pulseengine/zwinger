@@ -113,6 +113,36 @@ impl Scene {
     }
 }
 
+/// Record that a test did not run its checks on this kernel. CI turns each record into a notice
+/// and a job-summary line, so a skip is never read as a pass.
+fn skipped(test: &str, reason: &str) {
+    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("skipped");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join(test), format!("{test}: {reason}\n")).unwrap();
+    eprintln!("skipped: {test}: {reason}");
+}
+
+/// On a host where this user has a systemd manager, `unix_sockets: unfiltered` is refused
+/// (SC-ZW-23). Check that refusal, record the skip, and tell the caller to stop.
+fn user_manager_refuses(sc: &Scene, test: &str) -> bool {
+    if zwinger::linux::user_manager_unreachable(&zwinger::linux::user_runtime_dir()).is_ok() {
+        return false;
+    }
+    let o = sc.check();
+    assert_eq!(
+        o.status.code(),
+        Some(78),
+        "{}",
+        String::from_utf8_lossy(&o.stderr)
+    );
+    assert!(String::from_utf8_lossy(&o.stderr).contains("systemd-run --user"));
+    skipped(
+        test,
+        "this user has a systemd manager, so unix_sockets: unfiltered is refused (SC-ZW-23)",
+    );
+    true
+}
+
 fn sh(script: &str) -> Vec<String> {
     vec!["/bin/sh".into(), "-c".into(), script.into()]
 }
@@ -534,6 +564,12 @@ fn unfiltered_network_allows_egress_but_paths_stay_confined() {
 fn unfiltered_unix_sockets_reach_sockets_outside_the_profile() {
     // The opt-in does what it says: this is the documented hole, not a leak.
     let sc = Scene::new("network:\n  unix_sockets: \"unfiltered\"\n");
+    if user_manager_refuses(
+        &sc,
+        "unfiltered_unix_sockets_reach_sockets_outside_the_profile",
+    ) {
+        return;
+    }
     let path = sc.path("o/agent.sock");
     let _l = UnixListener::bind(&path).unwrap();
     let o = probe(&sc, "unix_connect", s(&path));
@@ -861,7 +897,13 @@ fn unix_sockets_connect_only_in_socket_directories() {
     if kernel_abi() < zwinger::linux::UNIX_SOCKET_ABI {
         // Below Landlock ABI 9, socket(AF_UNIX) is refused outright under mode none
         // (unix_sockets_follow_the_kernel_abi), so there is nothing to connect with.
-        eprintln!("skipped: needs Landlock ABI 9");
+        skipped(
+            "unix_sockets_connect_only_in_socket_directories",
+            &format!(
+                "needs Landlock ABI 9, this kernel has {} (#41)",
+                kernel_abi()
+            ),
+        );
         return;
     }
     let sc = Scene::new("");
@@ -1063,6 +1105,13 @@ fn the_runner_profile_decides_unix_sockets_as_its_header_says() {
         with, text,
         "the template's network section moved; update this test"
     );
+    if zwinger::linux::user_manager_unreachable(&zwinger::linux::user_runtime_dir()).is_err() {
+        skipped(
+            "the_runner_profile_decides_unix_sockets_as_its_header_says (opt-in half)",
+            "this user has a systemd manager, so unix_sockets: unfiltered is refused (SC-ZW-23)",
+        );
+        return;
+    }
     let o = run(&with, "s2");
     assert_eq!(
         o.status.code(),

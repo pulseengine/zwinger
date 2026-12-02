@@ -285,3 +285,20 @@ artifacts:
     links:
       - type: prevents-sec-hazard
         target: SH-ZW-17
+
+  - id: SC-ZW-23
+    type: sec-constraint
+    title: UNIX sockets stay confined, and unfiltered is refused where a service manager listens
+    status: approved
+    description: >
+      From Landlock ABI 9 a confined session connects only in its socket directory and
+      unix_socket_dirs; below ABI 9 confined refuses socket(AF_UNIX) outright, and the startup
+      line names the kernel limit. unix_sockets unfiltered must be stated, is named as
+      unrestricted at startup, and is refused on Linux while the user's runtime directory
+      exists (a systemd manager there would let systemd-run --user leave the sandbox); checked once
+      before confining, so a manager started later needs a mount namespace to close (#61). The residual under unfiltered is the
+      host's socket inventory (docker, an ssh-agent, the system bus), which zwinger does not
+      enforce and the deployment must keep out of reach.
+    links:
+      - type: prevents-sec-hazard
+        target: SH-ZW-4

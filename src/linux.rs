@@ -139,10 +139,18 @@ impl Enforcement {
 
     /// The single startup line written to stderr (the journal, under systemd).
     pub fn summary(&self, name: &str, plan: &Plan) -> String {
+        // Name the kernel limit, so a log shows why UNIX sockets are refused or unrestricted.
         let unix = match (self.unix_sockets, self.resolve_unix) {
-            (false, _) => "refused",
-            (true, true) => "confined to socket directories",
-            (true, false) => "unfiltered",
+            (false, _) => format!(
+                "refused (path rules need Landlock ABI {UNIX_SOCKET_ABI}; this kernel: {})",
+                self.abi
+            ),
+            (true, true) => "confined to socket directories".to_string(),
+            (true, false) if self.abi < UNIX_SOCKET_ABI => format!(
+                "unrestricted (unix_sockets = unfiltered; Landlock ABI {})",
+                self.abi
+            ),
+            (true, false) => "unrestricted (unix_sockets = unfiltered)".to_string(),
         };
         let network = match self.network {
             NetworkMode::None => "none",
@@ -456,8 +464,41 @@ pub fn check_carve_outs(
     }))
 }
 
+/// `/run/user/<uid>` of the user running zwinger, the uid read from `/proc/self` (no environment).
+pub fn user_runtime_dir() -> PathBuf {
+    use std::os::unix::fs::MetadataExt;
+    let uid = std::fs::metadata("/proc/self")
+        .map(|m| m.uid())
+        .unwrap_or(u32::MAX);
+    PathBuf::from(format!("/run/user/{uid}"))
+}
+
+/// `unix_sockets: unfiltered` lets the session connect to any UNIX socket its user can reach.
+/// A user with a runtime directory has, or can have, a systemd manager whose sockets would let
+/// the session start a process outside the sandbox (`systemd-run --user`), so the profile is
+/// refused while that directory exists (SC-ZW-23). This is checked once, before confining: a
+/// manager that starts later (a login, or lingering enabled by an administrator) is not seen,
+/// and closing that needs a mount namespace that hides the directory (#61).
+pub fn user_manager_unreachable(runtime_dir: &Path) -> Result<(), String> {
+    if std::fs::symlink_metadata(runtime_dir).is_ok() {
+        return Err(format!(
+            "network.unix_sockets: unfiltered would let the session reach the user's systemd \
+             manager under {}, which starts processes outside the sandbox (systemd-run --user); \
+             refusing. Keep unix_sockets confined, or run as a user without lingering or a \
+             login session",
+            runtime_dir.display()
+        ));
+    }
+    Ok(())
+}
+
 /// Resolve the profile's paths and refuse anything Landlock cannot enforce as written.
 pub fn plan(p: &Profile) -> Result<Plan, String> {
+    plan_in(p, &user_runtime_dir())
+}
+
+/// [`plan`] with the user's runtime directory given, so the guard can be tested anywhere.
+fn plan_in(p: &Profile, runtime_dir: &Path) -> Result<Plan, String> {
     if !p.network.allow.is_empty() {
         return Err(format!(
             "network.allow lists {} host(s); Landlock filters ports, not hosts, and the Linux \
@@ -480,6 +521,9 @@ pub fn plan(p: &Profile) -> Result<Plan, String> {
              yet (zwinger#14); remove it, or use mode = \"unfiltered\" and say so"
                 .into(),
         );
+    }
+    if p.network.unix_sockets == UnixSockets::Unfiltered {
+        user_manager_unreachable(runtime_dir)?;
     }
     let mut skipped = Vec::new();
     let read = grants(p.reads(), &mut skipped)?;
@@ -1491,8 +1535,8 @@ mod tests {
         assert_eq!(
             e.summary("runner19", &plan),
             "zwinger: runner19 confined: landlock abi 4; 0 read, 0 write grants (absent, \
-             skipped: /opt/x); network: unfiltered; unix sockets: refused; denial audit log: off \
-             (abi 7); not enforced: network (mode = unfiltered), device ioctls (abi 5), signal \
+             skipped: /opt/x); network: unfiltered; unix sockets: refused (path rules need Landlock ABI \
+             9; this kernel: 4); denial audit log: off (abi 7); not enforced: network (mode = unfiltered), device ioctls (abi 5), signal \
              scoping (abi 6)"
         );
         let plan = Plan {
@@ -1511,9 +1555,25 @@ mod tests {
         );
         let e = enforcement(10, &net(NetworkMode::None, UnixSockets::Unfiltered)).unwrap();
         assert!(e.summary("a", &plan).ends_with(
-            "unix sockets: unfiltered; denial audit log: on; not enforced: unix socket \
-             connections (unix_sockets = unfiltered)"
+            "unix sockets: unrestricted (unix_sockets = unfiltered); denial audit log: on; not \
+             enforced: unix socket connections (unix_sockets = unfiltered)"
         ));
+        let e = enforcement(4, &net(NetworkMode::Unfiltered, UnixSockets::Unfiltered)).unwrap();
+        assert!(
+            e.summary("r", &plan).contains(
+                "unix sockets: unrestricted (unix_sockets = unfiltered; Landlock ABI 4);"
+            ),
+            "{}",
+            e.summary("r", &plan)
+        );
+        // At ABI 9 the kernel could confine them, so the line names only the profile's choice.
+        let e = enforcement(9, &net(NetworkMode::None, UnixSockets::Unfiltered)).unwrap();
+        assert!(
+            e.summary("r", &plan)
+                .contains("unix sockets: unrestricted (unix_sockets = unfiltered);"),
+            "{}",
+            e.summary("r", &plan)
+        );
     }
 
     // ---- plan(profile) ----
@@ -1992,6 +2052,49 @@ mod tests {
         assert!(!enf.self_signals);
         let s = enf.summary("t", &plan);
         assert!(!s.contains("own process"), "{s}");
+    }
+
+    // rivet: verifies REQ-ZW-047
+    #[test]
+    fn unfiltered_unix_sockets_are_refused_where_a_user_manager_listens() {
+        let t = tree();
+        let run = t.0.join("run-user");
+        assert!(
+            user_manager_unreachable(&run).is_ok(),
+            "no runtime directory: allowed"
+        );
+        // An empty runtime directory already refuses: a manager can start in it later.
+        std::fs::create_dir_all(&run).unwrap();
+        let e = user_manager_unreachable(&run).unwrap_err();
+        assert!(e.contains("systemd-run --user"), "{e}");
+        std::fs::create_dir_all(run.join("systemd")).unwrap();
+        std::fs::write(run.join("systemd/private"), "").unwrap();
+        assert!(
+            user_manager_unreachable(&run).is_err(),
+            "with the manager's socket present"
+        );
+        // plan applies the guard to unfiltered only: confined passes with the directory present,
+        // and unfiltered passes once it is gone.
+        let unfiltered = profile(&t, "network:\n  unix_sockets: unfiltered\n");
+        let e = plan_in(&unfiltered, &run).unwrap_err();
+        assert!(e.contains("systemd-run --user"), "{e}");
+        assert!(plan_in(&profile(&t, ""), &run).is_ok(), "confined");
+        std::fs::remove_dir_all(&run).unwrap();
+        assert!(plan_in(&unfiltered, &run).is_ok(), "no runtime directory");
+    }
+
+    // rivet: verifies REQ-ZW-047
+    // /proc/self exists only on Linux; elsewhere the uid falls back to u32::MAX.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_runtime_directory_is_named_by_the_users_uid() {
+        use std::os::unix::fs::MetadataExt;
+        let t = tree();
+        let mine = std::fs::metadata(&t.0).unwrap().uid();
+        assert_eq!(
+            user_runtime_dir(),
+            PathBuf::from(format!("/run/user/{mine}"))
+        );
     }
 
     // rivet: verifies REQ-ZW-005
