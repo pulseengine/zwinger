@@ -430,3 +430,20 @@ artifacts:
     links:
       - type: verifies
         target: REQ-ZW-049
+  - id: REQ-ZW-050
+    type: requirement
+    title: "A session whose module store the session can write is refused before it starts"
+    status: proposed
+    description: >
+      Proposed, 2026-12-02, for kapsel loading signed WebAssembly modules as tools instead of
+      spawning native ones (kapsel#140). A profile may name the directories kapsel loads tool
+      modules from. zwinger resolves them like grants and refuses the session (exit 78) when one
+      lies at or inside a write grant, or contains one, unless a deny_write covers it; the
+      refusal names the directory and the grant. Each module directory is granted read, never
+      write, and reaches the command in ZWINGER_GRANTS so kapsel loads only from there (an
+      added key in the grants schema, for the owner to decide). Which modules are loadable
+      (signers, digests) is kapsel's choice; zwinger only makes the store tamper-proof for the
+      session.
+    links:
+      - type: constraint-satisfies
+        target: SC-ZW-24

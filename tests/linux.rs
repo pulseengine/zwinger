@@ -355,6 +355,41 @@ fn probe_entry() {
                         .unwrap_or_else(|e| e.raw_os_error().unwrap_or(1)),
                 )
             }
+            // Map a file executable, as a wasm runtime maps precompiled code or the loader maps
+            // a library.
+            "map_exec" => {
+                let p = std::ffi::CString::new(arg.as_str()).unwrap();
+                let fd = libc::open(p.as_ptr(), libc::O_RDONLY);
+                if fd < 0 {
+                    -1
+                } else {
+                    let m = libc::mmap(
+                        std::ptr::null_mut(),
+                        4096,
+                        libc::PROT_READ | libc::PROT_EXEC,
+                        libc::MAP_PRIVATE,
+                        fd,
+                        0,
+                    );
+                    if m == libc::MAP_FAILED { -1 } else { 0 }
+                }
+            }
+            // Make anonymous memory executable, as a JIT does.
+            "anon_exec" => {
+                let m = libc::mmap(
+                    std::ptr::null_mut(),
+                    4096,
+                    libc::PROT_READ | libc::PROT_WRITE,
+                    libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                    -1,
+                    0,
+                );
+                if m == libc::MAP_FAILED {
+                    -1
+                } else {
+                    libc::mprotect(m, 4096, libc::PROT_READ | libc::PROT_EXEC)
+                }
+            }
             "open" => {
                 let p = std::ffi::CString::new(arg.as_str()).unwrap();
                 libc::open(p.as_ptr(), libc::O_RDONLY)
@@ -696,6 +731,42 @@ fn without_noexec_the_same_file_runs_confined() {
 #[test]
 fn noexec_inside_a_write_grant_is_refused_end_to_end() {
     refused("noexec: [\"@/w/sub\"]\n");
+}
+
+/// A measurement, not an enforcement claim: noexec refuses execve, but
+/// Landlock checks its execute right when a file is opened for exec, not when it is mapped. So
+/// a file in a noexec tree can still be mapped executable, as a wasm runtime maps precompiled
+/// code, and anonymous memory can still be made executable, as a JIT does. The expected values
+/// are that prediction; if a runner refuses either, this test fails and the docs change.
+#[test]
+fn noexec_does_not_cover_executable_mappings() {
+    let sc = Scene::new("noexec: [\"@/w\"]\n");
+    let t = copy_true(&sc);
+    assert_eq!(
+        probe_unconfined("map_exec", s(&t)).status.code(),
+        Some(0),
+        "control: map_exec unconfined"
+    );
+    assert_eq!(
+        probe_unconfined("anon_exec", "").status.code(),
+        Some(0),
+        "control: anon_exec unconfined"
+    );
+    assert_eq!(
+        sc.run(&[s(&t)]).status.code(),
+        Some(126),
+        "execve under noexec"
+    );
+    assert_eq!(
+        probe(&sc, "map_exec", s(&t)).status.code(),
+        Some(0),
+        "mapping a noexec file executable"
+    );
+    assert_eq!(
+        probe(&sc, "anon_exec", "").status.code(),
+        Some(0),
+        "making anonymous memory executable"
+    );
 }
 
 /// Every event file in `dir`, parsed.
