@@ -92,6 +92,8 @@ This keeps the session from inheriting these settings from the shell that starte
 
 ## UNIX sockets
 
+On Linux this needs Landlock ABI 9. Below it, `confined` refuses `socket(AF_UNIX)` with EACCES, and the startup line says so: `unix sockets: refused (path rules need Landlock ABI 9; this kernel: 4)`. `unix_sockets: unfiltered` allows every UNIX socket the user can reach, and the startup line says `unrestricted`. On Linux zwinger refuses `unfiltered` when the user has a runtime directory (`/run/user/<uid>` exists), where a systemd manager runs or can start, because `systemd-run --user` would start a process outside the sandbox. The check runs once before confining; a manager that starts later (a login, or lingering enabled by an administrator) is not seen until a mount namespace can hide the directory (#61). Everything else the user can reach (docker, an ssh-agent, the system bus) is the host's to keep out of reach.
+
 While `unix_sockets` is `confined`, the session may create sockets in its write trees but connect only to sockets in two places:
 - the per-session socket directory zwinger creates before confining, passed as `ZWINGER_SOCKET_DIR`, where the session's own processes can meet;
 - the directories the profile lists:

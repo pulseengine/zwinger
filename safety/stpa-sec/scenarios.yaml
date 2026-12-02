@@ -666,3 +666,28 @@ artifacts:
       attack-vector: local
       attacker-type: insider
       causal-factors: [Landlock rights cover content, not metadata]
+
+  - id: SSC-ZW-35
+    type: sec-scenario
+    title: A job leaves the sandbox through the user's systemd manager
+    status: approved
+    description: >
+      A CI runner runs with unix_sockets unfiltered because its build cache needed a UNIX
+      socket, on a kernel below Landlock ABI 9, where connects cannot be limited to granted
+      paths. The runner user has lingering on, so its systemd manager listens under
+      /run/user/<uid>. A job runs systemd-run --user, and the manager starts a process outside the
+      sandbox with the user's full access. Measured on the fleet (2026-12-01): one of the
+      inspected runners has such a manager; the build cache was moved to TCP instead, so UNIX
+      sockets stay refused on the runners.
+    links:
+      - type: caused-by-sec-uca
+        target: SUCA-ZW-33
+      - type: leads-to-sec-hazard
+        target: SH-ZW-4
+    fields:
+      scenario-type: adversarial-control-path
+      attack-vector: local
+      attacker-type: insider
+      causal-factors:
+        - unix_sockets unfiltered below Landlock ABI 9
+        - a per-user service manager reachable over a UNIX socket
