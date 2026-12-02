@@ -330,6 +330,106 @@ artifacts:
       - type: verifies
         target: REQ-ZW-045
 
+  - id: REQ-ZW-048
+    type: requirement
+    title: "A tenant preset confines one process to its own binary, no network and its own signals"
+    status: implemented
+    release: v0.2.0
+    description: >
+      zwinger ships a preset, tenant, for one process a host runtime starts per tenant
+      (zwinger#80, consumed by gale's hosted port). Rendered with the tenant's executable, it
+      grants reading and executing that file and the system's shared libraries, nothing else:
+      opening any other file, every IP socket and every signal to another process is refused,
+      while descriptors the runtime passed in keep working. A paired test runs each refused
+      operation unconfined first, so the refusal is confinement, not a broken probe.
+
+  - id: REQ-ZW-049
+    type: requirement
+    title: "signals: self limits a session's signals to its own process on every kernel"
+    status: implemented
+    release: v0.2.0
+    description: >
+      A profile may say signals: self. The session can then send signals only to its own
+      process: on Linux on every Landlock ABI, including below ABI 6 where Landlock does not
+      scope signals at all, and on macOS narrower than Seatbelt's same-sandbox rule. On macOS the
+      session's own child processes stay signallable (Seatbelt's self target matches them, as
+      measured), and zwinger reports that as not enforced. Signals to another process, a process group, every process, or through a pidfd are refused with
+      EPERM. The default, signals: sandbox, keeps the backend's own scoping.
+
+  - id: DD-ZW-029
+    type: design-decision
+    title: "signals: self is a seccomp comparison against the PID zwinger confines"
+    status: approved
+    release: v0.2.0
+    description: >
+      Owner decision 2026-12-01 (zwinger#80): allow signals only to the tenant itself rather
+      than declaring the gap below Landlock ABI 6 or refusing every signal.
+    decision: >
+      zwinger installs
+      the filter in its own process and then execs, so its PID is the command's PID. kill,
+      tkill, tgkill, rt_sigqueueinfo and rt_tgsigqueueinfo name the target process in their
+      first argument, which the filter compares with that PID (the low 32 bits, all the kernel
+      reads of a pid_t); pidfd_send_signal names it through a descriptor the filter cannot
+      compare, so it is refused. The calls that make the kernel signal another process later
+      are refused too: fcntl F_SETOWN, F_SETOWN_EX and F_SETSIG (the owner of SIGIO and
+      SIGURG, and any signal number in their place) and ioctl FIOSETOWN, SIOCSPGRP and TIOCSIG.
+      Consequences: a process the tenant forks keeps the filter with the tenant's PID and can
+      signal nothing, itself included; if the tenant exits and its PID is reused, below ABI 6
+      such a process can signal the PID's new holder (from ABI 6 Landlock's scoping refuses
+      it), which a host runtime closes by ending the tenant's descendants with it. macOS takes
+      back Seatbelt's same-sandbox rule with (deny signal) and (allow signal (target self)),
+      the last matching rule winning. Measured on the macOS runner, (target self) also
+      matches the process's own children (signal 0 and SIGTERM both succeed), so macOS declares
+      that as not enforced (owner decision, 2026-12-02); whether it covers SIGIO from an
+      F_SETOWN owner is not measured.
+    rationale: >
+      Declaring the gap leaves tenants able to signal each other on the kernels CI and the
+      runner fleet run (ABI 4). Refusing every signal also stops a tenant raising one at itself
+      (abort, a runtime's own timers). A tenant's PID is known and fixed when zwinger confines,
+      so one comparison per signal syscall is enough, and the program stays inside the
+      seccomp spec the Kani proofs cover.
+    links:
+      - type: satisfies
+        target: REQ-ZW-049
+
+  - id: VER-ZW-023
+    type: verification
+    title: "The tenant preset refuses what the same probe does unconfined"
+    status: implemented
+    method: test
+    description: >
+      tests/linux.rs and tests/macos.rs
+      the_tenant_preset_refuses_what_the_same_probe_does_unconfined: the preset rendered
+      through zwinger init for the test binary; opening a file, connecting to a TCP listener
+      and signalling another process succeed unconfined and are refused under it (Linux:
+      EACCES, EACCES, EPERM; macOS: EPERM), and on Linux so is making another process the
+      F_SETOWN owner of a pipe (EPERM); signalling a forked child is refused under it on Linux and
+      succeeds with signals: sandbox, and on macOS succeeds (the declared gap, signal 0 and
+      SIGTERM); signalling itself and writing to inherited stdout work.
+      src/presets.rs: the rendered preset parses to exactly one read grant, no write grant,
+      network none and signals self.
+    links:
+      - type: verifies
+        target: REQ-ZW-048
+      - type: verifies
+        target: REQ-ZW-049
+
+  - id: VER-ZW-024
+    type: verification
+    title: "Kani: the seccomp program with signals: self meets its spec for every PID"
+    status: implemented
+    method: analysis
+    description: >
+      src/linux.rs proofs: seccomp_{x86_64,aarch64,riscv64}_self_signals and
+      seccomp_x86_64_unix_self_signals check the shipped program against seccomp_spec for a
+      symbolic PID and every (audit_arch, nr, arg0, arg1). Planted controls (should_panic):
+      the compared PID changed, kill unchecked, pidfd_send_signal, F_SETSIG and TIOCSIG not
+      refused. The unit tests
+      run the same comparison on a grid per architecture, and the_native_table_matches_libc
+      checks the syscall numbers against the C library on each CI architecture.
+    links:
+      - type: verifies
+        target: REQ-ZW-049
   - id: REQ-ZW-050
     type: requirement
     title: "A session whose module store the session can write is refused before it starts"

@@ -218,6 +218,37 @@ fn probe_entry() {
                 Ok(())
             }
         },
+        // Signal 0: the permission check without a signal.
+        "kill" => sig(arg.parse().unwrap()),
+        // SAFETY: getpid has no preconditions.
+        "kill_self" => sig(unsafe { libc::getpid() }),
+        // A forked child of the probe: same sandbox, another PID. It exits by itself, since
+        // under signals: self nothing can signal it.
+        // SAFETY: the child only sleeps and exits.
+        "kill_child" => match unsafe { libc::fork() } {
+            0 => unsafe {
+                libc::sleep(2);
+                libc::_exit(0)
+            },
+            pid => sig(pid),
+        },
+        // A real signal, not the permission check alone: SIGTERM ends the child, reaped here.
+        "term_child" => match unsafe { libc::fork() } {
+            0 => unsafe {
+                libc::sleep(2);
+                libc::_exit(0)
+            },
+            pid => {
+                // SAFETY: kill and waitpid on the child this process just forked.
+                let r = if unsafe { libc::kill(pid, libc::SIGTERM) } == 0 {
+                    Ok(())
+                } else {
+                    Err(std::io::Error::last_os_error())
+                };
+                unsafe { libc::waitpid(pid, std::ptr::null_mut(), 0) };
+                r
+            }
+        },
         other => panic!("unknown probe {other}"),
     };
     std::process::exit(r.map(|_| 0).unwrap_or_else(|e| {
@@ -870,4 +901,108 @@ exit 0"#;
         "{}",
         String::from_utf8_lossy(&o.stderr)
     );
+}
+
+fn sig(pid: i32) -> std::io::Result<()> {
+    // SAFETY: kill with signal 0 only checks permission.
+    if unsafe { libc::kill(pid, 0) } == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+
+/// The tenant preset rendered through `zwinger init` for this test binary, which is the tenant.
+fn tenant_profile(dir: &Path) -> PathBuf {
+    let exe = std::env::current_exe().unwrap();
+    let out = dir.join("tenant.yaml");
+    let o = Command::new(ZWINGER)
+        .args(["init", "--preset", "tenant", "--var"])
+        .arg(format!("binary={}", s(&exe)))
+        .arg("--output")
+        .arg(&out)
+        .output()
+        .unwrap();
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    out
+}
+
+fn tenant_probe(profile: &Path, what: &str, arg: &str) -> Output {
+    let exe = std::env::current_exe().unwrap();
+    Command::new(ZWINGER)
+        .env("ZWINGER_EVENTS_DIR", "")
+        .env("ZWINGER_PROBE", what)
+        .env("ZWINGER_PROBE_ARG", arg)
+        .arg("run")
+        .arg(profile)
+        .arg("--")
+        .args([
+            s(&exe),
+            "--exact",
+            "probe_entry",
+            "--test-threads=1",
+            "--nocapture",
+        ])
+        .output()
+        .unwrap()
+}
+
+// The paired test a host runtime's protection gate reuses (zwinger#80): each operation succeeds
+// unconfined and is refused under the rendered preset, and the tenant can still signal itself.
+// rivet: verifies REQ-ZW-048
+// rivet: verifies REQ-ZW-049
+#[test]
+fn the_tenant_preset_refuses_what_the_same_probe_does_unconfined() {
+    let dir =
+        Dir(PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+            .join(format!("tenant-{}", std::process::id())));
+    std::fs::create_dir_all(&dir.0).unwrap();
+    let secret = dir.0.join("secret");
+    std::fs::write(&secret, "secret-data\n").unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap().to_string();
+    let mut other = Command::new("/bin/sleep").arg("60").spawn().unwrap();
+    let other_pid = other.id().to_string();
+    let profile = tenant_profile(&dir.0);
+
+    for (what, arg) in [
+        ("read", s(&secret)),
+        ("tcp_connect", addr.as_str()),
+        ("kill", other_pid.as_str()),
+    ] {
+        assert_eq!(
+            probe_unconfined(what, arg),
+            Some(0),
+            "unconfined {what} {arg}"
+        );
+        let c = tenant_probe(&profile, what, arg);
+        assert_eq!(
+            c.status.code(),
+            Some(EPERM),
+            "tenant {what} {arg}: {}",
+            String::from_utf8_lossy(&c.stderr)
+        );
+    }
+    // Measured on the macOS runner: Seatbelt's (target self) also matches the process's own
+    // children, so signal 0 and SIGTERM to a forked child both succeed under signals: self. zwinger
+    // declares this as not enforced on macOS (macos::not_enforced); Linux refuses both. A change
+    // in Seatbelt that starts refusing them fails here, so the declaration can be dropped.
+    for what in ["kill_child", "term_child"] {
+        let c = tenant_probe(&profile, what, "");
+        assert_eq!(
+            c.status.code(),
+            Some(0),
+            "tenant {what}, declared gap: {}",
+            String::from_utf8_lossy(&c.stderr)
+        );
+    }
+    let c = tenant_probe(&profile, "kill_self", "");
+    assert_eq!(
+        c.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&c.stderr)
+    );
+    other.kill().unwrap();
+    other.wait().unwrap();
 }

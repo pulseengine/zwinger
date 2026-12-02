@@ -71,6 +71,11 @@ pub struct Profile {
     /// processes of the same user look (REQ-ZW-045).
     #[serde(default)]
     pub session_tmp: bool,
+    /// Which processes the session may signal. `sandbox` (default): processes in the same
+    /// sandbox, as far as the backend scopes signals (Landlock from ABI 6, Seatbelt always).
+    /// `self`: only the confined process itself, on every ABI (REQ-ZW-049).
+    #[serde(default)]
+    pub signals: Signals,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
@@ -110,6 +115,18 @@ pub enum UnixSockets {
     #[default]
     Confined,
     Unfiltered,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+pub enum Signals {
+    /// The backend's own scoping: the same sandbox.
+    #[default]
+    #[serde(rename = "sandbox")]
+    Sandbox,
+    /// Only the confined process itself: on Linux the PID zwinger had when it confined, which
+    /// the command keeps across exec.
+    #[serde(rename = "self")]
+    OwnProcess,
 }
 
 #[derive(Debug)]
@@ -376,6 +393,18 @@ network:
         assert!(p.read.is_empty() && p.write.is_empty());
         assert!(p.network.allow.is_empty(), "empty allow means no egress");
         assert!(!p.network.allow_local_binding);
+        assert_eq!(p.signals, Signals::Sandbox);
+    }
+
+    // rivet: verifies REQ-ZW-049
+    #[test]
+    fn signals_take_sandbox_or_self_and_nothing_else() {
+        let s = |v: &str| parse(&format!("name: \"x\"\nsignals: {v}\n"));
+        assert_eq!(s("self").unwrap().signals, Signals::OwnProcess);
+        assert_eq!(s("sandbox").unwrap().signals, Signals::Sandbox);
+        for bad in ["Self", "own", "none", "true", "[self]"] {
+            assert!(s(bad).is_err(), "{bad}");
+        }
     }
 
     #[test]
