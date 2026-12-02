@@ -907,44 +907,19 @@ fn the_tenant_preset_refuses_what_the_same_probe_does_unconfined() {
             String::from_utf8_lossy(&c.stderr)
         );
     }
-    // signals: self is what refuses a child in the same sandbox: with the preset's line changed
-    // to sandbox, the same probe succeeds.
-    // Both results first, so a failure below shows whether Seatbelt passed the permission
-    // check (signal 0), a real signal, or both.
-    let term = tenant_probe(&profile, "term_child", "");
-    eprintln!(
-        "signals: self, child: signal 0 -> {:?}, SIGTERM -> {:?}",
-        tenant_probe(&profile, "kill_child", "").status.code(),
-        term.status.code()
-    );
-    assert_eq!(
-        term.status.code(),
-        Some(EPERM),
-        "tenant term_child: {}",
-        String::from_utf8_lossy(&term.stderr)
-    );
-    let c = tenant_probe(&profile, "kill_child", "");
-    assert_eq!(
-        c.status.code(),
-        Some(EPERM),
-        "tenant kill_child: {}",
-        String::from_utf8_lossy(&c.stderr)
-    );
-    let sandbox = dir.0.join("tenant-sandbox.yaml");
-    let text = std::fs::read_to_string(&profile).unwrap();
-    assert!(text.contains("\nsignals: self\n"), "{text}");
-    std::fs::write(
-        &sandbox,
-        text.replace("\nsignals: self\n", "\nsignals: sandbox\n"),
-    )
-    .unwrap();
-    let c = tenant_probe(&sandbox, "kill_child", "");
-    assert_eq!(
-        c.status.code(),
-        Some(0),
-        "control, signals: sandbox: {}",
-        String::from_utf8_lossy(&c.stderr)
-    );
+    // Measured on the macOS runner: Seatbelt's (target self) also matches the process's own
+    // children, so signal 0 and SIGTERM to a forked child both succeed under signals: self. zwinger
+    // declares this as not enforced on macOS (macos::not_enforced); Linux refuses both. A change
+    // in Seatbelt that starts refusing them fails here, so the declaration can be dropped.
+    for what in ["kill_child", "term_child"] {
+        let c = tenant_probe(&profile, what, "");
+        assert_eq!(
+            c.status.code(),
+            Some(0),
+            "tenant {what}, declared gap: {}",
+            String::from_utf8_lossy(&c.stderr)
+        );
+    }
     let c = tenant_probe(&profile, "kill_self", "");
     assert_eq!(
         c.status.code(),

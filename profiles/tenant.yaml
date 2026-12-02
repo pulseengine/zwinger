@@ -22,11 +22,11 @@
 #   later (fcntl F_SETOWN, F_SETOWN_EX, F_SETSIG; ioctl FIOSETOWN, SIOCSPGRP, TIOCSIG), on
 #   every Landlock ABI. A forked child of the tenant keeps the tenant's PID in its filter and
 #   cannot signal anything, itself included. On macOS Seatbelt allows signals to the
-#   signalling process itself.
+#   signalling process and, as measured, to its own children (declared as not enforced).
 #
 # What it is refused: opening any other file (EACCES), every socket but UNIX sockets in its
 # per-session socket directory (EACCES; below Landlock ABI 9 every UNIX socket), signals to any
-# other process (EPERM).
+# other process (EPERM; on macOS, other than its own children).
 #
 # A refusal to confine exits 78 and never runs the tenant. A tenant can exit 78 itself, so read
 # the zwinger.event.v1 record (`confined` or `refused`) to tell the two apart, not the status.
@@ -38,6 +38,8 @@
 # - a forked child that outlives the tenant: below Landlock ABI 6, if the kernel reuses the
 #   tenant's PID, that child can signal the PID's new holder. End the tenant's descendants
 #   with it (start it in its own process group or cgroup and kill that);
+# - on macOS, signals to the tenant's own children: Seatbelt's self rule matches them (the
+#   event record lists it under not_enforced);
 # - on macOS, SIGIO and SIGURG from an fcntl(F_SETOWN) owner: not measured;
 # - CPU, memory and time: a tenant can spin or allocate until its runtime stops it.
 

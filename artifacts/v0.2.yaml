@@ -351,8 +351,9 @@ artifacts:
     description: >
       A profile may say signals: self. The session can then send signals only to its own
       process: on Linux on every Landlock ABI, including below ABI 6 where Landlock does not
-      scope signals at all, and on macOS narrower than Seatbelt's same-sandbox rule. Signals to
-      another process, a process group, every process, or through a pidfd are refused with
+      scope signals at all, and on macOS narrower than Seatbelt's same-sandbox rule. On macOS the
+      session's own child processes stay signallable (Seatbelt's self target matches them, as
+      measured), and zwinger reports that as not enforced. Signals to another process, a process group, every process, or through a pidfd are refused with
       EPERM. The default, signals: sandbox, keeps the backend's own scoping.
 
   - id: DD-ZW-029
@@ -377,8 +378,10 @@ artifacts:
       such a process can signal the PID's new holder (from ABI 6 Landlock's scoping refuses
       it), which a host runtime closes by ending the tenant's descendants with it. macOS takes
       back Seatbelt's same-sandbox rule with (deny signal) and (allow signal (target self)),
-      the last matching rule winning; whether that covers SIGIO from an F_SETOWN owner is not
-      measured.
+      the last matching rule winning. Measured on the macOS runner, (target self) also
+      matches the process's own children (signal 0 and SIGTERM both succeed), so macOS declares
+      that as not enforced (owner decision, 2026-12-02); whether it covers SIGIO from an
+      F_SETOWN owner is not measured.
     rationale: >
       Declaring the gap leaves tenants able to signal each other on the kernels CI and the
       runner fleet run (ABI 4). Refusing every signal also stops a tenant raising one at itself
@@ -400,8 +403,9 @@ artifacts:
       through zwinger init for the test binary; opening a file, connecting to a TCP listener
       and signalling another process succeed unconfined and are refused under it (Linux:
       EACCES, EACCES, EPERM; macOS: EPERM), and on Linux so is making another process the
-      F_SETOWN owner of a pipe (EPERM); signalling a forked child is refused under it and
-      succeeds with signals: sandbox; signalling itself and writing to inherited stdout work.
+      F_SETOWN owner of a pipe (EPERM); signalling a forked child is refused under it on Linux and
+      succeeds with signals: sandbox, and on macOS succeeds (the declared gap, signal 0 and
+      SIGTERM); signalling itself and writing to inherited stdout work.
       src/presets.rs: the rendered preset parses to exactly one read grant, no write grant,
       network none and signals self.
     links:

@@ -1976,6 +1976,12 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn preflight_reports_signals_self_as_enforced() {
+        // qemu-user (the riscv64 job) forwards no Landlock syscalls, so preflight refuses there.
+        // The x86_64 and aarch64 jobs and the mutants job run this on a Landlock kernel.
+        if kernel_abi() < MIN_ABI {
+            eprintln!("skipped: no Landlock on this kernel (abi {})", kernel_abi());
+            return;
+        }
         let t = tree();
         let own = profile(&t, "network:\n  mode: none\nsignals: self\n");
         let (enf, plan) = preflight(&own).unwrap();

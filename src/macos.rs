@@ -538,6 +538,11 @@ pub fn not_enforced(p: &Profile) -> Vec<&'static str> {
         // session socket directory (session_socket_rules; tests/macos_sockdir.rs).
         gaps.push("unix sockets renamed from a write tree into the session socket directory");
     }
+    if p.signals == Signals::OwnProcess {
+        // Seatbelt's (target self) also matched the process's own children on the macOS runner:
+        // signal 0 and SIGTERM to a forked child both succeeded (tests/macos.rs).
+        gaps.push("signals to the process's own children (signals = self)");
+    }
     gaps
 }
 
@@ -1192,6 +1197,11 @@ mod tests {
                 .iter()
                 .any(|l| l.contains("signal"))
         );
+        // The measured gap is declared: the process's own children stay signallable.
+        let gap = "signals to the process's own children (signals = self)";
+        assert!(not_enforced(&profile(&t, "signals: self\n")).contains(&gap));
+        assert!(!not_enforced(&profile(&t, "signals: sandbox\n")).contains(&gap));
+        assert!(!not_enforced(&profile(&t, "")).contains(&gap));
     }
 
     // rivet: verifies REQ-ZW-015
