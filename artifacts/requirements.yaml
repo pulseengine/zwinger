@@ -436,7 +436,7 @@ artifacts:
       linux checkers are thin wrappers over it.
     decision: >
       Prove the shipped functions, not a hand-written mirror. Depend on vstd
-      (=0.0.0-2026-11-01-0251) in normal builds, paired with Verus 0.2026.11.02.8bf68ee in CI
+      (=0.0.0-2026-11-22-0344) in normal builds, paired with Verus 0.2026.11.22.1ce6a59 in CI
       (archive pinned by sha256). Keep the Kani harnesses on the same wrappers, so CBMC and Z3
       each check one implementation.
     rationale: >
@@ -546,7 +546,7 @@ artifacts:
     status: implemented
     method: analysis
     description: >
-      cargo verus verify (Verus 0.2026.11.02.8bf68ee, Z3), CI job "Verus proofs", 18 obligations
+      cargo verus verify (Verus 0.2026.11.22.1ce6a59, Z3), CI job "Verus proofs", 18 obligations
       in src/pathrules.rs over the shipped code. Proven: within_bytes equals spec_within for all
       byte strings. On normal paths (absolute, no trailing separator but the root), two ancestors
       of a path are nested and within is transitive. first_carve_violation_bytes returning None

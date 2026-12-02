@@ -31,9 +31,11 @@ env:
   CARGO_MUTANTS_VERSION: 27.0.0
   KANI_VERSION: 0.68.0
   # Verus release (Z3 bundled) and the sha256 of its x86-linux archive. vstd in Cargo.toml is
-  # pinned to the matching build (0.0.0-2026-11-01-0251).
-  VERUS_RELEASE: 0.2026.11.02.8bf68ee
-  VERUS_SHA256: f3a0119292df8855e4435da8130bee1873b0e6a60c306accf81a08ea687bba3c
+  # pinned to the matching build (0.0.0-2026-11-22-0344). The Verus job installs the toolchain
+  # this release was built for (its version.json); every other job stays on RUST_TOOLCHAIN.
+  VERUS_RELEASE: 0.2026.11.22.1ce6a59
+  VERUS_SHA256: c955d5958877f4f907cce80aa996d4239a481984829d82e325938c7bf242b0db
+  VERUS_TOOLCHAIN: 1.100.0
 
 jobs:
   linux:
@@ -442,7 +444,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable branch; toolchain pinned below
         with:
           # Verus checks that the toolchain it was built for is installed.
-          toolchain: ${{ env.RUST_TOOLCHAIN }}
+          toolchain: ${{ env.VERUS_TOOLCHAIN }}
 
       - name: Install Verus ${{ env.VERUS_RELEASE }} (sha256-checked)
         run: |
