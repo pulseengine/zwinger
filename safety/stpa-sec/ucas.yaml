@@ -701,3 +701,48 @@ artifacts:
         or ssh-add -L against a reachable socket. Tamper: the agent uses the session bus or a
         host service socket to change state outside its grants.
       attacker-type: insider
+
+  # ── loaded tools (CTRL-ZW-KAPSEL, proposed) ────────────────────────────
+
+  - id: SUCA-ZW-34
+    type: sec-uca
+    title: kapsel loads a module the agent wrote or replaced
+    status: proposed
+    description: >
+      kapsel loads a tool module from a directory the session can write, so the module that runs
+      is not the one that was signed, or a signed one was swapped between check and load.
+    links:
+      - type: issued-by
+        target: CTRL-ZW-KAPSEL
+      - type: leads-to-sec-hazard
+        target: SH-ZW-18
+    fields:
+      uca-type: providing
+      context: The module store lies at, inside or around a write grant of the session.
+      adversarial-causation: >
+        Tamper: the agent overwrites a module, or renames its own module into the store between
+        kapsel's signature check and the load.
+      attacker-type: insider
+
+  - id: SUCA-ZW-35
+    type: sec-uca
+    title: A loaded tool reaches what kapsel's own grants allow instead of its tool profile
+    status: proposed
+    description: >
+      A tool module kapsel loaded escapes the runtime's isolation and acts with kapsel's
+      authority, which is the session's whole plan in ZWINGER_GRANTS, not the tool's per-tool
+      profile.
+    links:
+      - type: issued-by
+        target: CTRL-ZW-KAPSEL
+      - type: leads-to-sec-hazard
+        target: SH-ZW-18
+    fields:
+      uca-type: providing
+      context: >
+        The tool runs in kapsel's process. Its per-tool preopens are enforced only by the
+        runtime (wasmtime or kiln); the kernel domain is the session's.
+      adversarial-causation: >
+        Inject: crafted input to a signed tool (a source file for a wasm rustc, say) triggers a
+        runtime or JIT bug and runs native code in kapsel's process.
+      attacker-type: insider

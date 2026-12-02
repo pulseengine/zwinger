@@ -302,3 +302,19 @@ artifacts:
     links:
       - type: prevents-sec-hazard
         target: SH-ZW-4
+
+  - id: SC-ZW-24
+    type: sec-constraint
+    title: Loaded tools come from a store the session cannot write, and the session's grants bound them
+    status: proposed
+    description: >
+      zwinger refuses a session whose module store lies at, inside or around a write grant, so
+      the agent cannot replace a module kapsel will load (proposed REQ-ZW-050). kapsel verifies
+      the module's signature and gives it preopens from its per-tool profile, a subset of
+      ZWINGER_GRANTS (kapsel's side, kapsel#140). Per-tool separation holds only as far as the
+      runtime does; a runtime escape is bounded by the session's grants. A boundary per tool
+      (a process per tool through zwinger run, or a reserved slot with its own MPU region on
+      target) is open with the owner and gale.
+    links:
+      - type: prevents-sec-hazard
+        target: SH-ZW-18

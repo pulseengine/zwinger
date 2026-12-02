@@ -691,3 +691,52 @@ artifacts:
       causal-factors:
         - unix_sockets unfiltered below Landlock ABI 9
         - a per-user service manager reachable over a UNIX socket
+
+  - id: SSC-ZW-36
+    type: sec-scenario
+    title: The agent swaps a module in a store it can write
+    status: proposed
+    description: >
+      A profile grants write on the repository, and the deployment puts kapsel's module store
+      under it (target/ or a cache directory inside the tree). The agent replaces a signed tool
+      module, or races a rename after kapsel's signature check, and the next tool call runs the
+      agent's module with that tool's profile. Proposed REQ-ZW-050 refuses such a session before
+      it starts.
+    links:
+      - type: caused-by-sec-uca
+        target: SUCA-ZW-34
+      - type: leads-to-sec-hazard
+        target: SH-ZW-18
+    fields:
+      scenario-type: adversarial-control-path
+      attack-vector: local
+      attacker-type: insider
+      causal-factors:
+        - a module store inside a write grant
+        - a check-then-load window in the loader
+
+  - id: SSC-ZW-37
+    type: sec-scenario
+    title: A loaded tool escapes the runtime and is bounded by the session's grants, not its own
+    status: proposed
+    description: >
+      kapsel loads a signed tool, such as rustc as wasm, with preopens for the source tree and
+      target/. The agent writes a source file that triggers a bug in the runtime's compiler or
+      JIT, and the tool runs native code in kapsel's process. It can now read and write
+      everything in ZWINGER_GRANTS, including directories its profile did not list, and use the
+      network if the session's mode allows it. zwinger's kernel domain still bounds it to the
+      session. Residual until a boundary per tool exists. noexec does not refuse executable
+      memory on either OS, so it does not narrow this (checked by noexec_does_not_cover_executable_mappings
+      on Linux, noexec_covers_file_mappings_but_not_anonymous_executable_memory on macOS).
+    links:
+      - type: caused-by-sec-uca
+        target: SUCA-ZW-35
+      - type: leads-to-sec-hazard
+        target: SH-ZW-18
+    fields:
+      scenario-type: adversarial-control-path
+      attack-vector: local
+      attacker-type: insider
+      causal-factors:
+        - the tool shares kapsel's process and kernel domain
+        - per-tool limits enforced by the runtime alone

@@ -179,6 +179,45 @@ fn probe_entry() {
                 .and_then(|_l| std::os::unix::net::UnixStream::connect(&p).map(|_| ()))
         }
         "mkdir" => std::fs::create_dir(&arg),
+        // Map a file executable, as a wasm runtime maps precompiled code or dyld maps a library.
+        "map_exec" => std::fs::File::open(&arg).and_then(|f| {
+            use std::os::fd::AsRawFd;
+            // SAFETY: a fresh private mapping of an open file, never dereferenced.
+            let m = unsafe {
+                libc::mmap(
+                    std::ptr::null_mut(),
+                    4096,
+                    libc::PROT_READ | libc::PROT_EXEC,
+                    libc::MAP_PRIVATE,
+                    f.as_raw_fd(),
+                    0,
+                )
+            };
+            if m == libc::MAP_FAILED {
+                Err(std::io::Error::last_os_error())
+            } else {
+                Ok(())
+            }
+        }),
+        // Make anonymous memory executable, as a JIT does.
+        // SAFETY: a fresh private anonymous mapping, never dereferenced.
+        "anon_exec" => unsafe {
+            let m = libc::mmap(
+                std::ptr::null_mut(),
+                4096,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_PRIVATE | libc::MAP_ANON,
+                -1,
+                0,
+            );
+            if m == libc::MAP_FAILED
+                || libc::mprotect(m, 4096, libc::PROT_READ | libc::PROT_EXEC) != 0
+            {
+                Err(std::io::Error::last_os_error())
+            } else {
+                Ok(())
+            }
+        },
         other => panic!("unknown probe {other}"),
     };
     std::process::exit(r.map(|_| 0).unwrap_or_else(|e| {
@@ -516,6 +555,43 @@ fn noexec_on_a_write_tree_refuses_exec_but_not_reading_or_writing() {
     assert!(sc.run(&[s(&ok)]).status.success());
     assert_eq!(probe(&sc, "read", s(&t)), Some(0));
     assert_eq!(probe(&sc, "create", s(&sc.path("w/f"))), Some(0));
+}
+
+/// A measurement, not an enforcement claim: Seatbelt's noexec denies file-map-executable, so a
+/// file in a noexec tree cannot be mapped executable (a wasm runtime's precompiled code, a
+/// library), while the same file in a read tree can. Anonymous memory made executable, as a
+/// JIT does, is not a file operation, and noexec does not cover it. The expected values are
+/// that prediction; the runner decides it.
+#[test]
+fn noexec_covers_file_mappings_but_not_anonymous_executable_memory() {
+    let sc = Scene::new("noexec: [\"@/w\"]\n");
+    let t = copy_true(&sc, "w/t");
+    let ok = copy_true(&sc, "r/t");
+    assert_eq!(
+        probe_unconfined("map_exec", s(&t)),
+        Some(0),
+        "control: map_exec"
+    );
+    assert_eq!(
+        probe_unconfined("anon_exec", ""),
+        Some(0),
+        "control: anon_exec"
+    );
+    assert_eq!(
+        probe(&sc, "map_exec", s(&ok)),
+        Some(0),
+        "mapping a read-tree file"
+    );
+    let m = probe(&sc, "map_exec", s(&t));
+    assert!(
+        m.is_some() && m != Some(0),
+        "mapping a noexec file executable: {m:?}"
+    );
+    assert_eq!(
+        probe(&sc, "anon_exec", ""),
+        Some(0),
+        "anonymous executable memory"
+    );
 }
 
 // rivet: verifies REQ-ZW-015

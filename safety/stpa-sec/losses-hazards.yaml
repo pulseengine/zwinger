@@ -360,3 +360,21 @@ artifacts:
     links:
       - type: leads-to-sec-loss
         target: SL-ZW-6
+
+  - id: SH-ZW-18
+    type: sec-hazard
+    title: A tool loaded into the shell acts beyond its tool profile
+    status: proposed
+    description: >
+      A WebAssembly module that kapsel loads as a tool reads, writes or connects beyond the
+      per-tool profile kapsel gave it, or the module that runs is not the one that was signed. A
+      loaded tool shares kapsel's process, so no kernel boundary separates it from kapsel: what
+      bounds it beyond the runtime is the session's grants, not its own profile.
+    fields:
+      cia-impact: [confidentiality, integrity]
+      severity: high
+    links:
+      - type: leads-to-sec-loss
+        target: SL-ZW-1
+      - type: leads-to-sec-loss
+        target: SL-ZW-2
