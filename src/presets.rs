@@ -7,13 +7,14 @@ use std::collections::BTreeSet;
 use std::path::Path;
 
 /// Name and text of each preset.
-pub const PRESETS: [(&str, &str); 3] = [
+pub const PRESETS: [(&str, &str); 4] = [
     ("agent-linux", include_str!("../profiles/agent-linux.yaml")),
     ("agent-macos", include_str!("../profiles/agent-macos.yaml")),
     (
         "github-runner",
         include_str!("../profiles/github-runner.yaml"),
     ),
+    ("tenant", include_str!("../profiles/tenant.yaml")),
 ];
 
 /// The preset's text, or a refusal that lists the presets.
@@ -114,7 +115,10 @@ mod tests {
     // rivet: verifies REQ-ZW-030
     #[test]
     fn every_preset_names_its_variables_and_refuses_until_filled() {
-        assert_eq!(names(), ["agent-linux", "agent-macos", "github-runner"]);
+        assert_eq!(
+            names(),
+            ["agent-linux", "agent-macos", "github-runner", "tenant"]
+        );
         for (name, text) in PRESETS {
             let needed = placeholders(text);
             assert!(!needed.is_empty(), "{name}");
@@ -156,6 +160,14 @@ mod tests {
         )
         .unwrap();
         assert!(out.contains("allow_loopback_ports: [3128]"), "{out}");
+        let out = render("tenant", &[v("binary", "/opt/tenants/a/bin/a")]).unwrap();
+        let p = crate::profile::Profile::parse(std::path::Path::new("t.yaml"), &out).unwrap();
+        assert_eq!(p.read, [std::path::PathBuf::from("/opt/tenants/a/bin/a")]);
+        assert_eq!(p.signals, crate::profile::Signals::OwnProcess);
+        assert_eq!(p.network.mode, crate::profile::NetworkMode::None);
+        assert!(
+            p.write.is_empty() && p.write_if_present.is_empty() && p.unix_socket_dirs.is_empty()
+        );
     }
 
     // rivet: verifies REQ-ZW-030
