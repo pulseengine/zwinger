@@ -1971,6 +1971,23 @@ mod tests {
         assert!(e.contains("overlaps deny_read"), "{e}");
     }
 
+    // rivet: verifies REQ-ZW-049
+    // preflight reads the running kernel's Landlock ABI, so this runs where Landlock exists.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn preflight_reports_signals_self_as_enforced() {
+        let t = tree();
+        let own = profile(&t, "network:\n  mode: none\nsignals: self\n");
+        let (enf, plan) = preflight(&own).unwrap();
+        assert!(enf.self_signals);
+        let s = enf.summary("t", &plan);
+        assert!(s.contains("signals: own process only"), "{s}");
+        let (enf, plan) = preflight(&profile(&t, "network:\n  mode: none\n")).unwrap();
+        assert!(!enf.self_signals);
+        let s = enf.summary("t", &plan);
+        assert!(!s.contains("own process"), "{s}");
+    }
+
     // rivet: verifies REQ-ZW-005
     #[test]
     fn local_binding_refuses_on_linux() {
@@ -2052,6 +2069,12 @@ mod tests {
                 AF_INET,
                 TIOCSTI,
                 TIOCLINUX,
+                F_SETOWN,
+                F_SETSIG,
+                F_SETOWN_EX,
+                FIOSETOWN,
+                SIOCSPGRP,
+                TIOCSIG,
                 SELF,
                 SELF + 1,
                 u32::MAX,

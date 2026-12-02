@@ -193,6 +193,23 @@ fn probe_entry() {
             },
             pid => sig(pid),
         },
+        // A real signal, not the permission check alone: SIGTERM ends the child, reaped here.
+        "term_child" => match unsafe { libc::fork() } {
+            0 => unsafe {
+                libc::sleep(2);
+                libc::_exit(0)
+            },
+            pid => {
+                // SAFETY: kill and waitpid on the child this process just forked.
+                let r = if unsafe { libc::kill(pid, libc::SIGTERM) } == 0 {
+                    Ok(())
+                } else {
+                    Err(std::io::Error::last_os_error())
+                };
+                unsafe { libc::waitpid(pid, std::ptr::null_mut(), 0) };
+                r
+            }
+        },
         other => panic!("unknown probe {other}"),
     };
     std::process::exit(r.map(|_| 0).unwrap_or_else(|e| {
@@ -892,6 +909,20 @@ fn the_tenant_preset_refuses_what_the_same_probe_does_unconfined() {
     }
     // signals: self is what refuses a child in the same sandbox: with the preset's line changed
     // to sandbox, the same probe succeeds.
+    // Both results first, so a failure below shows whether Seatbelt passed the permission
+    // check (signal 0), a real signal, or both.
+    let term = tenant_probe(&profile, "term_child", "");
+    eprintln!(
+        "signals: self, child: signal 0 -> {:?}, SIGTERM -> {:?}",
+        tenant_probe(&profile, "kill_child", "").status.code(),
+        term.status.code()
+    );
+    assert_eq!(
+        term.status.code(),
+        Some(EPERM),
+        "tenant term_child: {}",
+        String::from_utf8_lossy(&term.stderr)
+    );
     let c = tenant_probe(&profile, "kill_child", "");
     assert_eq!(
         c.status.code(),
