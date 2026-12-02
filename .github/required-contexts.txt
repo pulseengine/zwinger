@@ -1,0 +1,11 @@
+Linux confinement (self-hosted x64)
+Linux confinement (hosted aarch64)
+macOS confinement (seatbelt)
+Rivet traceability
+Architecture model (spar)
+cargo mutants (parser + planner)
+Kani proofs
+Kani proofs (path ancestors)
+riscv64 (build, unit tests under qemu-user)
+Verus proofs
+Confinement controls (stand-in, unconfined)
