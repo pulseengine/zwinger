@@ -38,21 +38,22 @@ Outside zwinger's code, it trusts:
 | `src/macos.rs` | 9 | 1 | 2 | 0 | 0 | 0 | 0 | 0 |
 | **total** | 15 | 1 | 4 | 0 | 0 | 0 | 5 | 26 |
 
-44 crates are compiled into zwinger or run while it is compiled (`cargo tree -e normal --target all`):
+45 crates are compiled into zwinger or run while it is compiled (`cargo tree -e normal --target all`):
 
-- `block-buffer v0.10.4`
+- `block-buffer v0.12.1`
 - `cfg-if v1.0.5`
+- `const-oid v0.10.3`
 - `convert_case v0.4.0`
 - `countme v3.0.1`
-- `cpufeatures v0.2.17`
-- `crypto-common v0.1.7`
-- `digest v0.10.7`
+- `cpufeatures v0.3.1`
+- `crypto-common v0.2.2`
+- `digest v0.11.3`
 - `enumflags2 v0.7.12`
 - `enumflags2_derive v0.7.12 (proc-macro)`
 - `equivalent v1.0.3`
-- `generic-array v0.14.7`
 - `hashbrown v0.15.5`
 - `hashbrown v0.17.2`
+- `hybrid-array v0.4.15`
 - `indexmap v2.14.2`
 - `itoa v1.0.19`
 - `landlock v0.4.8`
@@ -68,7 +69,7 @@ Outside zwinger's code, it trusts:
 - `serde_core v1.0.229`
 - `serde_derive v1.0.229 (proc-macro)`
 - `serde_json v1.0.154`
-- `sha2 v0.10.9`
+- `sha2 v0.11.1`
 - `syn v2.0.119`
 - `syn v3.0.10`
 - `synstructure v0.13.2`
