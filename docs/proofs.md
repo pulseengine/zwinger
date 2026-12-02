@@ -1,6 +1,6 @@
 # Proofs
 
-`cargo kani` checks the seccomp filter and the backend's decisions on the shipped code (`src/linux.rs`, `mod proofs`, CI job "Kani proofs"):
+`cargo kani` checks the seccomp filter and the backend's decisions on the shipped code (`src/linux.rs`, `mod proofs`, CI jobs "Kani proofs" and "Kani proofs (path ancestors)", the second for `ancestors_of_a_path_are_nested` alone):
 
 - for x86_64, aarch64 and riscv64 in every socket mode, the filter's verdict equals its specification for every syscall number and argument, and the program is well formed;
 - from any kernel ABI and network mode, `socket(2)` is allowed exactly as REQ-ZW-005, REQ-ZW-006 and REQ-ZW-009 state;
