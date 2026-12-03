@@ -51,7 +51,7 @@ pub fn plan(protect: &[PathBuf], writes: &[(PathBuf, PathBuf)]) -> Result<Vec<Pr
 /// protected tree is refused when it already holds a way around that:
 /// - a regular file with another hard link, writable through that other name;
 /// - a symlink resolving into a write tree outside every protected path, whose target the
-///   session could change, while the user's tools follow the link from the protected tree.
+///   session could change or redirect, while the user's tools follow it (see check_link).
 fn no_way_around(
     pr: &Protected,
     all: &[Protected],
@@ -64,18 +64,7 @@ fn no_way_around(
             std::fs::symlink_metadata(&p).map_err(|e| format!("protect: {}: {e}", p.display()))?;
         let ft = m.file_type();
         if ft.is_symlink() {
-            let target = link_target(&p)?;
-            let writable = writes.iter().any(|(_, w)| target.starts_with(w));
-            let protected = all.iter().any(|o| target.starts_with(&o.resolved));
-            if writable && !protected {
-                return Err(format!(
-                    "protect: {} holds the symlink {} into the write tree at {}, which the \
-                     session could change; remove the link or protect its target",
-                    pr.stated.display(),
-                    p.display(),
-                    target.display()
-                ));
-            }
+            check_link(&p, pr, all, writes)?;
         } else if ft.is_dir() {
             let entries =
                 std::fs::read_dir(&p).map_err(|e| format!("protect: {}: {e}", p.display()))?;
@@ -159,27 +148,83 @@ fn plan_one(stated: &Path, writes: &[(PathBuf, PathBuf)]) -> Result<Protected, S
     })
 }
 
-/// Where a symlink points, resolved as far as the path exists: a dangling link still names
-/// the place the session could create.
-fn link_target(link: &Path) -> Result<PathBuf, String> {
+/// A symlink inside a protected tree is kept only when nothing the session can change decides
+/// where it leads. Refused, with the reason:
+/// - a `.` or `..` in its target, which a rename could redirect;
+/// - a step through another symlink that lies in a write tree outside every protected path;
+/// - a target that does not exist yet where the session could create it;
+/// - a target in a write tree outside every protected path.
+fn check_link(
+    link: &Path,
+    pr: &Protected,
+    all: &[Protected],
+    writes: &[(PathBuf, PathBuf)],
+) -> Result<(), String> {
+    use std::path::Component;
+    let refuse = |why: String| {
+        Err(format!(
+            "protect: {} holds the symlink {}, whose target {why}; remove the link or protect \
+             what it reaches",
+            pr.stated.display(),
+            link.display()
+        ))
+    };
     let t = std::fs::read_link(link).map_err(|e| format!("protect: {}: {e}", link.display()))?;
     let abs = match link.parent() {
-        Some(dir) if t.is_relative() => dir.join(t),
-        _ => t,
+        Some(dir) if t.is_relative() => dir.join(&t),
+        _ => t.clone(),
     };
-    let mut rest = Vec::new();
-    let mut cur = abs.as_path();
-    loop {
-        if let Ok(c) = cur.canonicalize() {
-            return Ok(rest.iter().rev().fold(c, |acc: PathBuf, n| acc.join(n)));
-        }
-        match (cur.parent(), cur.file_name()) {
-            (Some(parent), Some(name)) => {
-                rest.push(name.to_owned());
-                cur = parent;
+    if abs
+        .components()
+        .any(|c| matches!(c, Component::ParentDir | Component::CurDir))
+    {
+        return refuse(format!(
+            "{} has . or .., which a rename could redirect",
+            t.display()
+        ));
+    }
+    let changeable = |q: &Path| {
+        writes.iter().any(|(_, w)| q.starts_with(w))
+            && !all.iter().any(|o| q.starts_with(&o.resolved))
+    };
+    // Each prefix by where it really is: its parent canonicalized, its last name as written,
+    // since lstat does not follow that one.
+    let mut q = PathBuf::new();
+    for c in abs.components() {
+        q.push(c);
+        let real = match (q.parent(), q.file_name()) {
+            (Some(parent), Some(name)) => match parent.canonicalize() {
+                Ok(p) => p.join(name),
+                Err(_) => q.clone(),
+            },
+            _ => q.clone(),
+        };
+        match std::fs::symlink_metadata(&q) {
+            Ok(m) if m.file_type().is_symlink() && changeable(&real) => {
+                return refuse(format!(
+                    "passes through the symlink {} in the write tree",
+                    real.display()
+                ));
             }
-            _ => return Ok(abs),
+            Ok(_) => {}
+            Err(_) => {
+                return if changeable(&real) {
+                    refuse(format!(
+                        "{} does not exist yet, and the session could create it",
+                        real.display()
+                    ))
+                } else {
+                    Ok(())
+                };
+            }
         }
+    }
+    match abs.canonicalize() {
+        Ok(target) if changeable(&target) => refuse(format!(
+            "{} lies in the write tree outside every protected path",
+            target.display()
+        )),
+        _ => Ok(()),
     }
 }
 
@@ -273,12 +318,30 @@ mod tests {
         assert!(ok(&hooks).is_ok());
         // A link into the write tree, including one whose target does not exist yet.
         std::os::unix::fs::symlink(d.0.join("w/later"), hooks.join("post-commit")).unwrap();
-        assert!(ok(&hooks).unwrap_err().contains("could change"));
+        assert!(ok(&hooks).unwrap_err().contains("could create it"));
         // Unless the target is protected too.
         std::fs::remove_file(hooks.join("post-commit")).unwrap();
         std::os::unix::fs::symlink(d.0.join("w/repo/.git/config"), hooks.join("cfg")).unwrap();
         let both = [hooks.clone(), d.0.join("w/repo/.git/config")];
         assert!(plan(&both, &w).is_ok());
-        assert!(ok(&hooks).unwrap_err().contains("could change"));
+        assert!(
+            ok(&hooks)
+                .unwrap_err()
+                .contains("outside every protected path")
+        );
+        std::fs::remove_file(hooks.join("cfg")).unwrap();
+        assert!(ok(&hooks).is_ok());
+        // A `..` in the target, even one that lands somewhere read-only today.
+        std::os::unix::fs::symlink("../../../../r", hooks.join("up")).unwrap();
+        assert!(ok(&hooks).unwrap_err().contains(". or .."));
+        std::fs::remove_file(hooks.join("up")).unwrap();
+        // A chain through a symlink the session could repoint, though it reaches r today.
+        std::os::unix::fs::symlink(d.0.join("r"), d.0.join("w/hop")).unwrap();
+        std::os::unix::fs::symlink(d.0.join("w/hop"), hooks.join("via")).unwrap();
+        assert!(
+            ok(&hooks)
+                .unwrap_err()
+                .contains("passes through the symlink")
+        );
     }
 }

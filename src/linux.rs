@@ -1370,9 +1370,13 @@ mod sys {
             v.sort_by(|a, b| (a.components().count(), a).cmp(&(b.components().count(), b)));
             v.dedup();
         };
+        // A pin inside a protected path is left out: the read-only tree above it already
+        // refuses renaming and removing there, and a writable bind inside it would reopen it.
+        let inside_protected = |a: &Path| protect.iter().any(|p| a.starts_with(&p.resolved));
         let mut pins: Vec<&Path> = protect
             .iter()
             .flat_map(|p| p.pinned.iter().map(|a| a.as_path()))
+            .filter(|a| !inside_protected(a))
             .collect();
         outer_first(&mut pins);
         for a in pins {
@@ -1382,12 +1386,7 @@ mod sys {
         outer_first(&mut paths);
         for p in paths {
             mount(Some(p), p, libc::MS_BIND | libc::MS_REC)?;
-            let keep = locked_flags(p)?;
-            mount(
-                None,
-                p,
-                libc::MS_REMOUNT | libc::MS_BIND | libc::MS_RDONLY | keep,
-            )?;
+            read_only_recursive(p)?;
         }
         Ok(())
     }
@@ -1428,38 +1427,47 @@ mod sys {
         }
     }
 
-    /// The flags of the mount `p` lies on that the kernel locks across user namespaces: a
-    /// remount that dropped one would fail with EPERM.
-    fn locked_flags(p: &std::path::Path) -> Result<libc::c_ulong, String> {
+    /// Make the mount at `p` and every mount below it read-only (mount_setattr, Linux 5.12;
+    /// Landlock ABI 3 already needs 6.2). It sets the read-only flag and changes no other, so
+    /// the flags the kernel locks on a mount from another user namespace stay as they are.
+    fn read_only_recursive(p: &std::path::Path) -> Result<(), String> {
+        /// struct mount_attr (linux/mount.h).
+        #[repr(C)]
+        struct MountAttr {
+            attr_set: u64,
+            attr_clr: u64,
+            propagation: u64,
+            userns_fd: u64,
+        }
+        const MOUNT_ATTR_RDONLY: u64 = 0x1;
+        const AT_RECURSIVE: libc::c_uint = 0x8000;
         let c = cstring(p)?;
-        let mut st = std::mem::MaybeUninit::<libc::statvfs>::uninit();
-        // SAFETY: c is a live NUL-terminated string and st a writable statvfs.
-        if unsafe { libc::statvfs(c.as_ptr(), st.as_mut_ptr()) } != 0 {
-            return Err(format!(
-                "statvfs {} failed: {}",
+        let attr = MountAttr {
+            attr_set: MOUNT_ATTR_RDONLY,
+            attr_clr: 0,
+            propagation: 0,
+            userns_fd: 0,
+        };
+        // SAFETY: c is a live NUL-terminated string; attr is a mount_attr of the size passed.
+        let rc = unsafe {
+            libc::syscall(
+                libc::SYS_mount_setattr,
+                libc::AT_FDCWD,
+                c.as_ptr(),
+                AT_RECURSIVE,
+                &attr as *const MountAttr,
+                std::mem::size_of::<MountAttr>(),
+            )
+        };
+        if rc == 0 {
+            Ok(())
+        } else {
+            Err(format!(
+                "mount_setattr {} read-only failed: {}",
                 p.display(),
                 std::io::Error::last_os_error()
-            ));
+            ))
         }
-        // SAFETY: statvfs returned 0, so it filled st.
-        let f = unsafe { st.assume_init() }.f_flag;
-        let mut keep = 0;
-        for (st_bit, ms) in [
-            (libc::ST_NOSUID, libc::MS_NOSUID),
-            (libc::ST_NODEV, libc::MS_NODEV),
-            (libc::ST_NOEXEC, libc::MS_NOEXEC),
-            (libc::ST_NOATIME, libc::MS_NOATIME),
-            (libc::ST_NODIRATIME, libc::MS_NODIRATIME),
-            (libc::ST_RELATIME, libc::MS_RELATIME),
-        ] {
-            if f & st_bit != 0 {
-                keep |= ms;
-            }
-        }
-        if f & (libc::ST_NOATIME | libc::ST_RELATIME) == 0 {
-            keep |= libc::MS_STRICTATIME;
-        }
-        Ok(keep)
     }
 
     /// Whether `protect_mounts` could set up its namespace, tried in a forked child so that

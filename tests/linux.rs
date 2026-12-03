@@ -1392,3 +1392,23 @@ fn protect_keeps_hooks_and_config_read_only_and_pins_the_directories_above() {
         "{err}"
     );
 }
+
+// rivet: verifies REQ-ZW-039
+#[test]
+fn a_protected_directory_stays_read_only_with_a_protected_file_below_it() {
+    // The pins for the inner file lie inside the outer protected tree; none may reopen it.
+    let sc = Scene::new("protect: [\"@/w/repo/.git\", \"@/w/repo/.git/hooks/pre-commit\"]\n");
+    git_tree(&sc);
+    std::fs::write(sc.path("w/repo/.git/hooks/pre-commit"), "").unwrap();
+    if protect_unavailable(&sc, "protect_nested") {
+        return;
+    }
+    for op in [
+        "echo x > repo/.git/hooks/new",
+        "echo x >> repo/.git/hooks/pre-commit",
+        "echo x > repo/.git/objects/x",
+    ] {
+        let o = sc.run(&bash(&format!("cd {} && {op}", s(&sc.path("w")))));
+        assert!(!o.status.success(), "{op} was allowed");
+    }
+}
