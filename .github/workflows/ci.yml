@@ -26,8 +26,10 @@ env:
   RUST_TOOLCHAIN: 1.99.1
   # rivet v0.41.1, the rivet in the varve layer pinned by varve.toml (2026.11.10).
   RIVET_REV: 29ca43828c8060af135fcd47ecff4c48662d1567
-  # spar v0.49.0, the spar in the same varve layer.
-  SPAR_REV: da271e963955c97eae59dc1884a3ffb34142da39
+  # spar v0.50.0: the first release whose diagnostics carry structured data (spar#683), which
+  # architecture/check.sh reads. Not in a varve layer yet; back to the layer's spar once one
+  # carries it.
+  SPAR_REV: f15b82b469698727d96e58dc74a3927af38b52a7
   CARGO_MUTANTS_VERSION: 27.0.0
   KANI_VERSION: 0.68.0
   # Verus release (Z3 bundled) and the sha256 of its x86-linux archive. vstd in Cargo.toml is
