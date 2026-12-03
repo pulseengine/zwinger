@@ -707,7 +707,7 @@ artifacts:
   - id: SUCA-ZW-34
     type: sec-uca
     title: kapsel loads a module the agent wrote or replaced
-    status: proposed
+    status: approved
     description: >
       kapsel loads a tool module from a directory the session can write, so the module that runs
       is not the one that was signed, or a signed one was swapped between check and load.
@@ -727,7 +727,7 @@ artifacts:
   - id: SUCA-ZW-35
     type: sec-uca
     title: A loaded tool reaches what kapsel's own grants allow instead of its tool profile
-    status: proposed
+    status: approved
     description: >
       A tool module kapsel loaded escapes the runtime's isolation and acts with kapsel's
       authority, which is the session's whole plan in ZWINGER_GRANTS, not the tool's per-tool

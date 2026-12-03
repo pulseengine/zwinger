@@ -695,7 +695,7 @@ artifacts:
   - id: SSC-ZW-36
     type: sec-scenario
     title: The agent swaps a module in a store it can write
-    status: proposed
+    status: approved
     description: >
       A profile grants write on the repository, and the deployment puts kapsel's module store
       under it (target/ or a cache directory inside the tree). The agent replaces a signed tool
@@ -718,7 +718,7 @@ artifacts:
   - id: SSC-ZW-37
     type: sec-scenario
     title: A loaded tool escapes the runtime and is bounded by the session's grants, not its own
-    status: proposed
+    status: approved
     description: >
       kapsel loads a signed tool, such as rustc as wasm, with preopens for the source tree and
       target/. The agent writes a source file that triggers a bug in the runtime's compiler or

@@ -306,7 +306,7 @@ artifacts:
   - id: SC-ZW-24
     type: sec-constraint
     title: Loaded tools come from a store the session cannot write, and the session's grants bound them
-    status: proposed
+    status: approved
     description: >
       zwinger refuses a session whose module store lies at, inside or around a write grant, so
       the agent cannot replace a module kapsel will load (proposed REQ-ZW-050). kapsel verifies

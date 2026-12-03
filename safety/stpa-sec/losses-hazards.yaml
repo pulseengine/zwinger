@@ -364,7 +364,7 @@ artifacts:
   - id: SH-ZW-18
     type: sec-hazard
     title: A tool loaded into the shell acts beyond its tool profile
-    status: proposed
+    status: approved
     description: >
       A WebAssembly module that kapsel loads as a tool reads, writes or connects beyond the
       per-tool profile kapsel gave it, or the module that runs is not the one that was signed. A
