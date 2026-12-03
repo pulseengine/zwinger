@@ -693,24 +693,70 @@ artifacts:
 
   - id: DD-ZW-011
     type: design-decision
-    title: "The model reaches profiles as a generated fragment; zwinger never parses AADL"
+    title: "spar generates profiles from the model, and zwinger never parses AADL"
     status: approved
     description: >
       Owner decision, 2026-11-27, from four options: spar emits a fragment, spar emits whole
-      profiles, zwinger reads AADL, or a check only.
+      profiles, zwinger reads AADL, or a check only. The owner widened it on 2026-12-03: whole
+      profiles, path grants included, are generated from the partition model, and the
+      hand-written presets stay as the test oracle (DD-ZW-030).
     decision: >
-      spar's instance model is the source for a session's network section. spar itself writes
-      it, as `spar emit --format zwinger-profile` with rivet-yaml (seam zwinger#17), from the
-      Zwinger_Profile property set (architecture/zwinger_profile.aadl) and the hosts reached
-      through the session's egress feature. The filesystem rules and mach_lookup stay
-      hand-written in the profile. architecture/expected/ holds the fragments the reference
-      mesh must produce; tests/architecture.rs parses them as profiles and ties their hosts to
-      the model, and once the emitter is released and pinned, CI diffs its output against them.
+      spar's instance model is the source for a session's profile. spar itself writes it, as
+      `spar emit --format zwinger-profile` with rivet-yaml (seam zwinger#17), from the
+      Zwinger_Profile property set (architecture/zwinger_profile.aadl). It starts with the
+      network section, from the hosts reached through the session's egress feature, and grows
+      to whole profiles: filesystem grants, mach_lookup and the rest. Until the generated
+      output matches a hand-written preset on every path, that preset stays the reference and
+      CI diffs the generated profile against it. zwinger still reads only profiles, never AADL.
+      architecture/expected/ holds the outputs the reference mesh must produce;
+      tests/architecture.rs parses them as profiles and ties them to the model, and once the
+      emitter is released and pinned, CI diffs its output against them.
     rationale: >
       Everything zwinger parses runs before confinement and is trusted; an AADL parser there
-      would grow that base for no runtime benefit. Generating the peers removes the drift a
-      check-only gate would police, and AADL is a poor fit for path rules, so whole-profile
-      generation would make the model harder to read.
+      would grow that base for no runtime benefit, so generation stays in spar. In 2026-11
+      path rules were kept by hand because AADL is a poor fit for them. The partitioner
+      direction (DD-ZW-030) needs one model as the source of every grant, on every tier and
+      node. Keeping the presets as an oracle means a generated profile is trusted only after
+      it is shown equal to one a person reviewed.
+    links:
+      - type: satisfies
+        target: REQ-ZW-017
+
+  - id: DD-ZW-030
+    type: design-decision
+    title: "zwinger is the partitioner: one spar model, enforced at every tier, with a gate to the outside"
+    status: approved
+    description: >
+      Owner decisions, 2026-12-03, from an option dialog after a competitor survey, an
+      attack-class survey and an independent review, with gale's positions in seam gale#574.
+    decision: >
+      One spar partition model, covering every node, is the source of every grant. A partition
+      is a box the base defines: memory, devices, CPU windows and channels. What runs inside
+      it is opaque to the base: Linux, an RTOS, bare metal or WebAssembly components; at the
+      fully embedded end, components are dissolved by meld, loom and synth. The tiers are:
+        - T0, the host kernel (zwinger);
+        - T1, a component inside a T0-confined process;
+        - T2, gale MPU or PMP partitions;
+        - T3, a gale EL2 separation monitor, built as a port inside gale.
+      T0 is not replaced: Landlock, seccomp and the macOS backend stay, and are deepened,
+      starting with v0.2 (REQ-ZW-039 protect:, the allow-list filter, the outside supervisor).
+      The higher tiers sit next to T0 and are not a migration away from it. gale receives a versioned table per hardware shape plus a provenance record (gale#574,
+      option table-plus-provenance). gale's verified checker recomputes the safety properties
+      and checks that every entry lies within the model grant it cites. After zwinger v0.2,
+      the first work is a realm with a gate: every outside connection ends at a gate
+      partition whose verdicts are allow, deny or ask. A grant selects only within the
+      partition's static envelope in the model, for a bounded time. The gate's decision core
+      is a proved Rust WASI component. The first end-to-end ask runs through the egress proxy
+      (#14).
+    rationale: >
+      The aim is to be among the most trustworthy agent sandboxes. Host-native sandboxes share
+      the host kernel, and VM sandboxes rest on unproved hypervisors. One model enforced by
+      proved layers covers both, from a laptop to a microcontroller. Starting with the realm
+      and the gate delivers asking for outside access without new hardware.
+    alternatives: >
+      A third-party VM tier (Docker sandboxes, Firecracker, Apple Containerization), rejected
+      by the owner. A table plus a generator certificate, or WIT worlds as the gale interface.
+      A separate repo for the monitor. The partition model or silicon first.
     links:
       - type: satisfies
         target: REQ-ZW-017
