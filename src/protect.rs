@@ -5,8 +5,7 @@
 //! Protecting the path alone is not enough. If the session could rename a directory above
 //! it, say `.git`, it could move the protected tree aside and put its own in its place. So
 //! every directory between the write root and the protected path is pinned as well: it may
-//! not be renamed or removed. The write root itself cannot be renamed, because its parent
-//! lies outside the write grants.
+//! not be renamed or removed, and so is the write root itself.
 //!
 //! This module only plans. The backends enforce the plan: Seatbelt path rules on macOS, and
 //! read-only bind mounts in a private mount namespace on Linux.
@@ -38,7 +37,65 @@ pub struct Protected {
 /// - it reaches its object through a symlink inside the write tree, which the session could
 ///   point elsewhere.
 pub fn plan(protect: &[PathBuf], writes: &[(PathBuf, PathBuf)]) -> Result<Vec<Protected>, String> {
-    protect.iter().map(|p| plan_one(p, writes)).collect()
+    let planned = protect
+        .iter()
+        .map(|p| plan_one(p, writes))
+        .collect::<Result<Vec<_>, _>>()?;
+    for pr in &planned {
+        no_way_around(pr, &planned, writes)?;
+    }
+    Ok(planned)
+}
+
+/// Both backends protect paths, the kernel's mount or Seatbelt's rule, not inodes. So a
+/// protected tree is refused when it already holds a way around that:
+/// - a regular file with another hard link, writable through that other name;
+/// - a symlink resolving into a write tree outside every protected path, whose target the
+///   session could change, while the user's tools follow the link from the protected tree.
+fn no_way_around(
+    pr: &Protected,
+    all: &[Protected],
+    writes: &[(PathBuf, PathBuf)],
+) -> Result<(), String> {
+    use std::os::unix::fs::MetadataExt;
+    let mut todo = vec![pr.resolved.clone()];
+    while let Some(p) = todo.pop() {
+        let m =
+            std::fs::symlink_metadata(&p).map_err(|e| format!("protect: {}: {e}", p.display()))?;
+        let ft = m.file_type();
+        if ft.is_symlink() {
+            let target = link_target(&p)?;
+            let writable = writes.iter().any(|(_, w)| target.starts_with(w));
+            let protected = all.iter().any(|o| target.starts_with(&o.resolved));
+            if writable && !protected {
+                return Err(format!(
+                    "protect: {} holds the symlink {} into the write tree at {}, which the \
+                     session could change; remove the link or protect its target",
+                    pr.stated.display(),
+                    p.display(),
+                    target.display()
+                ));
+            }
+        } else if ft.is_dir() {
+            let entries =
+                std::fs::read_dir(&p).map_err(|e| format!("protect: {}: {e}", p.display()))?;
+            for e in entries {
+                todo.push(
+                    e.map_err(|e| format!("protect: {}: {e}", p.display()))?
+                        .path(),
+                );
+            }
+        } else if ft.is_file() && m.nlink() > 1 {
+            return Err(format!(
+                "protect: {} holds {} with {} hard links; the other names would stay \
+                 writable, so remove them first",
+                pr.stated.display(),
+                p.display(),
+                m.nlink()
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn plan_one(stated: &Path, writes: &[(PathBuf, PathBuf)]) -> Result<Protected, String> {
@@ -85,10 +142,12 @@ fn plan_one(stated: &Path, writes: &[(PathBuf, PathBuf)]) -> Result<Protected, S
             resolved.display()
         ));
     }
+    // The root as well: on macOS a write grant's subpath rule covers the root's own node, so
+    // with a second write grant elsewhere the session could move the root into it.
     let mut pinned: Vec<PathBuf> = resolved
         .ancestors()
         .skip(1)
-        .take_while(|a| a != root)
+        .take_while(|a| a.starts_with(root))
         .map(Path::to_path_buf)
         .collect();
     pinned.reverse();
@@ -98,6 +157,30 @@ fn plan_one(stated: &Path, writes: &[(PathBuf, PathBuf)]) -> Result<Protected, S
         root: root.clone(),
         pinned,
     })
+}
+
+/// Where a symlink points, resolved as far as the path exists: a dangling link still names
+/// the place the session could create.
+fn link_target(link: &Path) -> Result<PathBuf, String> {
+    let t = std::fs::read_link(link).map_err(|e| format!("protect: {}: {e}", link.display()))?;
+    let abs = match link.parent() {
+        Some(dir) if t.is_relative() => dir.join(t),
+        _ => t,
+    };
+    let mut rest = Vec::new();
+    let mut cur = abs.as_path();
+    loop {
+        if let Ok(c) = cur.canonicalize() {
+            return Ok(rest.iter().rev().fold(c, |acc: PathBuf, n| acc.join(n)));
+        }
+        match (cur.parent(), cur.file_name()) {
+            (Some(parent), Some(name)) => {
+                rest.push(name.to_owned());
+                cur = parent;
+            }
+            _ => return Ok(abs),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -137,10 +220,14 @@ mod tests {
         assert_eq!(p[0].root, d.0.join("w"));
         assert_eq!(
             p[0].pinned,
-            vec![d.0.join("w/repo"), d.0.join("w/repo/.git")]
+            vec![d.0.join("w"), d.0.join("w/repo"), d.0.join("w/repo/.git")]
         );
         let direct = plan(&[d.0.join("w/repo")], &writes(&d)).unwrap();
-        assert!(direct[0].pinned.is_empty());
+        assert_eq!(
+            direct[0].pinned,
+            vec![d.0.join("w")],
+            "the root is pinned too"
+        );
     }
 
     #[test]
@@ -152,7 +239,7 @@ mod tests {
         assert_eq!(p[0].root, d.0.join("w"));
         assert_eq!(
             p[0].pinned,
-            vec![d.0.join("w/repo"), d.0.join("w/repo/.git")]
+            vec![d.0.join("w"), d.0.join("w/repo"), d.0.join("w/repo/.git")]
         );
     }
 
@@ -166,5 +253,32 @@ mod tests {
         assert!(err("w").contains("is a write root"));
         std::os::unix::fs::symlink(d.0.join("w/repo/.git"), d.0.join("w/g")).unwrap();
         assert!(err("w/g/hooks").contains("through a symlink"));
+    }
+
+    // rivet: verifies REQ-ZW-039
+    #[test]
+    fn a_second_hard_link_or_a_link_into_the_write_tree_is_refused() {
+        let d = tree();
+        let w = writes(&d);
+        let hooks = d.0.join("w/repo/.git/hooks");
+        let ok = |p: &Path| plan(&[p.to_path_buf()], &w);
+        // Control: a plain file and a link to a read-only place are fine.
+        std::fs::write(hooks.join("pre-commit"), "").unwrap();
+        std::os::unix::fs::symlink(d.0.join("r"), hooks.join("ro")).unwrap();
+        assert!(ok(&hooks).is_ok());
+        // A hard link elsewhere in the write tree.
+        std::fs::hard_link(hooks.join("pre-commit"), d.0.join("w/alias")).unwrap();
+        assert!(ok(&hooks).unwrap_err().contains("hard links"));
+        std::fs::remove_file(d.0.join("w/alias")).unwrap();
+        assert!(ok(&hooks).is_ok());
+        // A link into the write tree, including one whose target does not exist yet.
+        std::os::unix::fs::symlink(d.0.join("w/later"), hooks.join("post-commit")).unwrap();
+        assert!(ok(&hooks).unwrap_err().contains("could change"));
+        // Unless the target is protected too.
+        std::fs::remove_file(hooks.join("post-commit")).unwrap();
+        std::os::unix::fs::symlink(d.0.join("w/repo/.git/config"), hooks.join("cfg")).unwrap();
+        let both = [hooks.clone(), d.0.join("w/repo/.git/config")];
+        assert!(plan(&both, &w).is_ok());
+        assert!(ok(&hooks).unwrap_err().contains("could change"));
     }
 }
