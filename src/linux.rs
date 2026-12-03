@@ -116,6 +116,32 @@ pub struct Enforcement {
     /// seccomp allows signals only to the process itself (`signals: self`, REQ-ZW-049), on any
     /// ABI. Set from the profile by `preflight`; `enforcement` leaves it false.
     pub self_signals: bool,
+    /// Yama's ptrace_scope on this host (REQ-ZW-052). Read by `preflight`; `enforcement`
+    /// leaves it `NotRead`.
+    pub yama: Yama,
+}
+
+/// Whether this user's processes outside the session can read the command's memory
+/// (`/proc/<pid>/mem`, ptrace). Landlock already stops the session's own processes from
+/// reaching any process outside its domain. A prctl(PR_SET_DUMPABLE, 0) before exec would not
+/// help: execve resets the flag for an ordinary binary. So it is Yama's ptrace_scope that
+/// decides: from 1 up, only a process that started the command (or a privileged one) can
+/// attach.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Yama {
+    /// Not read: a plan computed without the host (`enforcement` alone).
+    NotRead,
+    /// The kernel has no Yama.
+    Absent,
+    /// /proc/sys/kernel/yama/ptrace_scope.
+    Scope(u8),
+}
+
+impl Yama {
+    /// Parse the file's contents; anything but a small number reads as absent.
+    pub fn parse(s: &str) -> Yama {
+        s.trim().parse::<u8>().map_or(Yama::Absent, Yama::Scope)
+    }
 }
 
 impl Enforcement {
@@ -133,6 +159,13 @@ impl Enforcement {
         }
         if !self.scope_signals && !self.self_signals {
             gaps.push("signal scoping (abi 6)");
+        }
+        match self.yama {
+            Yama::Absent => gaps.push("memory reads by this user's other processes (no yama)"),
+            Yama::Scope(0) => {
+                gaps.push("memory reads by this user's other processes (yama ptrace_scope 0)")
+            }
+            Yama::NotRead | Yama::Scope(_) => {}
         }
         gaps
     }
@@ -249,6 +282,7 @@ pub fn enforcement(abi: i32, network: &Network) -> Result<Enforcement, AbiRefusa
         ioctl_dev: abi >= 5,
         audit_log: abi >= 7,
         self_signals: false,
+        yama: Yama::NotRead,
     })
 }
 
@@ -1087,6 +1121,8 @@ pub fn preflight(profile: &Profile) -> Result<(Enforcement, Plan), String> {
     native_arch().ok_or("no seccomp syscall table for this architecture; refusing")?;
     let mut enf = enforcement(kernel_abi(), &profile.network).map_err(|e| e.to_string())?;
     enf.self_signals = profile.signals == crate::profile::Signals::OwnProcess;
+    enf.yama = std::fs::read_to_string("/proc/sys/kernel/yama/ptrace_scope")
+        .map_or(Yama::Absent, |s| Yama::parse(&s));
     Ok((enf, plan))
 }
 
@@ -1202,6 +1238,9 @@ pub fn confine(profile: &Profile, session_sockets: &Path) -> Result<(Enforcement
 
     sys::close_range_cloexec()
         .map_err(|e| format!("close_range: {e}; refusing to leak inherited descriptors"))?;
+    // No core file (REQ-ZW-052): soft and hard limit 0, so the command cannot raise it again.
+    // Resource limits survive execve, unlike the dumpable flag.
+    sys::core_limit_zero().map_err(|e| format!("setrlimit(RLIMIT_CORE): {e}; refusing"))?;
     // signals: self (REQ-ZW-049): this PID is the command's after exec.
     let self_pid = (profile.signals == crate::profile::Signals::OwnProcess).then(std::process::id);
     let mut filter: Vec<libc::sock_filter> =
@@ -1284,6 +1323,22 @@ mod sys {
                 libc::CLOSE_RANGE_CLOEXEC,
             )
         };
+        if rc == 0 {
+            Ok(())
+        } else {
+            Err(std::io::Error::last_os_error())
+        }
+    }
+
+    /// RLIMIT_CORE to 0, soft and hard: no core file, and an unprivileged process cannot
+    /// raise a hard limit again.
+    pub(super) fn core_limit_zero() -> std::io::Result<()> {
+        let lim = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        // SAFETY: setrlimit reads one struct owned by this frame.
+        let rc = unsafe { libc::setrlimit(libc::RLIMIT_CORE, &lim) };
         if rc == 0 {
             Ok(())
         } else {
@@ -1481,6 +1536,7 @@ mod tests {
                 ioctl_dev: false,
                 audit_log: false,
                 self_signals: false,
+                yama: Yama::NotRead,
             }
         );
         assert!(e(4).tcp && !e(4).ioctl_dev);
@@ -1521,6 +1577,30 @@ mod tests {
     }
 
     // rivet: verifies REQ-ZW-010
+    // rivet: verifies REQ-ZW-052
+    #[test]
+    fn yama_scope_0_or_none_is_listed_as_not_enforced() {
+        assert_eq!(Yama::parse("1\n"), Yama::Scope(1));
+        assert_eq!(Yama::parse("0"), Yama::Scope(0));
+        assert_eq!(Yama::parse("x"), Yama::Absent);
+        let mut e = enforcement(6, &Network::default()).unwrap();
+        let has = |e: &Enforcement| {
+            e.not_enforced()
+                .iter()
+                .any(|g| g.starts_with("memory reads by this user's other processes"))
+        };
+        assert!(!has(&e), "not read: nothing claimed either way");
+        for (y, gap) in [
+            (Yama::Absent, true),
+            (Yama::Scope(0), true),
+            (Yama::Scope(1), false),
+            (Yama::Scope(3), false),
+        ] {
+            e.yama = y;
+            assert_eq!(has(&e), gap, "{y:?}");
+        }
+    }
+
     #[test]
     fn summary_names_the_abi_mode_and_gaps() {
         let plan = Plan {

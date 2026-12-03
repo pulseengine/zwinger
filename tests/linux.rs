@@ -1302,3 +1302,69 @@ fn the_tenant_preset_refuses_what_the_same_probe_does_unconfined() {
     other.kill().unwrap();
     other.wait().unwrap();
 }
+
+// rivet: verifies REQ-ZW-052
+#[test]
+fn core_dumps_are_off_and_the_command_cannot_raise_the_limit() {
+    let script =
+        "ulimit -c; ulimit -H -c; if ulimit -c 1 2>/dev/null; then echo raised; else echo kept; fi";
+    // Control: unconfined, the hard limit is not 0 on a usual host, so 0 below is zwinger's.
+    let hard = unconfined(&bash("ulimit -H -c"));
+    let control = String::from_utf8_lossy(&hard.stdout).trim().to_string();
+    if control == "0" {
+        skipped(
+            "core_dumps_control",
+            "the hard core limit is already 0 unconfined, so the control shows nothing",
+        );
+    }
+    let sc = Scene::new("");
+    let o = sc.run(&bash(script));
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    assert_eq!(String::from_utf8_lossy(&o.stdout), "0\n0\nkept\n");
+}
+
+/// Read one byte of `pid`'s memory from a process that is not its ancestor (dd, a sibling).
+fn read_memory_from_sibling(pid: u32) -> Output {
+    let script = format!(
+        "a=$(awk '$2 ~ /^r/ {{split($1,x,\"-\"); print x[1]; exit}}' /proc/{pid}/maps) && \
+         dd if=/proc/{pid}/mem of=/dev/null bs=1 count=1 skip=$((16#$a)) 2>&1"
+    );
+    unconfined(&bash(&script))
+}
+
+// rivet: verifies REQ-ZW-052
+#[test]
+fn the_startup_line_states_whether_this_users_other_processes_can_read_session_memory() {
+    // What zwinger reports must match what a same-user process outside the session can do,
+    // both ways: Yama ptrace_scope 0 (or no Yama) reads, 1 or more does not.
+    let sc = Scene::new("");
+    let mut child = Command::new(ZWINGER)
+        .env("ZWINGER_EVENTS_DIR", "")
+        .arg("run")
+        .arg(&sc.profile)
+        .arg("--")
+        .args(["/bin/sleep", "20"])
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let pid = child.id();
+    // zwinger execs, so the PID becomes sleep's once confined.
+    let comm = format!("/proc/{pid}/comm");
+    for _ in 0..200 {
+        if std::fs::read_to_string(&comm).is_ok_and(|c| c.trim() == "sleep") {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    let read = read_memory_from_sibling(pid);
+    child.kill().unwrap();
+    let out = child.wait_with_output().unwrap();
+    let line = String::from_utf8_lossy(&out.stderr);
+    let reported = line.contains("memory reads by this user's other processes");
+    assert_eq!(
+        read.status.success(),
+        reported,
+        "read from a sibling: {}; startup line: {line}",
+        String::from_utf8_lossy(&read.stdout)
+    );
+}
