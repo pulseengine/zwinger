@@ -466,19 +466,23 @@ artifacts:
 
   - id: REQ-ZW-052
     type: requirement
-    title: "The confined command is not dumpable and writes no core file"
+    title: "The confined command writes no core file, and zwinger states who can read its memory"
     status: approved
     release: v0.2.0
     description: >
       Owner decision, 2026-12-03, for helpers that hold a short-lived token (the push helper
-      of design (b)). Before exec, zwinger sets RLIMIT_CORE to 0 and, on Linux,
-      PR_SET_DUMPABLE to 0. A same-uid process outside the session then cannot read the
-      command's memory through /proc, and a crash leaves no core file with secrets in it.
-      Exec of a setuid or file-capability binary resets dumpable; no_new_privs already stops
-      that from raising privileges, and the event record names the setting. macOS sets the
-      core limit and declares what it cannot enforce. Test: a confined command that raises
-      SIGSEGV leaves no core file, and reading its /proc/<pid>/mem from another process of the
-      same uid fails. Negative control: the same test with the setting off succeeds.
+      of design (b)). Before exec, zwinger sets RLIMIT_CORE to 0, soft and hard, so a crash
+      leaves no core file and the command cannot raise the limit again. PR_SET_DUMPABLE is
+      not used: execve resets it for an ordinary binary (begin_new_exec), so it would not
+      protect the command. Same-user memory reads from outside the session are up to Yama.
+      zwinger reads ptrace_scope and, at 0 or without Yama, lists "memory reads by this
+      user's other processes" as not enforced on the startup line and in the event record.
+      Landlock already stops processes in the session from reaching any process outside it.
+      macOS sets the core limit; same-user reads there are not measured yet. Tests:
+      - the confined shell sees a limit of 0/0 and cannot raise it (control: the unconfined
+        hard limit is not 0);
+      - a sibling's read of the session's /proc/<pid>/mem succeeds exactly when the startup
+        line lists it as not enforced, checked both ways.
 
   - id: REQ-ZW-053
     type: requirement
