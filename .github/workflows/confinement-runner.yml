@@ -26,7 +26,10 @@ jobs:
   confined:
     name: Confinement controls (confined runner)
     if: vars.CONFINED_RUNNER_ONLINE == 'true'
-    runs-on: [self-hosted, linux, confined]
+    # The fork guard kapsel-scan requires (fork-guard rule). This workflow has no pull_request
+    # trigger, so the hosted fallback is unreachable today; if one is ever added, a fork PR lands
+    # on ubuntu-24.04, where the unconfined baseline fails instead of reaching the runner.
+    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted","linux","confined"]') || 'ubuntu-24.04' }}
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
