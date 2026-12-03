@@ -149,11 +149,12 @@ fn plan_one(stated: &Path, writes: &[(PathBuf, PathBuf)]) -> Result<Protected, S
 }
 
 /// A symlink inside a protected tree is kept only when nothing the session can change decides
-/// where it leads. Refused, with the reason:
-/// - a `.` or `..` in its target, which a rename could redirect;
-/// - a step through another symlink that lies in a write tree outside every protected path;
-/// - a target that does not exist yet where the session could create it;
-/// - a target in a write tree outside every protected path.
+/// where it leads. It is resolved one step at a time, following every symlink met on the way
+/// (at most `MAX_HOPS`), and refused, with the reason, when:
+/// - a link's target has `.` or `..`, which a rename could redirect;
+/// - a step is a symlink in a write tree outside every protected path;
+/// - the path stops existing where the session could create the missing part;
+/// - it ends in a write tree outside every protected path.
 fn check_link(
     link: &Path,
     pr: &Protected,
@@ -161,70 +162,92 @@ fn check_link(
     writes: &[(PathBuf, PathBuf)],
 ) -> Result<(), String> {
     use std::path::Component;
-    let refuse = |why: String| {
+    const MAX_HOPS: usize = 40;
+    fn refused<T>(pr: &Protected, link: &Path, why: String) -> Result<T, String> {
         Err(format!(
             "protect: {} holds the symlink {}, whose target {why}; remove the link or protect \
              what it reaches",
             pr.stated.display(),
             link.display()
         ))
-    };
-    let t = std::fs::read_link(link).map_err(|e| format!("protect: {}: {e}", link.display()))?;
-    let abs = match link.parent() {
-        Some(dir) if t.is_relative() => dir.join(&t),
-        _ => t.clone(),
-    };
-    if abs
-        .components()
-        .any(|c| matches!(c, Component::ParentDir | Component::CurDir))
-    {
-        return refuse(format!(
-            "{} has . or .., which a rename could redirect",
-            t.display()
-        ));
     }
+    let refuse = |why: String| refused::<()>(pr, link, why);
     let changeable = |q: &Path| {
         writes.iter().any(|(_, w)| q.starts_with(w))
             && !all.iter().any(|o| q.starts_with(&o.resolved))
     };
-    // Each prefix by where it really is: its parent canonicalized, its last name as written,
-    // since lstat does not follow that one.
-    let mut q = PathBuf::new();
-    for c in abs.components() {
-        q.push(c);
-        let real = match (q.parent(), q.file_name()) {
-            (Some(parent), Some(name)) => match parent.canonicalize() {
-                Ok(p) => p.join(name),
-                Err(_) => q.clone(),
-            },
-            _ => q.clone(),
+    // A link's target, absolute, refused when it has `.` or `..`.
+    let target_of = |l: &Path| -> Result<PathBuf, String> {
+        let t = std::fs::read_link(l).map_err(|e| format!("protect: {}: {e}", l.display()))?;
+        let abs = match l.parent() {
+            Some(dir) if t.is_relative() => dir.join(&t),
+            _ => t.clone(),
         };
-        match std::fs::symlink_metadata(&q) {
-            Ok(m) if m.file_type().is_symlink() && changeable(&real) => {
-                return refuse(format!(
-                    "passes through the symlink {} in the write tree",
-                    real.display()
-                ));
-            }
-            Ok(_) => {}
-            Err(_) => {
-                return if changeable(&real) {
-                    refuse(format!(
-                        "{} does not exist yet, and the session could create it",
-                        real.display()
-                    ))
-                } else {
-                    Ok(())
-                };
+        if abs
+            .components()
+            .any(|c| matches!(c, Component::ParentDir | Component::CurDir))
+        {
+            return refused(
+                pr,
+                link,
+                format!(
+                    "goes through {} with . or .., which a rename could redirect",
+                    l.display()
+                ),
+            );
+        }
+        Ok(abs)
+    };
+    let mut path = target_of(link)?;
+    let mut hops = 1;
+    // Each pass walks `path` from the root. A symlink restarts the walk at its target with the
+    // rest appended, so every prefix walked before it is a real directory and the lexical
+    // prefix is where it really is.
+    'walk: loop {
+        let comps: Vec<Component> = path.components().collect();
+        let mut q = PathBuf::new();
+        for (i, c) in comps.iter().enumerate() {
+            q.push(c);
+            match std::fs::symlink_metadata(&q) {
+                Ok(m) if m.file_type().is_symlink() => {
+                    if changeable(&q) {
+                        return refuse(format!(
+                            "passes through the symlink {} in the write tree",
+                            q.display()
+                        ));
+                    }
+                    hops += 1;
+                    if hops > MAX_HOPS {
+                        return refuse(format!("follows more than {MAX_HOPS} symlinks"));
+                    }
+                    let mut next = target_of(&q)?;
+                    for rest in &comps[i + 1..] {
+                        next.push(rest);
+                    }
+                    path = next;
+                    continue 'walk;
+                }
+                Ok(_) => {}
+                Err(_) => {
+                    return if changeable(&q) {
+                        refuse(format!(
+                            "reaches {}, which does not exist yet and the session could create",
+                            q.display()
+                        ))
+                    } else {
+                        Ok(())
+                    };
+                }
             }
         }
-    }
-    match abs.canonicalize() {
-        Ok(target) if changeable(&target) => refuse(format!(
-            "{} lies in the write tree outside every protected path",
-            target.display()
-        )),
-        _ => Ok(()),
+        return if changeable(&path) {
+            refuse(format!(
+                "ends at {}, in the write tree outside every protected path",
+                path.display()
+            ))
+        } else {
+            Ok(())
+        };
     }
 }
 
@@ -318,7 +341,7 @@ mod tests {
         assert!(ok(&hooks).is_ok());
         // A link into the write tree, including one whose target does not exist yet.
         std::os::unix::fs::symlink(d.0.join("w/later"), hooks.join("post-commit")).unwrap();
-        assert!(ok(&hooks).unwrap_err().contains("could create it"));
+        assert!(ok(&hooks).unwrap_err().contains("the session could create"));
         // Unless the target is protected too.
         std::fs::remove_file(hooks.join("post-commit")).unwrap();
         std::os::unix::fs::symlink(d.0.join("w/repo/.git/config"), hooks.join("cfg")).unwrap();
@@ -343,5 +366,10 @@ mod tests {
                 .unwrap_err()
                 .contains("passes through the symlink")
         );
+        std::fs::remove_file(hooks.join("via")).unwrap();
+        // Through a symlink the session cannot change, to a place it could create.
+        std::os::unix::fs::symlink(d.0.join("w/missing"), d.0.join("r/hop")).unwrap();
+        std::os::unix::fs::symlink(d.0.join("r/hop"), hooks.join("indirect")).unwrap();
+        assert!(ok(&hooks).unwrap_err().contains("the session could create"));
     }
 }
