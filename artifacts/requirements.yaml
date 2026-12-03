@@ -760,6 +760,12 @@ artifacts:
     links:
       - type: satisfies
         target: REQ-ZW-017
+      - type: satisfies
+        target: REQ-ZW-051
+      - type: satisfies
+        target: REQ-ZW-053
+      - type: satisfies
+        target: REQ-ZW-055
 
   - id: DD-ZW-012
     type: design-decision
