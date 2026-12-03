@@ -447,3 +447,86 @@ artifacts:
     links:
       - type: constraint-satisfies
         target: SC-ZW-24
+
+  - id: REQ-ZW-051
+    type: requirement
+    title: "The seccomp filter allows only named syscalls, and Kani proves it equals that list"
+    status: approved
+    release: v0.2.0
+    description: >
+      Owner decision, 2026-12-03 (v0.2 is "rock solid first", DD-ZW-030). The filter becomes an
+      allow-list per architecture. A syscall not on the list fails with EPERM, after the
+      checks that run today (foreign architecture, x32, socket families, ioctls, signals).
+      It refuses unprivileged user-namespace creation, bpf, userfaultfd, perf_event_open,
+      mount and kexec unless a profile names a reason. Kani proves the generated program
+      equals the allow-list specification for every syscall number and argument. Planted
+      controls: one syscall added to the program but missing from the specification, and one
+      removed, must each fail the proof. A runtime probe of each refused class must fail
+      confined and succeed unconfined.
+
+  - id: REQ-ZW-052
+    type: requirement
+    title: "The confined command writes no core file, and zwinger states who can read its memory"
+    status: approved
+    release: v0.2.0
+    description: >
+      Owner decision, 2026-12-03, for helpers that hold a short-lived token (the push helper
+      of design (b)). Before exec, zwinger sets RLIMIT_CORE to 0, soft and hard, so a crash
+      leaves no core file and the command cannot raise the limit again. PR_SET_DUMPABLE is
+      not used: execve resets it for an ordinary binary (begin_new_exec), so it would not
+      protect the command. Same-user memory reads from outside the session are up to Yama.
+      zwinger reads ptrace_scope and, at 0 or without Yama, lists "memory reads by this
+      user's other processes" as not enforced on the startup line and in the event record.
+      Landlock already stops processes in the session from reaching any process outside it.
+      macOS sets the core limit; same-user reads there are not measured yet. Tests:
+      - the confined shell sees a limit of 0/0 and cannot raise it (control: the unconfined
+        hard limit is not 0);
+      - a sibling's read of the session's /proc/<pid>/mem succeeds exactly when the startup
+        line lists it as not enforced, checked both ways.
+
+  - id: REQ-ZW-053
+    type: requirement
+    title: "Run records form a hash chain anchored in warte, written from outside the session"
+    status: approved
+    release: v0.2.0
+    description: >
+      Owner decision, 2026-12-03. A small supervisor process stays outside the sandbox for
+      the session's life. It writes each event record with the hash of the previous one and
+      the profile's hash, to a store the session cannot write. warte receives the chain head,
+      so dropping or rewriting a record is detected. `zwinger verify` checks a chain.
+      Negative controls: a truncated chain, a reordered chain and an edited record must each
+      fail verification. The same supervisor runs the end-of-session check of paths named in
+      protect: (REQ-ZW-039) and reports any change. On a kernel or platform where protect:
+      cannot be enforced, that check is what detects a change.
+
+  - id: REQ-ZW-054
+    type: requirement
+    title: "Egress can be limited to named hosts, enforced, on Linux and macOS"
+    status: approved
+    release: v0.2.0
+    description: >
+      Owner decision, 2026-12-03, which pulls zwinger#14 into v0.2. A profile may name hosts
+      and ports. The session reaches the network only through a proxy that runs outside the
+      session and allows those names alone; direct connections are refused by the kernel.
+      Names are exact, with no wildcards. A profile naming hosts that the platform cannot
+      enforce is refused (exit 78). Tests:
+      - a named host is reached through the proxy;
+      - an unnamed host is refused;
+      - a direct connection that bypasses the proxy is refused;
+      - DNS to an arbitrary resolver is refused.
+      The mechanism on Linux is decided in #14: Landlock filters ports, not addresses. A newer
+      kernel, or one built by the org, is acceptable if it is needed (owner, 2026-12-03).
+
+  - id: REQ-ZW-055
+    type: requirement
+    title: "Public agent-sandbox escapes are replayed as tests that must be refused"
+    status: approved
+    release: v0.2.0
+    description: >
+      Owner decision, 2026-12-03 (v0.2 is "rock solid first"). Each confirmed public escape
+      class from agent sandboxes becomes a test that runs against the released presets and
+      must be refused. The classes include files that later run outside the sandbox, socket
+      reachability, terminal injection, process tampering and exfiltration through DNS. Each
+      test also runs unconfined, where it must succeed, which shows it can fail. A
+      scoreboard in the docs lists each class, its source, and the result on Linux and
+      macOS. Kill criterion: a class that comes back after it was fixed once.
