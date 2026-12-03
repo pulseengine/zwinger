@@ -161,7 +161,10 @@ pub fn category(refusal: &str) -> &'static str {
         "network"
     } else if refusal.starts_with("noexec:") {
         "noexec"
-    } else if refusal.contains("deny_read") || refusal.contains("deny_write") {
+    } else if refusal.contains("deny_read")
+        || refusal.contains("deny_write")
+        || refusal.starts_with("protect:")
+    {
         "carve-out"
     } else if refusal.contains("Landlock") || refusal.contains("seccomp") {
         "kernel"

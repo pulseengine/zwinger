@@ -499,6 +499,14 @@ pub fn plan(p: &Profile) -> Result<Plan, String> {
 
 /// [`plan`] with the user's runtime directory given, so the guard can be tested anywhere.
 fn plan_in(p: &Profile, runtime_dir: &Path) -> Result<Plan, String> {
+    if let Some(first) = p.protect.first() {
+        return Err(format!(
+            "protect: {} needs read-only bind mounts in a private mount namespace, which the \
+             Linux backend does not set up yet (REQ-ZW-039); Landlock alone cannot take writing \
+             back inside a write tree, so refusing rather than leaving it writable",
+            first.display()
+        ));
+    }
     if !p.network.allow.is_empty() {
         return Err(format!(
             "network.allow lists {} host(s); Landlock filters ports, not hosts, and the Linux \
@@ -1600,6 +1608,22 @@ mod tests {
     fn profile(t: &Tree, body: &str) -> Profile {
         let text = format!("name: \"t\"\n{}", body.replace("@", t.0.to_str().unwrap()));
         Profile::parse(Path::new("t.yaml"), &text).unwrap()
+    }
+
+    // rivet: verifies REQ-ZW-039
+    #[test]
+    fn protect_is_refused_until_the_mount_namespace_layer_exists() {
+        let t = tree();
+        let p = profile(
+            &t,
+            "write: [\"@/home/repo\"]\nprotect: [\"@/home/repo/.claude\"]\n",
+        );
+        let e = plan(&p).unwrap_err();
+        assert!(
+            e.starts_with("protect:") && e.contains("mount namespace"),
+            "{e}"
+        );
+        assert!(plan(&profile(&t, "write: [\"@/home/repo\"]\n")).is_ok());
     }
 
     // rivet: verifies REQ-ZW-004

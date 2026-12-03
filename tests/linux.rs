@@ -1302,3 +1302,11 @@ fn the_tenant_preset_refuses_what_the_same_probe_does_unconfined() {
     other.kill().unwrap();
     other.wait().unwrap();
 }
+
+// rivet: verifies REQ-ZW-039
+#[test]
+fn protect_is_refused_until_the_mount_namespace_layer_exists() {
+    // Landlock cannot take writing back inside a write tree; until read-only bind mounts in a
+    // private mount namespace hold protect:, the profile is refused, never run writable.
+    refused("protect: [\"@/w/sub\"]\n");
+}

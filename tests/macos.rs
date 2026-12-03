@@ -1006,3 +1006,86 @@ fn the_tenant_preset_refuses_what_the_same_probe_does_unconfined() {
     other.kill().unwrap();
     other.wait().unwrap();
 }
+
+/// A repository-shaped tree under w/repo: .git with hooks, config and objects.
+fn git_tree(sc: &Scene) {
+    for d in ["w/repo/.git/hooks", "w/repo/.git/objects"] {
+        std::fs::create_dir_all(sc.path(d)).unwrap();
+    }
+    std::fs::write(sc.path("w/repo/.git/config"), "[core]\n").unwrap();
+    std::fs::write(sc.path("w/repo/a.txt"), "one\n").unwrap();
+}
+
+const PROTECT_GIT: &str = "protect: [\"@/w/repo/.git/hooks\", \"@/w/repo/.git/config\"]\n";
+
+/// Each operation against the protected tree, run from w; true when it must be refused.
+const PROTECT_OPS: [(&str, bool); 9] = [
+    ("echo x > repo/.git/hooks/pre-commit", true),
+    ("echo x >> repo/.git/config", true),
+    ("rm -rf repo/.git/hooks", true),
+    ("ln repo/.git/config cfg", true),
+    ("mv repo/.git repo/aside", true),
+    ("mv repo repo2", true),
+    ("rm -rf repo", true),
+    // What a commit writes stays writable, and so does the work tree.
+    ("echo x > repo/.git/objects/x && echo y > repo/a.txt", false),
+    (
+        "cat repo/.git/config > /dev/null && ls repo/.git/hooks > /dev/null",
+        false,
+    ),
+];
+
+// rivet: verifies REQ-ZW-039
+#[test]
+fn protect_keeps_hooks_and_config_read_only_and_pins_the_directories_above() {
+    for (op, refused) in PROTECT_OPS {
+        // A fresh tree per operation, so one that got through cannot hide the next.
+        let sc = Scene::new(PROTECT_GIT);
+        git_tree(&sc);
+        let o = sc.run(&bash(&format!("cd {} && {op}", s(&sc.path("w")))));
+        assert_eq!(
+            o.status.success(),
+            !refused,
+            "confined: {op}: {}",
+            String::from_utf8_lossy(&o.stderr)
+        );
+        // Control: unconfined, every operation succeeds, so a refusal above is the rule.
+        let c = Scene::new("");
+        git_tree(&c);
+        let u = unconfined(&bash(&format!("cd {} && {op}", s(&c.path("w")))));
+        assert!(
+            u.status.success(),
+            "unconfined: {op}: {}",
+            String::from_utf8_lossy(&u.stderr)
+        );
+    }
+    // The protected files kept their contents.
+    let sc = Scene::new(PROTECT_GIT);
+    git_tree(&sc);
+    let _ = sc.run(&bash(&format!(
+        "cd {} && echo '[core] fsmonitor = x' >> repo/.git/config",
+        s(&sc.path("w"))
+    )));
+    assert_eq!(
+        std::fs::read_to_string(sc.path("w/repo/.git/config")).unwrap(),
+        "[core]\n"
+    );
+}
+
+// rivet: verifies REQ-ZW-039
+#[test]
+fn protect_refuses_what_it_cannot_hold() {
+    // A path that does not exist yet, and one reached through a symlink in the write tree.
+    refused("protect: [\"@/w/absent\"]\n");
+    let sc = Scene::new("protect: [\"@/w/link/hooks\"]\n");
+    git_tree(&sc);
+    std::os::unix::fs::symlink(sc.path("w/repo/.git"), sc.path("w/link")).unwrap();
+    let o = sc.check();
+    assert_eq!(
+        o.status.code(),
+        Some(78),
+        "{}",
+        String::from_utf8_lossy(&o.stderr)
+    );
+    assert!(String::from_utf8_lossy(&o.stderr).contains("through a symlink"));
+}

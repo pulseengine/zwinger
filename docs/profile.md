@@ -27,6 +27,7 @@ write: [/home/me/git/demo, /tmp/demo, /dev/null]
 deny_read: [/home/me/.ssh]             # carve-outs
 deny_write: []
 noexec: [/tmp/demo]                 # nothing executes from here
+protect: [/home/me/git/demo/.git/hooks, /home/me/git/demo/.git/config]  # read-only inside a write tree
 mach_lookup: [com.apple.server.bluetooth]  # macOS only
 signals: sandbox            # or self: signals only to the session's own process
 
@@ -41,6 +42,12 @@ network:
 Profiles are read by [rivet-yaml](https://github.com/pulseengine/rivet/tree/main/rivet-yaml), the YAML parser rivet uses for every artifact file. It refuses duplicate keys, tags and multi-document files, and reads `yes`/`on` as strings, so a YAML 1.1 boolean is refused rather than guessed.
 
 Nothing outside `read` and `write` is accessible. A `read` entry inside a `deny_read` tree is a stated exception (one public key in a secrets directory). A path may start with `~/`, the home directory of the user running zwinger, taken from the password database, not from `$HOME`. No other expansion happens: `$HOME`, `~user` and a bare `~`, which is YAML's null, are refused as not absolute. A `write` inside a denied tree, the same path both allowed and denied, a relative or `..` path, an unknown or duplicate key, a null name or a wildcard host is refused when the profile loads.
+
+## protect
+
+`protect:` lists existing paths inside a write tree that the session may read but not write, rename, remove or hard-link out of. The typical entries are a repository's `.git/hooks` and `.git/config`, which your own unconfined `git` runs and reads after the session. Every directory between the write root and a protected path is pinned too: it cannot be renamed or removed, so the session cannot move `.git` aside and put its own in its place. Protect `.git/hooks` and `.git/config`, not the whole `.git`, or commits fail: a commit writes objects, refs and the index. Submodules have their own `.git/modules/*/hooks` and `config`; list those as well.
+
+A path must exist, lie strictly inside a write tree, and not be reached through a symlink inside that tree; otherwise the profile is refused (exit 78). On macOS Seatbelt enforces it. On Linux it needs read-only bind mounts in a private mount namespace, which are not built yet, so Linux refuses a profile with `protect:` for now rather than leaving the paths writable.
 
 ## Loopback ports (macOS)
 

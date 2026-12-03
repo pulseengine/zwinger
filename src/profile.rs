@@ -50,6 +50,12 @@ pub struct Profile {
     /// grant's execute right would still cover it.
     #[serde(default)]
     pub noexec: Vec<PathBuf>,
+    /// Existing paths inside a write tree that the session may read but not write, rename,
+    /// remove or hard-link out of, such as `.git/hooks` and `.git/config` (REQ-ZW-039). The
+    /// directories between the write root and each path cannot be renamed or removed either.
+    /// Refused (exit 78) where the backend cannot enforce it.
+    #[serde(default)]
+    pub protect: Vec<PathBuf>,
     /// Directories whose UNIX sockets the session may connect to, besides the per-session socket
     /// directory zwinger creates (ZWINGER_SOCKET_DIR). Sockets elsewhere, including in write
     /// trees, cannot be connected to while UNIX sockets are confined (REQ-ZW-027).
@@ -210,6 +216,7 @@ impl Profile {
             &mut p.deny_read,
             &mut p.deny_write,
             &mut p.noexec,
+            &mut p.protect,
             &mut p.unix_socket_dirs,
             &mut p.list,
         ] {
@@ -225,7 +232,7 @@ impl Profile {
     }
 
     /// The path lists by field name, in a fixed order.
-    pub fn path_fields(&self) -> [(&'static str, &[PathBuf]); 9] {
+    pub fn path_fields(&self) -> [(&'static str, &[PathBuf]); 10] {
         [
             ("read", &self.read),
             ("write", &self.write),
@@ -234,6 +241,7 @@ impl Profile {
             ("deny_read", &self.deny_read),
             ("deny_write", &self.deny_write),
             ("noexec", &self.noexec),
+            ("protect", &self.protect),
             ("unix_socket_dirs", &self.unix_socket_dirs),
             ("list", &self.list),
         ]
@@ -295,6 +303,16 @@ impl Profile {
                 return Err(format!(
                     "{field}: {} is also listed in deny_read",
                     r.display()
+                ));
+            }
+        }
+        // protect: (REQ-ZW-039) only means something strictly inside a write tree.
+        for p in &self.protect {
+            if !self.writes().any(|(_, w)| within(p, w) && p != w) {
+                return Err(format!(
+                    "protect: {} lies strictly inside no write tree; outside one it is read-only \
+                     already, and a write root itself belongs out of write",
+                    p.display()
                 ));
             }
         }
@@ -523,6 +541,7 @@ network:
             "deny_read",
             "deny_write",
             "noexec",
+            "protect",
         ] {
             assert!(
                 invalid(&format!("name: \"x\"\n{field}: [\"repo\"]\n")),
@@ -569,6 +588,20 @@ network:
     #[test]
     fn deny_write_inside_write_is_a_carve_out() {
         assert!(parse("name: \"x\"\nwrite: [\"/r\"]\ndeny_write: [\"/r/.claude\"]\n").is_ok());
+    }
+
+    // rivet: verifies REQ-ZW-039
+    #[test]
+    fn protect_must_lie_strictly_inside_a_write_tree() {
+        assert!(parse("name: \"x\"\nwrite: [\"/r\"]\nprotect: [\"/r/.git/hooks\"]\n").is_ok());
+        assert!(parse("name: \"x\"\nwrite_if_present: [\"/r\"]\nprotect: [\"/r/.git\"]\n").is_ok());
+        assert!(invalid(
+            "name: \"x\"\nread: [\"/r\"]\nprotect: [\"/r/.git\"]\n"
+        ));
+        assert!(invalid("name: \"x\"\nwrite: [\"/r\"]\nprotect: [\"/r\"]\n"));
+        assert!(invalid(
+            "name: \"x\"\nwrite: [\"/r\"]\nprotect: [\"/q/.git\"]\n"
+        ));
     }
 
     #[test]
