@@ -421,6 +421,28 @@ fn probe_entry() {
                 }
                 libc::kill(pid, 0)
             }
+            // TIOCSTI on a non-terminal: the kernel answers ENOTTY, the seccomp filter EPERM before
+            // the kernel looks, so the errno tells which refused it.
+            "tiocsti" => {
+                let fd = libc::open(c"/dev/null".as_ptr(), libc::O_RDONLY);
+                let ch: u8 = b'x';
+                libc::ioctl(fd, libc::TIOCSTI, &ch)
+            }
+            // getpid through the x32 ABI (x86_64): the filter refuses x32 with EPERM, a kernel
+            // without x32 answers ENOSYS, one with it returns the PID.
+            #[cfg(target_arch = "x86_64")]
+            "x32" => libc::syscall(0x4000_0000 | libc::SYS_getpid) as i32,
+            // Read another process's environment, the secrets a token-holding helper carries.
+            "read_environ" => {
+                let p = std::ffi::CString::new(format!("/proc/{arg}/environ")).unwrap();
+                let fd = libc::open(p.as_ptr(), libc::O_RDONLY);
+                if fd < 0 {
+                    -1
+                } else {
+                    let mut b = [0u8; 16];
+                    libc::read(fd, b.as_mut_ptr().cast(), b.len()) as i32
+                }
+            }
             other => panic!("unknown probe {other}"),
         }
     };
@@ -1482,4 +1504,47 @@ fn the_startup_line_states_whether_this_users_other_processes_can_read_session_m
         "read from a sibling: {}; startup line: {line}",
         String::from_utf8_lossy(&read.stdout)
     );
+}
+
+// rivet: verifies REQ-ZW-055
+#[test]
+fn terminal_injection_is_refused_by_the_filter() {
+    // The class behind snapd's CVE-2023-1523: push input into the terminal the unconfined shell
+    // reads after the session. The filter's EPERM, where the kernel alone says ENOTTY.
+    let sc = Scene::new("");
+    assert_eq!(probe(&sc, "tiocsti", "").status.code(), Some(libc::EPERM));
+    assert_eq!(
+        probe_unconfined("tiocsti", "").status.code(),
+        Some(libc::ENOTTY)
+    );
+}
+
+// rivet: verifies REQ-ZW-055
+#[cfg(target_arch = "x86_64")]
+#[test]
+fn x32_syscalls_are_refused_by_the_filter() {
+    // A filter keyed on the x86_64 table alone misses x32's numbers on the same audit arch.
+    let sc = Scene::new("");
+    assert_eq!(probe(&sc, "x32", "").status.code(), Some(libc::EPERM));
+    assert_ne!(probe_unconfined("x32", "").status.code(), Some(libc::EPERM));
+}
+
+// rivet: verifies REQ-ZW-055
+#[test]
+fn another_processs_environment_is_unreadable_from_the_session() {
+    // A sibling of the same user outside the session, holding what a helper would hold.
+    let mut other = Command::new("/bin/sleep")
+        .arg("30")
+        .env("ZWINGER_TEST_SECRET", "x")
+        .spawn()
+        .unwrap();
+    let pid = other.id().to_string();
+    let sc = Scene::new("read_if_present: [\"/proc\"]\n");
+    let confined = probe(&sc, "read_environ", &pid).status.code();
+    let unconfined = probe_unconfined("read_environ", &pid).status.code();
+    other.kill().unwrap();
+    other.wait().unwrap();
+    // Landlock refuses ptrace-mode access to a process outside the session's domain.
+    assert_eq!(confined, Some(libc::EACCES));
+    assert_eq!(unconfined, Some(0), "control: the same read unconfined");
 }
