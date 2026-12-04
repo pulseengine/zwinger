@@ -6,13 +6,25 @@
 - a granted path does not exist, or resolves through a symlink into a denied tree, or no longer names the object the plan checked when its rule is installed;
 - a `deny_read` lies inside a granted tree, or a `deny_write` inside a write tree, because Landlock is an allow list and cannot carve a subtree out of a granted one;
 - a `noexec` tree lies inside a wider grant, whose execute right would still cover it;
-- `network.allow` names hosts, or `allow_local_binding` or `allow_loopback_ports` is set, because Landlock filters ports, not hosts or addresses, and there is no filtering proxy yet.
+- `allow_local_binding` or `allow_loopback_ports` is set, because Landlock filters ports, not addresses;
+- `network.allow` names hosts and this host refuses unprivileged user and network namespaces, the kernel's Landlock ABI is below 4, events are off (the proxy's audit log goes beside the event), or `unix_sockets` is `unfiltered`, whose sockets would reach a resolver outside the namespace.
 
 No egress is enforced by seccomp (every socket family except `AF_UNIX`, and io_uring) and by Landlock's TCP (ABI 4) and UDP (ABI 10) rules where the kernel has them. `AF_UNIX` sockets are allowed only when Landlock confines them (ABI 9); on older kernels `socket(AF_UNIX)` is refused and `socketpair(2)` still works. `ioctl` with `TIOCSTI` or `TIOCLINUX` is refused, so the session cannot push input into the caller's terminal for the unconfined shell to run. `add_key`, `request_key` and `keyctl` are refused, so the session cannot use the kernel keyrings, which hold secrets no path rule covers.
 
 `network.mode = "unfiltered"` and `unix_sockets = "unfiltered"` turn those off explicitly; the startup line then lists them as not enforced.
 
 The core-file limit is set to 0, soft and hard, so a crash writes no core file and the command cannot raise the limit again. Whether this user's processes outside the session can read the session's memory (`/proc/<pid>/mem`, ptrace) is up to Yama, not zwinger. `prctl(PR_SET_DUMPABLE, 0)` before exec would not help, because `execve` resets that flag for an ordinary binary. With `kernel.yama.ptrace_scope` at 1 or more, only a process that started the command can attach. At 0, or without Yama, the startup line lists "memory reads by this user's other processes" as not enforced. Processes inside the session cannot reach any process outside it at any setting, because Landlock forbids it. `/proc/<pid>/environ` stays readable to the same user even under Yama, so hand a secret to a confined command on its standard input, never in its environment.
+
+## Host names: `network.allow`
+
+A profile that names hosts (`network.allow: [api.github.com]`) runs in two processes (zwinger#14, option A):
+
+- **The session.** Before confining, it moves into its own user and network namespace. The namespace has only `lo`, so no address outside it is routable. It listens on 127.0.0.1:3128 there and passes that socket to the supervisor. Landlock then allows TCP connect to port 3128 only, and no bind. The command gets `HTTPS_PROXY` and `HTTP_PROXY` set to `http://127.0.0.1:3128`, and `NO_PROXY=localhost,127.0.0.1,::1`.
+- **The supervisor.** It stays outside the session. It confines itself to what the proxy needs (see docs/trusted-base.md), serves the proxy of docs/proxy.md on the socket it was passed, and connects out from the host's network. It exits with the session's exit status. The session execs only after the supervisor says the proxy is serving, and it is killed if the supervisor dies.
+
+So a session reaches an allowed name on port 443 through the proxy, and nothing else: a server listening outside on port 3128 is not routable from the namespace, and names do not resolve inside it. A program that ignores `HTTPS_PROXY` gets no network, which is the fail-closed outcome. Each decision is one JSON line in `<event>.proxy.jsonl`, beside the run's event and outside every write grant; events must be on.
+
+It needs unprivileged user namespaces. Ubuntu 24.04 restricts them through AppArmor (`kernel.apparmor_restrict_unprivileged_userns=1`), so a host there needs an AppArmor profile for zwinger, or the setting off. Without them `network.allow` is refused, as `protect:` is.
 
 ## What a denial looks like
 

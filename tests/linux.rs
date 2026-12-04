@@ -573,8 +573,7 @@ fn refused(extra: &str) {
 
 // rivet: verifies REQ-ZW-005
 #[test]
-fn host_allow_list_is_refused_end_to_end() {
-    refused("network:\n  allow: [\"github.com\"]\n");
+fn local_binding_is_refused_end_to_end() {
     refused("network:\n  allow_local_binding: true\n");
 }
 
@@ -1587,4 +1586,243 @@ fn another_processs_environment_is_unreadable_from_the_session() {
     // Landlock refuses ptrace-mode access to a process outside the session's domain.
     assert_eq!(confined, Some(libc::EACCES));
     assert_eq!(unconfined, Some(0), "control: the same read unconfined");
+}
+
+// ---- network.allow: the session's own network namespace, bridged to the proxy (#14) ----
+
+const ALLOWED: &str = "api.github.com";
+const NOT_ALLOWED: &str = "example.com";
+
+/// Where this host forbids the user and network namespace `network.allow` needs, check that
+/// the profile is refused with that reason, record the skip, and tell the caller.
+fn egress_unavailable(sc: &Scene, test: &str) -> bool {
+    let o = sc.check();
+    if o.status.code() != Some(78) {
+        return false;
+    }
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert!(err.contains("user and network namespace"), "{err}");
+    assert!(
+        std::env::var("ZWINGER_REQUIRE_USERNS").map_or(true, |v| v != "1"),
+        "ZWINGER_REQUIRE_USERNS=1, but this host refuses the namespace: {err}"
+    );
+    skipped(
+        test,
+        &userns_refusal_cause(&err).replace("protect:", "network.allow:"),
+    );
+    true
+}
+
+/// Whether this runner reaches the internet at all: `curl` to the allowed host, unconfined.
+/// Without it, an "allowed" check could not pass and a "refused" one would pass vacuously.
+fn internet(test: &str) -> bool {
+    if !Path::new("/usr/bin/curl").exists() {
+        skipped(test, "no /usr/bin/curl on this runner");
+        return false;
+    }
+    let o = unconfined(&[
+        "/usr/bin/curl",
+        "-sS",
+        "-o",
+        "/dev/null",
+        "--max-time",
+        "20",
+        &format!("https://{ALLOWED}/zen"),
+    ]);
+    if !o.status.success() {
+        skipped(
+            test,
+            &format!(
+                "this runner does not reach {ALLOWED} unconfined: {}",
+                String::from_utf8_lossy(&o.stderr).trim()
+            ),
+        );
+        return false;
+    }
+    true
+}
+
+/// A non-loopback address of this host: the source address the kernel would pick for an
+/// outside destination. No packet is sent.
+fn host_address() -> Option<std::net::IpAddr> {
+    let s = std::net::UdpSocket::bind("0.0.0.0:0").ok()?;
+    s.connect("192.0.2.1:9").ok()?;
+    let ip = s.local_addr().ok()?.ip();
+    (!ip.is_loopback() && !ip.is_unspecified()).then_some(ip)
+}
+
+/// Run `script` under bash in the scene, with events (and so the proxy's audit log) in
+/// `o/events`, outside every grant.
+fn run_egress(sc: &Scene, script: &str) -> Output {
+    let dir = sc.path("o/events");
+    sc.run_env(&bash(script), &[("ZWINGER_EVENTS_DIR", s(&dir))])
+}
+
+/// Every line of every proxy audit log in `o/events`.
+fn proxy_lines(sc: &Scene) -> Vec<serde_json::Value> {
+    let Ok(rd) = std::fs::read_dir(sc.path("o/events")) else {
+        return Vec::new();
+    };
+    rd.filter_map(|e| {
+        let p = e.unwrap().path();
+        p.to_str()?.ends_with(".proxy.jsonl").then_some(p)
+    })
+    .flat_map(|p| {
+        std::fs::read_to_string(p)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect::<Vec<_>>()
+    })
+    .collect()
+}
+
+// rivet: verifies REQ-ZW-054
+#[test]
+fn network_allow_reaches_a_named_host_through_the_proxy_and_nothing_else() {
+    const T: &str = "network_allow_reaches_a_named_host_through_the_proxy_and_nothing_else";
+    let sc = Scene::new(&format!("network:\n  allow: [\"{ALLOWED}\"]\n"));
+    if egress_unavailable(&sc, T) || !internet(T) {
+        return;
+    }
+    let curl = "/usr/bin/curl -sS -o /dev/null --max-time 20";
+    // The named host, through the proxy the session's environment names.
+    let o = run_egress(&sc, &format!("{curl} https://{ALLOWED}/zen"));
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert!(o.status.success(), "{err}");
+    assert!(err.contains("through the proxy on 127.0.0.1:"), "{err}");
+    // Another host: the proxy answers 403.
+    let o = run_egress(&sc, &format!("{curl} https://{NOT_ALLOWED}/"));
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert!(!o.status.success(), "{NOT_ALLOWED} was reached");
+    assert!(err.contains("403"), "{err}");
+    // Around the proxy: no route, and no name resolution, in the session's namespace.
+    for (what, script, control) in [
+        (
+            "direct HTTPS by name",
+            format!("{curl} --noproxy '*' https://{ALLOWED}/zen"),
+            vec![
+                "/usr/bin/curl".to_string(),
+                "-sS".into(),
+                "-o".into(),
+                "/dev/null".into(),
+                "--max-time".into(),
+                "20".into(),
+                format!("https://{ALLOWED}/zen"),
+            ],
+        ),
+        (
+            "DNS through the system resolver",
+            format!("getent hosts {ALLOWED}"),
+            vec!["getent".into(), "hosts".into(), ALLOWED.into()],
+        ),
+    ] {
+        let o = run_egress(&sc, &script);
+        assert!(!o.status.success(), "{what} succeeded inside the session");
+        let c: Vec<&str> = control.iter().map(String::as_str).collect();
+        assert!(
+            unconfined(&c).status.success(),
+            "control: {what} unconfined"
+        );
+    }
+    // The hole option A closes: a server outside the session on the proxy's own port. Landlock
+    // allows that port, so only the namespace keeps the session from reaching it.
+    let port = zwinger::linux::SESSION_PROXY_PORT;
+    match (host_address(), TcpListener::bind(("0.0.0.0", port))) {
+        (Some(ip), Ok(outside)) => {
+            let script = format!("echo hi > /dev/tcp/{ip}/{port}");
+            let o = run_egress(&sc, &script);
+            assert!(
+                !o.status.success(),
+                "the session reached {ip}:{port} around the proxy"
+            );
+            let c = unconfined(&bash(&script));
+            assert!(c.status.success(), "control: {ip}:{port} unconfined");
+            drop(outside);
+        }
+        (ip, l) => skipped(
+            &format!("{T}_outside_server_on_the_proxy_port"),
+            &format!(
+                "no host address ({ip:?}) or port {port} taken ({:?})",
+                l.err()
+            ),
+        ),
+    }
+    // One line per decision, in the log beside the event, outside the session's reach.
+    let lines = proxy_lines(&sc);
+    assert!(
+        lines
+            .iter()
+            .any(|l| l["host"] == ALLOWED && l["verdict"] == "allowed"),
+        "{lines:?}"
+    );
+    assert!(
+        lines
+            .iter()
+            .any(|l| l["host"] == NOT_ALLOWED && l["verdict"] == "refused"),
+        "{lines:?}"
+    );
+    // The events themselves: the .yaml files beside the logs.
+    let evs: Vec<serde_json::Value> = std::fs::read_dir(sc.path("o/events"))
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .filter(|p| p.extension().is_some_and(|x| x == "yaml"))
+        .map(|p| rivet_yaml::from_str(&std::fs::read_to_string(p).unwrap()).unwrap())
+        .collect();
+    assert!(!evs.is_empty());
+    assert!(evs.iter().all(|e| e["network"] == "proxy"), "{evs:?}");
+}
+
+// rivet: verifies REQ-ZW-054
+#[test]
+fn the_supervisor_serving_the_proxy_is_itself_confined() {
+    const T: &str = "the_supervisor_serving_the_proxy_is_itself_confined";
+    let sc = Scene::new(&format!("network:\n  allow: [\"{ALLOWED}\"]\n"));
+    if egress_unavailable(&sc, T) {
+        return;
+    }
+    // The session names its parent, the supervisor, and waits while the test reads it.
+    let marker = sc.path("w/ppid");
+    let mut child = Command::new(ZWINGER)
+        .env("ZWINGER_EVENTS_DIR", s(&sc.path("o/events")))
+        .args(["run", s(&sc.profile), "--"])
+        .args(bash(&format!("echo $PPID > {}; sleep 5", s(&marker))))
+        .spawn()
+        .unwrap();
+    let mut ppid = String::new();
+    for _ in 0..100 {
+        ppid = std::fs::read_to_string(&marker).unwrap_or_default();
+        if !ppid.trim().is_empty() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    let status = std::fs::read_to_string(format!("/proc/{}/status", ppid.trim()));
+    child.kill().ok();
+    child.wait().unwrap();
+    let status = status.expect("the supervisor's /proc status");
+    assert_eq!(ppid.trim(), child.id().to_string(), "the session's parent");
+    assert!(status.contains("NoNewPrivs:\t1"), "{status}");
+    assert!(status.contains("Seccomp:\t2"), "{status}");
+}
+
+// rivet: verifies REQ-ZW-054
+#[test]
+fn network_allow_without_a_place_for_the_audit_log_is_refused() {
+    let sc = Scene::new(&format!("network:\n  allow: [\"{ALLOWED}\"]\n"));
+    let marker = sc.path("w/ran");
+    // Events off: the proxy would have nowhere outside the session to record its decisions.
+    let o = Command::new(ZWINGER)
+        .env("ZWINGER_EVENTS_DIR", "")
+        .args(["run", s(&sc.profile), "--"])
+        .args(sh(&format!("touch {}", s(&marker))))
+        .output()
+        .unwrap();
+    assert_eq!(o.status.code(), Some(78));
+    assert!(
+        String::from_utf8_lossy(&o.stderr).contains("the proxy's audit log"),
+        "{}",
+        String::from_utf8_lossy(&o.stderr)
+    );
+    assert!(!marker.exists(), "the command ran");
 }

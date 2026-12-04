@@ -586,6 +586,15 @@ impl AuditLog {
                     (opened, written, unlogged) = (Instant::now(), 0, 0);
                 }
                 match next {
+                    // `finish`: write the refusals counted so far, then confirm.
+                    Ok((line, Some(done))) if line.is_empty() => {
+                        let n = unlogged + counted.swap(0, Ordering::Relaxed);
+                        if n > 0 {
+                            let _ = writeln!(sink, "{}", unlogged_line(n));
+                        }
+                        unlogged = 0;
+                        let _ = done.try_send(sink.flush().is_ok());
+                    }
                     Ok((line, Some(done))) => {
                         let ok = writeln!(sink, "{line}").is_ok() && sink.flush().is_ok();
                         let _ = done.try_send(ok);
@@ -602,6 +611,30 @@ impl AuditLog {
             }
         });
         AuditLog { tx, dropped, ack }
+    }
+
+    /// Write the refusals counted but not yet written, and wait up to `wait` for the writer to
+    /// flush everything queued before. For the end of a session: the process exits next.
+    pub fn finish(&self, wait: Duration) -> bool {
+        let (done, flushed) = std::sync::mpsc::sync_channel(1);
+        send_within(&self.tx, (String::new(), Some(done)), wait)
+            && flushed.recv_timeout(wait) == Ok(true)
+    }
+}
+
+/// `SyncSender::send` with a deadline: retry `try_send` while the queue is full.
+fn send_within<T>(tx: &SyncSender<T>, mut t: T, wait: Duration) -> bool {
+    let until = Instant::now() + wait;
+    loop {
+        match tx.try_send(t) {
+            Ok(()) => return true,
+            Err(TrySendError::Disconnected(_)) => return false,
+            Err(TrySendError::Full(back)) if Instant::now() < until => {
+                t = back;
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Err(TrySendError::Full(_)) => return false,
+        }
     }
 }
 
@@ -639,12 +672,19 @@ pub fn listen(addr: SocketAddr, policy: Policy, log: AuditLog) -> Result<(), Str
         ));
     }
     let listener = TcpListener::bind(addr).map_err(|e| format!("proxy: bind {addr}: {e}"))?;
+    serve_on(listener, policy, log);
+    Err("proxy: the listener stopped".into())
+}
+
+/// Serve connections on `listener`, already bound, with real DNS through `resolve_public`,
+/// within the default `Limits`. `zwinger run` passes the socket a session bound inside its
+/// network namespace (`linux::confine`). Returns only if accepting stops for good.
+pub fn serve_on(listener: TcpListener, policy: Policy, log: AuditLog) {
     let limits = Limits::default();
     let running = Arc::new(AtomicUsize::new(0));
     let resolve =
         move |host: &str, port: u16| resolve_within(resolve_public, host, port, &limits, &running);
     accept_loop(listener, policy, limits, Arc::new(resolve), log);
-    Err("proxy: the listener stopped".into())
 }
 
 type Resolve = dyn Fn(&str, u16) -> Result<SocketAddr, &'static str> + Send + Sync;

@@ -9,8 +9,10 @@
 //! - Landlock below ABI 3 (Linux 6.2) cannot stop `truncate(2)` outside the write trees: refuse.
 //! - Landlock is an allow list. It cannot take a subtree back out of a granted tree, so a
 //!   `deny_read` or `deny_write` inside a granted tree is refused, never silently dropped.
-//! - Landlock filters ports, not hosts: a non-empty `network.allow` or `allow_local_binding`
-//!   needs a filtering proxy the backend does not have, so it is refused.
+//! - Landlock filters ports, not hosts. A non-empty `network.allow` runs the session in its own
+//!   user and network namespace, which has only loopback, and lets it connect to one loopback
+//!   port: the proxy, which a supervisor outside the session serves (zwinger#14, option A).
+//!   `allow_local_binding` is refused.
 //! - No egress is enforced by seccomp: `socket(2)` for every family except `AF_UNIX` fails with
 //!   EACCES, and io_uring (whose socket opcodes bypass a `socket(2)` filter) fails with EPERM.
 //! - `AF_UNIX` is allowed only when Landlock can confine it (ABI 9: pathname sockets via
@@ -32,6 +34,9 @@ pub const MIN_ABI: i32 = 3;
 pub const UNIX_SOCKET_ABI: i32 = 9;
 /// Highest ABI the landlock crate in use knows; newer kernels are driven at this level.
 pub const MAX_KNOWN_ABI: i32 = 10;
+/// The loopback port in the session's network namespace where the proxy listens
+/// (`network.allow`). The namespace is the session's own, so no other process holds it.
+pub const SESSION_PROXY_PORT: u16 = 3128;
 
 /// One granted path: as the profile stated it, and as Landlock will see it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -57,6 +62,9 @@ pub struct Plan {
     /// `protect:` entries with the directories pinned above each (REQ-ZW-039): read-only bind
     /// mounts, and pinned mount points, in a private mount namespace.
     pub protect: Vec<crate::protect::Protected>,
+    /// `network.allow`: the exact host names the proxy allows. Non-empty means the session runs
+    /// in a network namespace with only loopback and reaches the network through the proxy.
+    pub egress: Vec<String>,
 }
 
 fn bytes<'a>(paths: &[&'a Path]) -> Vec<&'a [u8]> {
@@ -122,6 +130,10 @@ pub struct Enforcement {
     /// Yama's ptrace_scope on this host (REQ-ZW-052). Read by `preflight`; `enforcement`
     /// leaves it `NotRead`.
     pub yama: Yama,
+    /// `network.allow`: the loopback port of the proxy, the one TCP connect Landlock allows.
+    /// The session's network namespace has only loopback, so the address is closed by
+    /// construction. Set from the plan by `preflight`; `enforcement` leaves it `None`.
+    pub egress_port: Option<u16>,
 }
 
 /// Whether this user's processes outside the session can read the command's memory
@@ -188,9 +200,14 @@ impl Enforcement {
             ),
             (true, false) => "unrestricted (unix_sockets = unfiltered)".to_string(),
         };
-        let network = match self.network {
-            NetworkMode::None => "none",
-            NetworkMode::Unfiltered => "unfiltered",
+        let network = match (self.network, self.egress_port) {
+            (NetworkMode::None, Some(port)) => format!(
+                "{} host(s) through the proxy on 127.0.0.1:{port}, in a network namespace with \
+                 loopback only",
+                plan.egress.len()
+            ),
+            (NetworkMode::None, None) => "none".into(),
+            (NetworkMode::Unfiltered, _) => "unfiltered".into(),
         };
         let mut s = format!(
             "zwinger: {name} confined: landlock abi {}; {} read, {} write grants",
@@ -292,6 +309,7 @@ pub fn enforcement(abi: i32, network: &Network) -> Result<Enforcement, AbiRefusa
         audit_log: abi >= 7,
         self_signals: false,
         yama: Yama::NotRead,
+        egress_port: None,
     })
 }
 
@@ -542,14 +560,18 @@ pub fn plan(p: &Profile) -> Result<Plan, String> {
 
 /// [`plan`] with the user's runtime directory given, so the guard can be tested anywhere.
 fn plan_in(p: &Profile, runtime_dir: &Path) -> Result<Plan, String> {
-    if !p.network.allow.is_empty() {
-        return Err(format!(
-            "network.allow lists {} host(s); Landlock filters ports, not hosts, and the Linux \
-             backend has no filtering proxy; refusing rather than allowing all egress (mode = \
-             \"unfiltered\" says so explicitly)",
-            p.network.allow.len()
-        ));
+    if !p.network.allow.is_empty() && p.network.unix_sockets == UnixSockets::Unfiltered {
+        return Err(
+            "network.allow with network.unix_sockets = \"unfiltered\": the session could reach \
+             a resolver or another proxy over a UNIX socket outside its network namespace \
+             (systemd-resolved, nscd), which carries names and data around the proxy; remove one \
+             of them"
+                .into(),
+        );
     }
+    // The proxy's own checks on the names: exact, no wildcards, no IP literals.
+    crate::proxy::Policy::new(&p.network.allow)
+        .map_err(|e| format!("network.allow: {}", e.trim_start_matches("proxy: ")))?;
     if p.network.allow_local_binding {
         return Err(
             "network.allow_local_binding: Landlock cannot tell loopback from other \
@@ -640,6 +662,7 @@ fn plan_in(p: &Profile, runtime_dir: &Path) -> Result<Plan, String> {
         noexec,
         socket_dirs,
         protect,
+        egress: p.network.allow.clone(),
     })
 }
 
@@ -650,7 +673,18 @@ pub fn explain(p: &Profile, plan: &Plan, what: &str) -> Vec<String> {
         .split_once(':')
         .filter(|(k, _)| *k == "tcp" || *k == "udp")
     {
+        let to_proxy = !plan.egress.is_empty()
+            && proto == "tcp"
+            && port.parse::<u16>() == Ok(SESSION_PROXY_PORT);
         let verdict = match p.network.mode {
+            NetworkMode::None if to_proxy => format!(
+                "tcp port {port}: connect allowed, to the proxy only (network.allow: the \
+                 session's network namespace has only loopback, where the proxy listens)"
+            ),
+            NetworkMode::None if !plan.egress.is_empty() => format!(
+                "{proto} port {port}: denied (network.allow: Landlock allows TCP connect to port \
+                 {SESSION_PROXY_PORT} only, and the session's network namespace has only loopback)"
+            ),
             NetworkMode::None => format!(
                 "{proto} port {port}: denied (network.mode = none: socket(2) fails with EACCES)"
             ),
@@ -1149,9 +1183,21 @@ pub fn preflight(profile: &Profile) -> Result<(Enforcement, Plan), String> {
     native_arch().ok_or("no seccomp syscall table for this architecture; refusing")?;
     let mut enf = enforcement(kernel_abi(), &profile.network).map_err(|e| e.to_string())?;
     enf.self_signals = profile.signals == crate::profile::Signals::OwnProcess;
-    if !plan.protect.is_empty() {
-        // check refuses what run would: try the namespace in a child, changing nothing here.
-        sys::mount_namespace_probe().map_err(|e| protect_refusal(&e))?;
+    if !plan.egress.is_empty() {
+        if !enf.tcp {
+            return Err(format!(
+                "network.allow needs Landlock ABI 4 to allow TCP connect to the proxy's port \
+                 only; this kernel: {}; refusing",
+                enf.abi
+            ));
+        }
+        // AF_INET for the proxy's loopback port; the namespace has no other route.
+        enf.inet_sockets = true;
+        enf.egress_port = Some(SESSION_PROXY_PORT);
+    }
+    if !plan.protect.is_empty() || !plan.egress.is_empty() {
+        // check refuses what run would: try the namespaces in a child, changing nothing here.
+        sys::namespace_probe(!plan.egress.is_empty()).map_err(|e| namespace_refusal(&plan, &e))?;
     }
     enf.yama = std::fs::read_to_string("/proc/sys/kernel/yama/ptrace_scope")
         .map_or(Yama::Absent, |s| Yama::parse(&s));
@@ -1161,18 +1207,38 @@ pub fn preflight(profile: &Profile) -> Result<(Enforcement, Plan), String> {
 /// The refusal when the mount namespace for `protect:` cannot be set up, naming the host
 /// settings that usually decide it.
 #[cfg(target_os = "linux")]
-fn protect_refusal(why: &str) -> String {
+fn namespace_refusal(plan: &Plan, why: &str) -> String {
+    let (what, needs, instead) = if plan.egress.is_empty() {
+        (
+            "protect:",
+            "a user and mount namespace",
+            "leaving the protected paths writable",
+        )
+    } else {
+        (
+            "network.allow:",
+            "a user and network namespace",
+            "letting the session reach the network around the proxy",
+        )
+    };
     format!(
-        "protect: needs an unprivileged user and mount namespace, and {why}. On this host check \
+        "{what} needs an unprivileged {needs}, and {why}. On this host check \
          user.max_user_namespaces, kernel.unprivileged_userns_clone and \
-         kernel.apparmor_restrict_unprivileged_userns; refusing rather than leaving the \
-         protected paths writable"
+         kernel.apparmor_restrict_unprivileged_userns; refusing rather than {instead}"
     )
 }
 
 /// Confine the calling process to `profile`. On success every later `exec` runs confined.
+///
+/// With `network.allow`, `bridge` is the supervisor's end of `fork_supervisor`: the process
+/// moves into a network namespace with only loopback, listens on the proxy's port there and
+/// hands the listening socket to the supervisor, which serves the proxy on it from outside.
 #[cfg(target_os = "linux")]
-pub fn confine(profile: &Profile, session_sockets: &Path) -> Result<(Enforcement, Plan), String> {
+pub fn confine(
+    profile: &Profile,
+    session_sockets: &Path,
+    bridge: Option<&std::os::unix::net::UnixStream>,
+) -> Result<(Enforcement, Plan), String> {
     use landlock::BitFlags;
     use landlock::{
         ABI, Access, AccessFs, AccessNet, CompatLevel, Compatible, PathBeneath, Ruleset,
@@ -1180,9 +1246,24 @@ pub fn confine(profile: &Profile, session_sockets: &Path) -> Result<(Enforcement
     };
 
     let (enf, plan) = preflight(profile)?;
-    // protect: (REQ-ZW-039) before Landlock: once confined, the session may change no mount.
-    if !plan.protect.is_empty() {
-        sys::protect_mounts(&plan.protect).map_err(|e| protect_refusal(&e))?;
+    // protect: (REQ-ZW-039) and network.allow (REQ-ZW-054) before Landlock: once confined,
+    // the session may change no mount and no network setting.
+    if let (Some(port), None) = (enf.egress_port, bridge) {
+        return Err(format!(
+            "network.allow: no supervisor to serve the proxy on port {port}; refusing"
+        ));
+    }
+    if !plan.protect.is_empty() || enf.egress_port.is_some() {
+        sys::namespaces(enf.egress_port.is_some(), &plan.protect)
+            .map_err(|e| namespace_refusal(&plan, &e))?;
+    }
+    if let (Some(port), Some(bridge)) = (enf.egress_port, bridge) {
+        // Bound inside the namespace, served from outside it: connections the session makes
+        // to 127.0.0.1:port reach the proxy, and the proxy connects out from the host.
+        let listener = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, port))
+            .map_err(|e| format!("network.allow: listening on 127.0.0.1:{port}: {e}; refusing"))?;
+        sys::send_fd(bridge, &listener)
+            .map_err(|e| format!("network.allow: handing the proxy its socket: {e}; refusing"))?;
     }
     let arch = native_arch().ok_or("no seccomp syscall table for this architecture; refusing")?;
     let abi = ABI::from(enf.abi);
@@ -1212,6 +1293,12 @@ pub fn confine(profile: &Profile, session_sockets: &Path) -> Result<(Enforcement
         ruleset = ruleset.scope(scopes).map_err(err)?;
     }
     let mut created = ruleset.create().map_err(err)?;
+    if let Some(port) = enf.egress_port {
+        // The one TCP connect allowed: the proxy, on the namespace's loopback.
+        created = created
+            .add_rule(landlock::NetPort::new(port, AccessNet::ConnectTcp))
+            .map_err(err)?;
+    }
     if enf.audit_log {
         // Log denials after the exec too: the session is a new program.
         created = created.log_new_exec(true).map_err(err)?;
@@ -1306,6 +1393,194 @@ pub fn confine(profile: &Profile, session_sockets: &Path) -> Result<(Enforcement
     Ok((enf, plan))
 }
 
+/// The two processes of a run with `network.allow` (zwinger#14, option A).
+#[cfg(target_os = "linux")]
+pub enum Forked {
+    /// This process becomes the session. Its end of the bridge goes to `confine`, which hands
+    /// the proxy's listening socket over it, and then to `await_proxy`.
+    Session(std::os::unix::net::UnixStream),
+    /// This process stays outside the session and serves the proxy.
+    Supervisor {
+        child: i32,
+        bridge: std::os::unix::net::UnixStream,
+    },
+}
+
+/// Fork the supervisor and the session, joined by a socket pair. The session is killed when
+/// the supervisor dies, so it never outlives its proxy. Refused unless this process is
+/// single-threaded, because the child goes on running ordinary code after fork(2).
+#[cfg(target_os = "linux")]
+pub fn fork_supervisor() -> Result<Forked, String> {
+    let threads = std::fs::read_dir("/proc/self/task")
+        .map(|d| d.count())
+        .map_err(|e| format!("network.allow: reading /proc/self/task: {e}; refusing"))?;
+    if threads != 1 {
+        return Err(format!(
+            "network.allow: zwinger runs {threads} threads before fork; refusing"
+        ));
+    }
+    let (outside, inside) = std::os::unix::net::UnixStream::pair()
+        .map_err(|e| format!("network.allow: socketpair: {e}; refusing"))?;
+    match sys::fork_with_parent_death() {
+        Err(e) => Err(format!("network.allow: fork: {e}; refusing")),
+        Ok(0) => {
+            drop(outside);
+            Ok(Forked::Session(inside))
+        }
+        Ok(child) => {
+            drop(inside);
+            Ok(Forked::Supervisor {
+                child,
+                bridge: outside,
+            })
+        }
+    }
+}
+
+/// Supervisor: the socket the session listens on inside its namespace, or `None` when the
+/// session ended without sending one (it refused, and said why).
+#[cfg(target_os = "linux")]
+pub fn receive_listener(
+    bridge: &std::os::unix::net::UnixStream,
+) -> Result<Option<std::net::TcpListener>, String> {
+    sys::recv_fd(bridge)
+        .map(|fd| fd.map(std::net::TcpListener::from))
+        .map_err(|e| format!("network.allow: receiving the proxy's socket: {e}; refusing"))
+}
+
+/// Supervisor: tell the session that the proxy is confined and serving.
+#[cfg(target_os = "linux")]
+pub fn proxy_ready(mut bridge: &std::os::unix::net::UnixStream) -> Result<(), String> {
+    use std::io::Write;
+    bridge
+        .write_all(&[1])
+        .map_err(|e| format!("network.allow: telling the session the proxy is up: {e}"))
+}
+
+/// Session: wait until the supervisor's proxy is confined and serving. The supervisor closes
+/// the bridge instead when it cannot confine itself, and the session is refused.
+#[cfg(target_os = "linux")]
+pub fn await_proxy(mut bridge: &std::os::unix::net::UnixStream) -> Result<(), String> {
+    use std::io::Read;
+    let mut b = [0u8];
+    match bridge.read(&mut b) {
+        Ok(1) => Ok(()),
+        Ok(_) => Err("network.allow: the proxy did not start; refusing".into()),
+        Err(e) => Err(format!(
+            "network.allow: waiting for the proxy: {e}; refusing"
+        )),
+    }
+}
+
+/// Supervisor: wait for the session and return its exit status (128 + signal when killed).
+#[cfg(target_os = "linux")]
+pub fn wait_session(child: i32) -> i32 {
+    sys::wait_exit(child).unwrap_or(crate::EXIT_REFUSED)
+}
+
+/// Supervisor: end the session at once (SIGKILL), when the proxy cannot serve it.
+#[cfg(target_os = "linux")]
+pub fn kill_session(child: i32) {
+    sys::kill(child);
+}
+
+/// Supervisor: leave the terminal's SIGINT, SIGQUIT and SIGHUP to the session.
+#[cfg(target_os = "linux")]
+pub fn ignore_terminal_signals() {
+    sys::ignore_terminal_signals();
+}
+
+/// Read-only trees the proxy needs to resolve names: the resolver's configuration, the C
+/// library's NSS modules, and systemd-resolved's stub. Absent ones are skipped.
+pub const PROXY_READ: [&str; 6] = [
+    "/etc",
+    "/usr",
+    "/lib",
+    "/lib64",
+    "/lib32",
+    "/run/systemd/resolve",
+];
+
+/// TCP ports the proxy may connect to: its upstreams, and DNS over TCP when a UDP answer was
+/// truncated.
+pub const PROXY_CONNECT: [u16; 2] = [crate::proxy::PORT, 53];
+
+/// Confine the supervisor before it serves the proxy, which reads bytes the session controls.
+/// Landlock: read-only `PROXY_READ` without the right to execute, no write anywhere (the audit
+/// log is already open), TCP connect to `PROXY_CONNECT` only, no bind, and signals scoped to
+/// itself (ABI 6). seccomp: the session's filter with every socket family allowed. The core
+/// limit is 0. A parsing bug in the proxy then gets a process that can read system files and
+/// connect to port 443, not one that runs as the user unconfined.
+#[cfg(target_os = "linux")]
+pub fn confine_proxy() -> Result<(), String> {
+    use landlock::BitFlags;
+    use landlock::{
+        ABI, Access, AccessFs, AccessNet, CompatLevel, Compatible, NetPort, PathBeneath, Ruleset,
+        RulesetAttr, RulesetCreatedAttr, RulesetStatus, Scope,
+    };
+    let raw = kernel_abi();
+    if raw < 4 {
+        return Err(format!(
+            "proxy: needs Landlock ABI 4 to confine itself; this kernel: {raw}; refusing"
+        ));
+    }
+    let abi = ABI::from(raw.min(MAX_KNOWN_ABI));
+    let err = |e: landlock::RulesetError| format!("proxy: Landlock: {e}; refusing");
+    let arch = native_arch().ok_or("proxy: no seccomp syscall table for this architecture")?;
+    // ResolveUnix stays unhandled: name lookup may connect to nscd or systemd-resolved over
+    // a UNIX socket.
+    let mut fs_all = AccessFs::from_all(abi);
+    fs_all.remove(AccessFs::ResolveUnix);
+    let mut read = AccessFs::from_read(abi);
+    read.remove(AccessFs::Execute);
+    let mut ruleset = Ruleset::default()
+        .set_compatibility(CompatLevel::HardRequirement)
+        .handle_access(fs_all)
+        .map_err(err)?
+        .handle_access(AccessNet::BindTcp | AccessNet::ConnectTcp)
+        .map_err(err)?;
+    if raw >= 6 {
+        ruleset = ruleset.scope(BitFlags::from(Scope::Signal)).map_err(err)?;
+    }
+    let mut created = ruleset.create().map_err(err)?;
+    for tree in PROXY_READ {
+        let Ok(f) = std::fs::File::open(tree) else {
+            continue;
+        };
+        let is_dir = f.metadata().map(|m| m.is_dir()).unwrap_or(false);
+        let access = if is_dir {
+            read
+        } else {
+            read & AccessFs::from_file(abi)
+        };
+        created = created.add_rule(PathBeneath::new(f, access)).map_err(err)?;
+    }
+    for port in PROXY_CONNECT {
+        created = created
+            .add_rule(NetPort::new(port, AccessNet::ConnectTcp))
+            .map_err(err)?;
+    }
+    let status = created.restrict_self().map_err(err)?;
+    if status.ruleset != RulesetStatus::FullyEnforced || !status.no_new_privs {
+        return Err(format!(
+            "proxy: Landlock not fully enforced ({status:?}); refusing"
+        ));
+    }
+    sys::core_limit_zero().map_err(|e| format!("proxy: setrlimit(RLIMIT_CORE): {e}; refusing"))?;
+    let mut filter: Vec<libc::sock_filter> = seccomp_program(arch, true, true, None)
+        .as_slice()
+        .iter()
+        .map(|i| libc::sock_filter {
+            code: i.code,
+            jt: i.jt,
+            jf: i.jf,
+            k: i.k,
+        })
+        .collect();
+    sys::set_seccomp_filter(&mut filter).map_err(|e| format!("proxy: seccomp: {e}; refusing"))?;
+    Ok(())
+}
+
 /// Open a granted path the plan resolved, once, for its Landlock rule, and refuse unless the
 /// object opened is still at that path. `planned` is canonical, so `O_NOFOLLOW` refuses a symlink
 /// swapped in for the last component, and reading the descriptor's path back through
@@ -1378,19 +1653,26 @@ mod sys {
         }
     }
 
-    /// A private user and mount namespace for `protect:` (REQ-ZW-039). The uid and gid map to
-    /// themselves, so files keep their owner. Every pinned directory becomes a mount point of
+    /// A private user namespace, with a mount namespace for `protect:` (REQ-ZW-039) and a network
+    /// namespace for `network.allow` (REQ-ZW-054). The uid and gid map to themselves, so files
+    /// keep their owner. The network namespace starts with only `lo`, which is brought up here;
+    /// it has no route anywhere else.
+    ///
+    /// For `protect:`, every pinned directory becomes a mount point of
     /// itself, which rename(2) and rmdir(2) refuse with EBUSY. Every protected path is bound
     /// onto itself and remounted read-only, keeping the flags the kernel locks on a mount
     /// from another user namespace. This runs before Landlock and seccomp; Landlock then
     /// forbids the session any mount change.
-    pub(super) fn protect_mounts(protect: &[crate::protect::Protected]) -> Result<(), String> {
+    pub(super) fn namespaces(
+        net: bool,
+        protect: &[crate::protect::Protected],
+    ) -> Result<(), String> {
         use std::path::Path;
         // SAFETY: getuid and getgid take no arguments and cannot fail.
         let (uid, gid) = unsafe { (libc::getuid(), libc::getgid()) };
         // SAFETY: a plain syscall on flags. zwinger is single-threaded here, as a new user
         // namespace requires.
-        if unsafe { libc::unshare(libc::CLONE_NEWUSER | libc::CLONE_NEWNS) } != 0 {
+        if unsafe { libc::unshare(namespace_flags(net, !protect.is_empty())) } != 0 {
             return Err(format!(
                 "unshare failed: {}",
                 std::io::Error::last_os_error()
@@ -1402,6 +1684,12 @@ mod sys {
         put("/proc/self/setgroups", "deny".into())?;
         put("/proc/self/uid_map", format!("{uid} {uid} 1"))?;
         put("/proc/self/gid_map", format!("{gid} {gid} 1"))?;
+        if net {
+            loopback_up()?;
+        }
+        if protect.is_empty() {
+            return Ok(());
+        }
         // Nothing done below propagates back to the host's mount namespace.
         mount(None, Path::new("/"), libc::MS_REC | libc::MS_PRIVATE)?;
         // Outer paths first: a bind of a directory would otherwise hide a mount made below it.
@@ -1509,10 +1797,208 @@ mod sys {
         }
     }
 
-    /// Whether `protect_mounts` could set up its namespace, tried in a forked child so that
+    /// The unshare(2) flags for `namespaces`: a user namespace always, a mount namespace for
+    /// `protect:`, a network namespace for `network.allow`.
+    fn namespace_flags(net: bool, mounts: bool) -> libc::c_int {
+        let mut flags = libc::CLONE_NEWUSER;
+        if mounts {
+            flags |= libc::CLONE_NEWNS;
+        }
+        if net {
+            flags |= libc::CLONE_NEWNET;
+        }
+        flags
+    }
+
+    /// Bring up `lo` in the network namespace just created (SIOCSIFFLAGS, which needs
+    /// CAP_NET_ADMIN there: the namespace's creator has it until the exec).
+    fn loopback_up() -> Result<(), String> {
+        let fail = |what: &str| format!("{what} failed: {}", std::io::Error::last_os_error());
+        // SAFETY: a plain syscall on constants.
+        let fd = unsafe { libc::socket(libc::AF_INET, libc::SOCK_DGRAM | libc::SOCK_CLOEXEC, 0) };
+        if fd < 0 {
+            return Err(fail("socket for lo"));
+        }
+        // SAFETY: an all-zero ifreq is valid; the name is copied in below, NUL-terminated.
+        let mut req: libc::ifreq = unsafe { std::mem::zeroed() };
+        for (d, s) in req.ifr_name.iter_mut().zip(b"lo\0") {
+            *d = *s as libc::c_char;
+        }
+        // SAFETY: fd is an open socket and req a live ifreq for the whole call; SIOCGIFFLAGS
+        // writes ifru_flags, which is then read from the union it wrote.
+        let up = unsafe {
+            libc::ioctl(fd, libc::SIOCGIFFLAGS as _, &mut req) == 0 && {
+                req.ifr_ifru.ifru_flags |= libc::IFF_UP as libc::c_short;
+                libc::ioctl(fd, libc::SIOCSIFFLAGS as _, &req) == 0
+            }
+        };
+        let e = fail("bringing lo up");
+        // SAFETY: closes the socket opened above, once.
+        unsafe { libc::close(fd) };
+        if up { Ok(()) } else { Err(e) }
+    }
+
+    /// Send `listener`'s descriptor over `bridge` (SCM_RIGHTS), with one data byte.
+    pub(super) fn send_fd(
+        bridge: &std::os::unix::net::UnixStream,
+        listener: &std::net::TcpListener,
+    ) -> std::io::Result<()> {
+        use std::os::fd::AsRawFd;
+        let fd: libc::c_int = listener.as_raw_fd();
+        let mut byte = [1u8];
+        let mut iov = libc::iovec {
+            iov_base: byte.as_mut_ptr().cast(),
+            iov_len: 1,
+        };
+        // SAFETY: CMSG_SPACE is a pure size computation.
+        let space = unsafe { libc::CMSG_SPACE(std::mem::size_of::<libc::c_int>() as u32) } as usize;
+        let mut cbuf = vec![0u8; space];
+        // SAFETY: an all-zero msghdr is valid; every pointer set below outlives the sendmsg.
+        let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
+        msg.msg_iov = &mut iov;
+        msg.msg_iovlen = 1;
+        msg.msg_control = cbuf.as_mut_ptr().cast();
+        msg.msg_controllen = space as _;
+        // SAFETY: msg_control points at `space` bytes, room for one header and one int, so
+        // CMSG_FIRSTHDR is non-null and CMSG_DATA lies inside the buffer.
+        let rc = unsafe {
+            let c = libc::CMSG_FIRSTHDR(&msg);
+            (*c).cmsg_level = libc::SOL_SOCKET;
+            (*c).cmsg_type = libc::SCM_RIGHTS;
+            (*c).cmsg_len = libc::CMSG_LEN(std::mem::size_of::<libc::c_int>() as u32) as _;
+            std::ptr::write_unaligned(libc::CMSG_DATA(c).cast::<libc::c_int>(), fd);
+            libc::sendmsg(bridge.as_raw_fd(), &msg, libc::MSG_NOSIGNAL)
+        };
+        if rc == 1 {
+            Ok(())
+        } else if rc < 0 {
+            Err(std::io::Error::last_os_error())
+        } else {
+            Err(std::io::Error::other("short send"))
+        }
+    }
+
+    /// Receive one descriptor sent by `send_fd`, close-on-exec. `Ok(None)` when the other end
+    /// closed without sending one.
+    pub(super) fn recv_fd(
+        bridge: &std::os::unix::net::UnixStream,
+    ) -> std::io::Result<Option<std::os::fd::OwnedFd>> {
+        use std::os::fd::{AsRawFd, FromRawFd};
+        let mut byte = [0u8];
+        let mut iov = libc::iovec {
+            iov_base: byte.as_mut_ptr().cast(),
+            iov_len: 1,
+        };
+        // SAFETY: CMSG_SPACE is a pure size computation.
+        let space = unsafe { libc::CMSG_SPACE(std::mem::size_of::<libc::c_int>() as u32) } as usize;
+        let mut cbuf = vec![0u8; space];
+        // SAFETY: an all-zero msghdr is valid; every pointer set below outlives the recvmsg.
+        let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
+        msg.msg_iov = &mut iov;
+        msg.msg_iovlen = 1;
+        msg.msg_control = cbuf.as_mut_ptr().cast();
+        msg.msg_controllen = space as _;
+        let n = loop {
+            // SAFETY: msg points at live buffers for the whole call.
+            let n = unsafe { libc::recvmsg(bridge.as_raw_fd(), &mut msg, libc::MSG_CMSG_CLOEXEC) };
+            if n < 0 && std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            break n;
+        };
+        if n < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        if n == 0 {
+            return Ok(None);
+        }
+        if msg.msg_flags & libc::MSG_CTRUNC != 0 {
+            return Err(std::io::Error::other("control data truncated"));
+        }
+        // SAFETY: the kernel filled msg_control; CMSG_FIRSTHDR checks its length, and the
+        // header is read only when it is SCM_RIGHTS with room for exactly one int.
+        unsafe {
+            let c = libc::CMSG_FIRSTHDR(&msg);
+            if c.is_null()
+                || (*c).cmsg_level != libc::SOL_SOCKET
+                || (*c).cmsg_type != libc::SCM_RIGHTS
+                || (*c).cmsg_len as usize
+                    != libc::CMSG_LEN(std::mem::size_of::<libc::c_int>() as u32) as usize
+            {
+                return Err(std::io::Error::other("no descriptor in the message"));
+            }
+            let fd = std::ptr::read_unaligned(libc::CMSG_DATA(c).cast::<libc::c_int>());
+            Ok(Some(std::os::fd::OwnedFd::from_raw_fd(fd)))
+        }
+    }
+
+    /// fork(2). In the child, ask for SIGKILL when the parent dies, so the session never
+    /// outlives the supervisor serving its proxy. Returns the child's PID, or 0 in the child.
+    /// The caller must be single-threaded: the child goes on running ordinary Rust code.
+    pub(super) fn fork_with_parent_death() -> std::io::Result<libc::pid_t> {
+        // SAFETY: getpid takes no arguments.
+        let parent = unsafe { libc::getpid() };
+        // SAFETY: the caller is single-threaded (checked by fork_supervisor), so the child's
+        // copy of the heap and its locks is consistent.
+        let pid = unsafe { libc::fork() };
+        if pid < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        if pid == 0 {
+            // SAFETY: plain syscalls on constants. If the parent died before prctl took
+            // effect, getppid no longer names it, and the child ends itself.
+            unsafe {
+                if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) != 0
+                    || libc::getppid() != parent
+                {
+                    libc::_exit(crate::EXIT_REFUSED);
+                }
+            }
+        }
+        Ok(pid)
+    }
+
+    /// Wait for `pid` and return its exit status the way a shell reports it: the code, or
+    /// 128 + the signal that ended it.
+    pub(super) fn wait_exit(pid: libc::pid_t) -> std::io::Result<i32> {
+        let mut status = 0;
+        loop {
+            // SAFETY: waits for a child of this process; status is a valid out pointer.
+            let rc = unsafe { libc::waitpid(pid, &mut status, 0) };
+            if rc == pid {
+                break;
+            }
+            let e = std::io::Error::last_os_error();
+            if e.kind() != std::io::ErrorKind::Interrupted {
+                return Err(e);
+            }
+        }
+        Ok(if libc::WIFEXITED(status) {
+            libc::WEXITSTATUS(status)
+        } else {
+            128 + libc::WTERMSIG(status)
+        })
+    }
+
+    /// SIGKILL to `pid`.
+    pub(super) fn kill(pid: libc::pid_t) {
+        // SAFETY: a plain syscall on integers.
+        unsafe { libc::kill(pid, libc::SIGKILL) };
+    }
+
+    /// Ignore the terminal's SIGINT, SIGQUIT and SIGHUP in the supervisor. The session is in
+    /// the same process group and gets them itself; the supervisor leaves when it exits.
+    pub(super) fn ignore_terminal_signals() {
+        for sig in [libc::SIGINT, libc::SIGQUIT, libc::SIGHUP] {
+            // SAFETY: SIG_IGN for a catchable signal.
+            unsafe { libc::signal(sig, libc::SIG_IGN) };
+        }
+    }
+
+    /// Whether `namespaces` could set up its namespaces, tried in a forked child so that
     /// nothing changes here. The child makes only system calls, on buffers prepared before
     /// the fork, so a multi-threaded caller such as a test harness is safe as well.
-    pub(super) fn mount_namespace_probe() -> Result<(), String> {
+    pub(super) fn namespace_probe(net: bool) -> Result<(), String> {
         // SAFETY: getuid and getgid take no arguments and cannot fail.
         let (uid, gid) = unsafe { (libc::getuid(), libc::getgid()) };
         let files: [(&std::ffi::CStr, Vec<u8>); 3] = [
@@ -1526,7 +2012,7 @@ mod sys {
             return Err(format!("fork failed: {}", std::io::Error::last_os_error()));
         }
         if pid == 0 {
-            let code = probe_child(&files);
+            let code = probe_child(&files, namespace_flags(net, true));
             // SAFETY: ends the child without running the parent's destructors or atexit.
             unsafe { libc::_exit(code) };
         }
@@ -1550,7 +2036,7 @@ mod sys {
 
     /// The probe's child: unshare, map the ids, make the mounts private. Returns 0 or the
     /// errno of the first step that failed.
-    fn probe_child(files: &[(&std::ffi::CStr, Vec<u8>); 3]) -> i32 {
+    fn probe_child(files: &[(&std::ffi::CStr, Vec<u8>); 3], flags: libc::c_int) -> i32 {
         let errno = || {
             std::io::Error::last_os_error()
                 .raw_os_error()
@@ -1558,7 +2044,7 @@ mod sys {
         };
         // SAFETY: plain syscalls on flags, string literals and buffers owned by the caller.
         unsafe {
-            if libc::unshare(libc::CLONE_NEWUSER | libc::CLONE_NEWNS) != 0 {
+            if libc::unshare(flags) != 0 {
                 return errno();
             }
             for (file, data) in files {
@@ -1794,6 +2280,7 @@ mod tests {
                 audit_log: false,
                 self_signals: false,
                 yama: Yama::NotRead,
+                egress_port: None,
             }
         );
         assert!(e(4).tcp && !e(4).ioctl_dev);
@@ -1868,6 +2355,7 @@ mod tests {
             noexec: vec![],
             socket_dirs: vec![],
             protect: vec![],
+            egress: vec![],
         };
         let e = enforcement(4, &net(NetworkMode::Unfiltered, UnixSockets::Confined)).unwrap();
         assert_eq!(
@@ -1885,6 +2373,7 @@ mod tests {
             noexec: vec![],
             socket_dirs: vec![],
             protect: vec![],
+            egress: vec![],
         };
         let e = enforcement(10, &Network::default()).unwrap();
         assert_eq!(
@@ -2366,11 +2855,73 @@ mod tests {
         assert_eq!(first_noexec_violation(&g, &[Path::new("/")]), None);
     }
 
-    // rivet: verifies REQ-ZW-005
+    // rivet: verifies REQ-ZW-054
     #[test]
-    fn host_allow_list_refuses_on_linux() {
+    fn a_host_allow_list_plans_egress_through_the_proxy_only() {
         let t = tree();
-        assert!(plan(&profile(&t, "network:\n  allow: [\"github.com\"]\n")).is_err());
+        let p = profile(&t, "network:\n  allow: [\"github.com\", \"Crates.io.\"]\n");
+        let plan = plan(&p).unwrap();
+        assert_eq!(plan.egress, ["github.com", "Crates.io."]);
+        // Names the proxy would not take are refused here, before anything runs.
+        for bad in ["*.github.com", "1.2.3.4", "github.com:443", "[::1]"] {
+            let text = format!("name: \"t\"\nnetwork:\n  allow: [\"{bad}\"]\n");
+            // The profile loader refuses most such names; whatever it lets through, the plan
+            // refuses.
+            if let Ok(p) = Profile::parse(Path::new("t.yaml"), &text) {
+                let e = super::plan(&p).unwrap_err();
+                assert!(e.starts_with("network.allow: "), "{bad}: {e}");
+                assert!(!e.contains("proxy: "), "{bad}: {e}");
+            }
+        }
+        // UNIX sockets that reach outside the namespace would carry DNS around the proxy.
+        let e = super::plan(&profile(
+            &t,
+            "network:\n  allow: [\"github.com\"]\n  unix_sockets: \"unfiltered\"\n",
+        ))
+        .unwrap_err();
+        assert!(
+            e.starts_with("network.allow with network.unix_sockets"),
+            "{e}"
+        );
+        // Without a list there is no egress.
+        assert!(super::plan(&profile(&t, "")).unwrap().egress.is_empty());
+    }
+
+    // rivet: verifies REQ-ZW-054
+    #[test]
+    fn explain_and_summary_name_the_proxy_port_and_nothing_else() {
+        let t = tree();
+        let p = profile(&t, "network:\n  allow: [\"github.com\"]\n");
+        let plan = plan(&p).unwrap();
+        let to = |w: &str| explain(&p, &plan, w).join("\n");
+        assert!(
+            to(&format!("tcp:{SESSION_PROXY_PORT}")).contains("connect allowed, to the proxy only"),
+            "{}",
+            to(&format!("tcp:{SESSION_PROXY_PORT}"))
+        );
+        for other in [
+            "tcp:443",
+            "tcp:80",
+            "udp:53",
+            &format!("udp:{SESSION_PROXY_PORT}"),
+        ] {
+            assert!(
+                to(other).contains(": denied (network.allow"),
+                "{other}: {}",
+                to(other)
+            );
+        }
+        let mut e = enforcement(4, &p.network).unwrap();
+        e.inet_sockets = true;
+        e.egress_port = Some(SESSION_PROXY_PORT);
+        assert!(
+            e.summary("agent", &plan).contains(&format!(
+                "network: 1 host(s) through the proxy on 127.0.0.1:{SESSION_PROXY_PORT}, in a \
+                 network namespace with loopback only;"
+            )),
+            "{}",
+            e.summary("agent", &plan)
+        );
     }
 
     // rivet: verifies REQ-ZW-046
