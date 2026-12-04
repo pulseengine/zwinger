@@ -38,6 +38,7 @@ Every decision is one JSON line, appended to `--log FILE` or written to stderr:
 ## What it does not do
 
 - It reads only the server name in the ClientHello, not the encrypted stream after it. A CDN that routes by the HTTP `Host` header inside TLS can still be used to reach another of its customers; an allowed host on a shared CDN is trusted that far.
+- Encrypted server names are refused by extension number: ECH (0xfe0d, and the 0xfe00 to 0xfe0f block its drafts used) and ESNI (0xffce). An encrypted-name extension under a new number would pass. The proxy does not refuse unknown extensions, because clients add new ones and random GREASE values routinely, and an allow-list would refuse ordinary clients.
 - It checks the first ClientHello only. After a HelloRetryRequest, TLS 1.3 requires the second ClientHello to carry the same server name, but the proxy relies on the server to enforce that rather than checking it.
 - It does not stop a session that connects to the network directly. That is the profile's `network` section on macOS, and the namespace of #14 on Linux.
 - It does not cap bandwidth or connection counts.

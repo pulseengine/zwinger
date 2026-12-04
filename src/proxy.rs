@@ -315,9 +315,10 @@ pub fn server_name(msg: &[u8]) -> Result<Option<String>, &'static str> {
         let kind = ext.u16()?;
         let n = ext.u16()?;
         let data = ext.bytes(n)?;
-        // encrypted_client_hello and the draft ESNI: the client picks the outer name freely,
-        // so it could name the allowed host and hide the real one inside.
-        if kind == 0xfe0d || kind == 0xffce {
+        // encrypted_client_hello (0xfe0d, and 0xfe08 to 0xfe0c in its drafts, refused as the
+        // whole 0xfe00 block) and the draft ESNI (0xffce): the client picks the outer name
+        // freely, so it could name the allowed host and hide the real one inside.
+        if (0xfe00..=0xfe0f).contains(&kind) || kind == 0xffce {
             return Err("TLS ClientHello carries an encrypted server name");
         }
         if kind != 0 {
@@ -682,6 +683,10 @@ mod tests {
             ),
             (
                 client_hello_with(Some("api.github.com"), &[0xff, 0xce, 0, 1, 0]),
+                "encrypted server name",
+            ),
+            (
+                client_hello_with(Some("api.github.com"), &[0xfe, 0x08, 0, 1, 0]),
                 "encrypted server name",
             ),
             (
