@@ -590,6 +590,7 @@ artifacts:
     type: design-decision
     title: "Overload trips to refuse, and the proxy's limits are fixed, not set by the profile"
     status: approved
+    release: v0.2.0
     description: >
       Taken 2026-12-04 while building the denial-of-service limits the owner asked for.
     decision: >
@@ -613,6 +614,7 @@ artifacts:
     type: design-decision
     title: "Linux egress: the session binds the proxy's socket in its own network namespace, and a confined supervisor serves it"
     status: approved
+    release: v0.2.0
     description: >
       Owner decisions, 2026-12-04: option A of zwinger#14 (a user and network namespace with only
       loopback), built with a passed socket rather than a forwarder process, and with the proxy
@@ -642,6 +644,7 @@ artifacts:
     type: design-decision
     title: "zwinger-core: the decision code as a no_std, no-allocation, sans-IO crate behind a synchronous WIT world"
     status: approved
+    release: v0.2.0
     description: >
       Owner decisions, 2026-12-04, after weighing no_std, WebAssembly and streams for the egress
       proxy. Not built yet.
@@ -669,6 +672,7 @@ artifacts:
     type: design-decision
     title: "The dissolved zwinger-core runs as a tenant on gale's POSIX host port"
     status: approved
+    release: v0.2.0
     description: >
       Owner decision, 2026-12-04. The seam is gale#579; zwinger's needs from synth are recorded
       for synth#1811 (AArch64 embedder-protects, x86-64 linear memory).
