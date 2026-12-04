@@ -608,3 +608,78 @@ artifacts:
     links:
       - type: satisfies
         target: REQ-ZW-056
+
+  - id: DD-ZW-032
+    type: design-decision
+    title: "Linux egress: the session binds the proxy's socket in its own network namespace, and a confined supervisor serves it"
+    status: approved
+    description: >
+      Owner decisions, 2026-12-04: option A of zwinger#14 (a user and network namespace with only
+      loopback), built with a passed socket rather than a forwarder process, and with the proxy
+      itself confined.
+    decision: >
+      With network.allow, zwinger run forks. The child unshares a user and network namespace,
+      brings up lo, listens on 127.0.0.1:3128 there and passes that socket to the parent over a
+      socket pair; it then confines itself (Landlock TCP connect to 3128 only, no bind) and execs
+      only after the parent reports the proxy serving. The parent confines itself to what the
+      proxy needs (read-only system trees without execute, no writes, TCP connect to 443 and 53,
+      signals scoped to itself, the seccomp filter with every family allowed) and serves the
+      proxy on the passed socket, connecting out from the host's network. The session dies with
+      the supervisor (PR_SET_PDEATHSIG). The audit log is a file beside the run's event.
+    rationale: >
+      The namespace closes address and port by construction: the session has no route but
+      loopback, where only the proxy listens. Passing the socket puts no code in the session's
+      domain and relays each byte once, where a forwarder would add a process the session can
+      kill and a second copy of every byte. The proxy parses bytes the session controls, so it
+      must not run as the user unconfined: confining it bounds what a parsing bug yields.
+    links:
+      - type: satisfies
+        target: REQ-ZW-054
+      - type: satisfies
+        target: REQ-ZW-056
+
+  - id: DD-ZW-033
+    type: design-decision
+    title: "zwinger-core: the decision code as a no_std, no-allocation, sans-IO crate behind a synchronous WIT world"
+    status: approved
+    description: >
+      Owner decisions, 2026-12-04, after weighing no_std, WebAssembly and streams for the egress
+      proxy. Not built yet.
+    decision: >
+      The exact host match, the public-address check and the TLS ClientHello parser move into a
+      zwinger-core crate: no_std, no allocation after start, fixed buffers and connection slots,
+      written as state machines that take bytes and return a step (need more, decide, refuse).
+      The std proxy drives it natively. Its interface is a synchronous WIT world, decide. The same
+      crate is also built to WebAssembly and dissolved through meld, loom and synth into native
+      code, with no runtime; the native Rust build stays as the reference, and any disagreement
+      between the two fails CI. A P3 stream world (filter-stream) is a later step, waiting on
+      meld's ADR-10 step 6 (meld#666, meld#692), synth's async lowering and kiln#621.
+    rationale: >
+      Pure decision code is what synth's proved i32 and i64 selection covers, and a sans-IO core
+      runs unchanged under threads, an event loop, a sync export, a later stream export or a gale
+      partition. Fixed slots make the denial-of-service limits bounds known at build time. Two
+      builds of one source give a differential oracle neither build has alone.
+    links:
+      - type: satisfies
+        target: REQ-ZW-054
+      - type: satisfies
+        target: REQ-ZW-056
+
+  - id: DD-ZW-034
+    type: design-decision
+    title: "The dissolved zwinger-core runs as a tenant on gale's POSIX host port"
+    status: approved
+    description: >
+      Owner decision, 2026-12-04. The seam is gale#579; zwinger's needs from synth are recorded
+      for synth#1811 (AArch64 embedder-protects, x86-64 linear memory).
+    decision: >
+      zwinger does not build its own mprotect arena for the dissolved core. It runs as a tenant
+      of gale's POSIX host port, inside the confined proxy process, once gale's milestone 2 runs
+      dissolved objects. Until then, and on targets synth cannot compile, the native core runs.
+    rationale: >
+      One containment mechanism, verified and declared once in gale, serves both repos; gale
+      already depends on zwinger for authority containment (zwinger#80). The confined proxy
+      process stays the containment in every case.
+    links:
+      - type: satisfies
+        target: REQ-ZW-056
