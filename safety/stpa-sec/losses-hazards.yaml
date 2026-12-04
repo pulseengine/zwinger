@@ -378,3 +378,60 @@ artifacts:
         target: SL-ZW-1
       - type: leads-to-sec-loss
         target: SL-ZW-2
+
+  # ── Availability (2026-12-04) ───────────────────────────────────────────
+  # Owner, 2026-12-04: denial of service is a first-class concern for zwinger, as it is for
+  # runtimes such as wasmtime once memory safety is in hand. SH-ZW-11 covers the host's
+  # resources spent by the session itself. These cover what the session can do to the
+  # components that serve or watch it, and how those components fail under load.
+
+  - id: SH-ZW-19
+    type: sec-hazard
+    title: A component outside the session is exhausted or stalled by load the session controls
+    status: approved
+    description: >
+      The egress proxy, zwinger before exec, the event record or warte's probe spends threads,
+      descriptors, memory, disk or time on the session's requests without bound, so it stops
+      serving this session's legitimate work, other sessions that share it, or the host.
+    fields:
+      cia-impact: [availability]
+      severity: high
+    links:
+      - type: leads-to-sec-loss
+        target: SL-ZW-4
+
+  - id: SH-ZW-20
+    type: sec-hazard
+    title: A control fails open under load or fault
+    status: approved
+    description: >
+      Under overload or a fault, a component lets traffic or a command through without the check
+      it exists for (a proxy that relays unchecked when busy, a launcher that runs unconfined
+      when the backend errors), or the operator withdraws confinement to restore service. A
+      circuit breaker that trips to bypass is this hazard.
+    fields:
+      cia-impact: [confidentiality, integrity, availability]
+      severity: critical
+    links:
+      - type: leads-to-sec-loss
+        target: SL-ZW-1
+      - type: leads-to-sec-loss
+        target: SL-ZW-5
+      - type: leads-to-sec-loss
+        target: SL-ZW-4
+
+  - id: SH-ZW-21
+    type: sec-hazard
+    title: The record of what was allowed is lost, drowned or fills its disk
+    status: approved
+    description: >
+      Records of what a component allowed are lost under load, buried among records the session
+      caused in bulk, or grow at the session's pace until the disk they are written to is full.
+    fields:
+      cia-impact: [integrity, availability]
+      severity: high
+    links:
+      - type: leads-to-sec-loss
+        target: SL-ZW-3
+      - type: leads-to-sec-loss
+        target: SL-ZW-4

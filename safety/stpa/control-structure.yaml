@@ -95,6 +95,9 @@ controllers:
       - ca: CA-ZW-A-3
         target: CTRL-ZW-KAPSEL
         action: Submit shell commands
+      - ca: CA-ZW-A-4
+        target: CTRL-ZW-PROXY
+        action: Request tunnels from the egress proxy and send bytes through them
     feedback:
       - from: CTRL-ZW-KERNEL
         info: EACCES, EPERM, EXDEV on denials
@@ -165,6 +168,35 @@ controllers:
     feedback: []
     process-model:
       - The model is the reviewed architecture
+
+  - id: CTRL-ZW-PROXY
+    name: zwinger proxy (egress filter, REQ-ZW-054)
+    type: automated
+    source-file: src/proxy.rs
+    description: >
+      A CONNECT proxy outside the session that opens a tunnel only to an allowed name on port
+      443, after checking the resolved address and the TLS server name, and records each
+      decision. Several sessions may share one proxy, so its threads, descriptors, time and log
+      are a shared resource the agent can spend.
+    control-actions:
+      - ca: CA-ZW-X-1
+        target: PROC-ZW-NET
+        action: Open a tunnel to an allowed host and relay bytes both ways
+      - ca: CA-ZW-X-2
+        target: PROC-ZW-RECORD
+        action: Write one audit line per decision
+      - ca: CA-ZW-X-3
+        target: CTRL-ZW-AGENT
+        action: Refuse a request (403, 405, 400, 408, 503) or close the connection
+    feedback:
+      - from: CTRL-ZW-AGENT
+        info: CONNECT requests and the first TLS record
+      - from: PROC-ZW-NET
+        info: DNS answers and whether the upstream accepts
+    process-model:
+      - The allow list it was started with is the operator's
+      - Every tunnel it opened has a written record
+      - A client it is serving is one of a bounded number
 
   - id: CTRL-ZW-SERVE
     name: serve channel between nodes (planned, zwinger#10)

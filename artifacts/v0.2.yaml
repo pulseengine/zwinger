@@ -530,3 +530,81 @@ artifacts:
       test also runs unconfined, where it must succeed, which shows it can fail. A
       scoreboard in the docs lists each class, its source, and the result on Linux and
       macOS. Kill criterion: a class that comes back after it was fixed once.
+
+  - id: REQ-ZW-056
+    type: requirement
+    title: "The egress proxy bounds what one client can cost it, and fails closed at every bound"
+    status: approved
+    release: v0.2.0
+    description: >
+      Owner, 2026-12-04: denial of service is part of the STPA-Sec. The proxy serves at most a
+      fixed number of connections (64) and answers one more with 503. One deadline (10 s)
+      covers the request and the ClientHello together. An open tunnel is closed after a fixed
+      time (5 minutes) with no bytes in either direction, or with a write that makes no
+      progress. Name resolution has a deadline (5 s) and a cap on lookups running at once
+      (16). Audit lines go through one writer behind a bounded queue: an allowed tunnel opens
+      only after its line is written and flushed; refusals are written at a bounded rate (50
+      per second) and the rest counted. Accept errors back off. Each bound has a test, and
+      each test fails with its bound removed. Kill criterion: any input pattern that makes the
+      proxy hold a connection, thread or log line beyond these limits.
+    links:
+      - type: constraint-satisfies
+        target: SC-ZW-25
+      - type: constraint-satisfies
+        target: SC-ZW-26
+      - type: constraint-satisfies
+        target: SC-ZW-27
+
+  - id: REQ-ZW-057
+    type: requirement
+    title: "A profile beyond a size or nesting limit is refused before it is parsed"
+    status: proposed
+    description: >
+      Proposed, 2026-12-04, from the measured stack overflow on a deeply nested profile. zwinger refuses (exit 78, with a refusal record) a
+      profile larger than a fixed size or nested deeper than a fixed depth, checked before
+      rivet-yaml parses it, so no profile text can overflow the stack. An adversarial test
+      feeds the measured cases (flow sequences 20,000 deep, the alias bomb) and requires exit
+      78 with a record. A depth limit in rivet-yaml itself is the lasting fix, to be raised
+      with rivet.
+    links:
+      - type: constraint-satisfies
+        target: SC-ZW-28
+
+  - id: REQ-ZW-058
+    type: requirement
+    title: "A session's processes, memory, descriptors and file sizes are limited as the profile says"
+    status: proposed
+    description: >
+      Proposed, 2026-12-04, for zwinger#30 and SC-ZW-14. A profile may set limits on processes,
+      memory, open descriptors and file size. On Linux they are enforced with a cgroup v2
+      subtree where one is delegated (pids.max, memory.max), and with setrlimit otherwise;
+      RLIMIT_NPROC counts every process of the user, so it is not used as a per-session limit.
+      On macOS only per-process rlimits exist, so the profile states what is enforced there.
+      A limit the platform cannot enforce is refused (exit 78). Tests: a fork bomb and an
+      allocation loop end at their limits, and the host stays responsive.
+    links:
+      - type: constraint-satisfies
+        target: SC-ZW-14
+
+  - id: DD-ZW-031
+    type: design-decision
+    title: "Overload trips to refuse, and the proxy's limits are fixed, not set by the profile"
+    status: approved
+    description: >
+      Taken 2026-12-04 while building the denial-of-service limits the owner asked for.
+    decision: >
+      Every limit in the egress proxy fails closed: at capacity it answers 503, past a deadline
+      it answers 408 or closes, and when the audit log cannot confirm a line the tunnel does not
+      open. There is no degraded mode that relays with fewer checks. The limits are constants
+      in the proxy, the same for every session, not keys in the profile, so the session's side
+      cannot raise them. A deployment that must keep sessions from starving each other runs
+      one proxy per session.
+    rationale: >
+      A circuit breaker in a security component must trip toward refusal: one that trips toward
+      bypass turns an overload the agent can cause into an exit from the sandbox. Overload
+      answers carry their own reasons so an operator can tell them from policy, which takes
+      away the agent's argument that the sandbox is broken. Fixed limits keep the trusted base
+      small; making them configurable is a later choice if a real workload needs it.
+    links:
+      - type: satisfies
+        target: REQ-ZW-056
