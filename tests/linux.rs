@@ -1367,11 +1367,51 @@ fn protect_unavailable(sc: &Scene, test: &str) -> bool {
         std::env::var("ZWINGER_REQUIRE_USERNS").map_or(true, |v| v != "1"),
         "ZWINGER_REQUIRE_USERNS=1, but this host refuses the namespace: {err}"
     );
-    skipped(
-        test,
-        "this host forbids unprivileged user namespaces, so protect: is refused (exit 78)",
-    );
+    skipped(test, &userns_refusal_cause(&err));
     true
+}
+
+/// Why this host refuses the namespace: each sysctl set to a refusing value, and the kernel's
+/// own error from zwinger's refusal. A skip that names its cause can be told apart from one
+/// that hides a bug.
+fn userns_refusal_cause(refusal: &str) -> String {
+    let read = |p: &str| {
+        std::fs::read_to_string(p)
+            .ok()
+            .map(|s| s.trim().to_string())
+    };
+    let mut causes = Vec::new();
+    for (path, name, refusing) in [
+        (
+            "/proc/sys/kernel/apparmor_restrict_unprivileged_userns",
+            "kernel.apparmor_restrict_unprivileged_userns",
+            "1",
+        ),
+        (
+            "/proc/sys/kernel/unprivileged_userns_clone",
+            "kernel.unprivileged_userns_clone",
+            "0",
+        ),
+        (
+            "/proc/sys/user/max_user_namespaces",
+            "user.max_user_namespaces",
+            "0",
+        ),
+    ] {
+        if read(path).as_deref() == Some(refusing) {
+            causes.push(format!("{name}={refusing}"));
+        }
+    }
+    let kernel = refusal
+        .split_once("namespace, and ")
+        .and_then(|(_, rest)| rest.split_once(". On this host"))
+        .map_or("no reason given", |(why, _)| why);
+    let sysctls = if causes.is_empty() {
+        "no refusing sysctl found".to_string()
+    } else {
+        causes.join(", ")
+    };
+    format!("userns refused: {sysctls} ({kernel}); protect: exits 78")
 }
 
 // rivet: verifies REQ-ZW-039
