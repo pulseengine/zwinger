@@ -1,0 +1,63 @@
+-- zwinger-core's decide interface (DD-ZW-033): the proxy's decisions without I/O, as a component
+-- the proxy calls. wit/zwinger-core.wit is written by hand from this model because spar 0.49
+-- cannot generate request/response functions (pulseengine/spar#702); architecture/check.sh
+-- fails once it can, so the generated file replaces the hand-written one.
+package ZwingerCore
+public
+  with Data_Model, Base_Types;
+
+  data RequestLine
+    properties
+      Data_Model::Data_Representation => String;
+      Data_Model::Dimension => (8192);   -- MAX_HEADER in src/proxy.rs
+  end RequestLine;
+
+  data TlsRecord
+    properties
+      Data_Model::Data_Representation => Array;
+      Data_Model::Base_Type => (classifier (Base_Types::Unsigned_8));
+      Data_Model::Dimension => (16389);  -- MAX_RECORD (16 KiB) plus the 5-byte record header
+  end TlsRecord;
+
+  data Verdict
+    properties
+      Data_Model::Data_Representation => Enum;
+  end Verdict;
+
+  subprogram Configure
+    features
+      allow   : in parameter RequestLine;
+      verdict : out parameter Verdict;
+  end Configure;
+
+  subprogram Request
+    features
+      line    : in parameter RequestLine;
+      verdict : out parameter Verdict;
+  end Request;
+
+  subprogram ClientHello
+    features
+      tls_record : in parameter TlsRecord;
+      host       : in parameter RequestLine;
+      verdict    : out parameter Verdict;
+  end ClientHello;
+
+  process Core
+    features
+      configure    : provides subprogram access Configure;
+      request      : provides subprogram access Request;
+      client_hello : provides subprogram access ClientHello;
+  end Core;
+
+  process implementation Core.Decide
+  end Core.Decide;
+
+  system Host
+  end Host;
+
+  system implementation Host.Decide
+    subcomponents
+      core : process Core.Decide;
+  end Host.Decide;
+end ZwingerCore;

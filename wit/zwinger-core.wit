@@ -1,0 +1,63 @@
+// Written by hand from architecture/decide_core.aadl: spar 0.49 cannot generate request/response
+// functions from AADL (pulseengine/spar#702). architecture/check.sh fails once spar can, and this
+// file is then replaced by the generated one.
+//
+// The decisions the egress proxy makes, without I/O (DD-ZW-033): zwinger-core, a no_std crate
+// with no allocation after start, written as state machines. The proxy calls it natively today.
+// Dissolved through meld, loom and synth, it runs as a tenant in gale's POSIX host process,
+// which zwinger's supervisor starts and talks to over a pipe (DD-ZW-034, gale#579). Timeouts,
+// capacity, name resolution and the relay stay in the proxy: they are I/O.
+package pulseengine:zwinger-core@0.1.0;
+
+interface decide {
+    /// Why a request is refused. Each case is one audit reason the proxy writes (docs/proxy.md).
+    enum refusal {
+        malformed-request-line,
+        only-connect,
+        no-port,
+        bad-port,
+        ip-literal,
+        host-not-allowed,
+        port-not-allowed,
+        non-public-address,
+        not-a-tls-handshake,
+        not-a-client-hello,
+        malformed-client-hello,
+        no-server-name,
+        server-name-mismatch,
+        encrypted-server-name,
+    }
+
+    /// Where a CONNECT asks to go.
+    record target {
+        host: string,
+        port: u16,
+    }
+
+    variant ip-address {
+        v4(tuple<u8, u8, u8, u8>),
+        v6(tuple<u16, u16, u16, u16, u16, u16, u16, u16>),
+    }
+
+    /// The session's allow list, once, before any request: exact host names. An entry that is not
+    /// one (a wildcard, a port, an IP literal) is refused with its text.
+    configure: func(allow: list<string>) -> result<_, string>;
+
+    /// The CONNECT request line, at most 8192 bytes: method, host, port, version.
+    request: func(line: string) -> result<target, refusal>;
+
+    /// Every address the target's name resolved to. Refused when any one is not public, even
+    /// once among public ones.
+    addresses: func(resolved: list<ip-address>) -> result<_, refusal>;
+
+    /// The first TLS record after the 200, at most 16389 bytes (a 16 KiB record and its 5-byte
+    /// header), and the host the CONNECT named. Allowed only when it is one ClientHello that names
+    /// that host and carries no encrypted server name.
+    client-hello: func(%record: list<u8>, host: string) -> result<_, refusal>;
+}
+
+/// What the tenant exports. Its canonical-ABI lists and strings live in a fixed arena reserved
+/// at start, so nothing is allocated per request.
+world decide-core {
+    export decide;
+}
