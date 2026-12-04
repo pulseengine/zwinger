@@ -16,9 +16,14 @@
 //! allow list is what the session may reach, so it is given on the command line or by the
 //! supervisor, never by the session.
 
-use std::io::{BufRead, BufReader, Read, Write};
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream, ToSocketAddrs};
-use std::time::Duration;
+use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
+use std::net::{
+    IpAddr, Ipv4Addr, Ipv6Addr, Shutdown, SocketAddr, TcpListener, TcpStream, ToSocketAddrs,
+};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::mpsc::{RecvTimeoutError, SyncSender, TrySendError};
+use std::time::{Duration, Instant};
 
 /// The one port a tunnel may go to.
 pub const PORT: u16 = 443;
@@ -176,26 +181,108 @@ pub fn audit_line(host: &str, port: u16, verdict: Result<(), &str>) -> String {
     v.to_string()
 }
 
+/// What one client may cost the proxy (REQ-ZW-056). Every bound fails closed: a client that
+/// reaches one is refused or disconnected, never relayed without the checks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Limits {
+    /// Connections served at once. One more is answered 503 and closed.
+    pub clients: usize,
+    /// From accept to a decision, over the request and the TLS ClientHello together, so a
+    /// client cannot hold a connection by sending one byte at a time.
+    pub decide: Duration,
+    /// An open tunnel with no bytes in either direction for this long is closed.
+    pub idle: Duration,
+    /// The longest wait for a name to resolve.
+    pub resolve: Duration,
+    /// Resolutions running at once, counting those past their deadline, which the system
+    /// resolver cannot cancel. Beyond this, names are refused until one finishes.
+    pub resolutions: usize,
+}
+
+impl Default for Limits {
+    fn default() -> Limits {
+        Limits {
+            clients: 64,
+            decide: Duration::from_secs(10),
+            idle: Duration::from_secs(300),
+            resolve: Duration::from_secs(5),
+            resolutions: 16,
+        }
+    }
+}
+
+/// Where decisions are recorded. `keep` marks a record that must not be lost: an allowed
+/// tunnel opens only when `record` returned true for it.
+pub trait Audit {
+    fn record(&mut self, line: String, keep: bool) -> bool;
+}
+
+/// Tests read the lines back.
+impl Audit for Vec<u8> {
+    fn record(&mut self, line: String, _keep: bool) -> bool {
+        self.extend(line.as_bytes());
+        self.push(b'\n');
+        true
+    }
+}
+
+/// A socket read that fails once `until` has passed, whatever the per-read pace.
+struct Timed {
+    s: TcpStream,
+    until: Instant,
+    expired: bool,
+}
+
+impl Read for Timed {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let left = self.until.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            self.expired = true;
+            return Err(ErrorKind::TimedOut.into());
+        }
+        self.s.set_read_timeout(Some(left))?;
+        let r = self.s.read(buf);
+        if let Err(e) = &r
+            && matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut)
+        {
+            self.expired = true;
+        }
+        r
+    }
+}
+
 /// Serve one client connection: read the request, decide, and either refuse it or relay bytes
-/// both ways until either side closes. `resolve` and `log` are parameters so tests can point
-/// an allowed name at a local server and read the audit lines.
+/// both ways until either side closes or the tunnel goes idle. `resolve` and `log` are
+/// parameters so tests can point an allowed name at a local server and read the audit lines.
 pub fn serve(
     client: TcpStream,
     policy: &Policy,
+    limits: &Limits,
     resolve: &dyn Fn(&str, u16) -> Result<SocketAddr, &'static str>,
-    log: &mut dyn Write,
+    log: &mut dyn Audit,
 ) {
-    let _ = client.set_read_timeout(Some(Duration::from_secs(10)));
     let Ok(reader_side) = client.try_clone() else {
         return;
     };
-    let mut reader = BufReader::new(reader_side);
+    let mut reader = BufReader::new(Timed {
+        s: reader_side,
+        until: Instant::now() + limits.decide,
+        expired: false,
+    });
     let mut client = client;
     let (host, port, verdict) = match read_request(&mut reader) {
         Ok((host, port)) => {
             let v = decide(policy, &host, port).and_then(|()| resolve(&host, port));
             (host, port, v.map_err(|why| (why, "403 Forbidden")))
         }
+        Err(_) if reader.get_ref().expired => (
+            String::new(),
+            0,
+            Err((
+                "client did not finish the request in time",
+                "408 Request Timeout",
+            )),
+        ),
         Err(why) => {
             let status = match why {
                 "only CONNECT is allowed" => "405 Method Not Allowed",
@@ -205,14 +292,12 @@ pub fn serve(
             (String::new(), 0, Err((why, status)))
         }
     };
-    // One write per line, so lines from concurrent connections never interleave.
-    let mut audit = |verdict: Result<(), &str>| {
-        let _ = log.write_all(format!("{}\n", audit_line(&host, port, verdict)).as_bytes());
-    };
+    let mut audit =
+        |verdict: Result<(), &str>, keep| log.record(audit_line(&host, port, verdict), keep);
     let addr = match verdict {
         Ok(a) => a,
         Err((why, status)) => {
-            audit(Err(why));
+            audit(Err(why), false);
             let _ = write!(
                 client,
                 "HTTP/1.1 {status}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
@@ -227,17 +312,27 @@ pub fn serve(
     // an allowed name cannot front for another site on the same address.
     let hello = match read_client_hello(&mut reader, &host) {
         Ok(record) => record,
+        Err(_) if reader.get_ref().expired => {
+            audit(
+                Err("client did not send its TLS ClientHello in time"),
+                false,
+            );
+            return;
+        }
         Err(why) => {
-            audit(Err(why));
+            audit(Err(why), false);
             return;
         }
     };
     // Connect to the address that was checked, not to a second resolution of the name.
     let Ok(mut upstream) = TcpStream::connect_timeout(&addr, Duration::from_secs(10)) else {
-        audit(Err("upstream did not accept the connection"));
+        audit(Err("upstream did not accept the connection"), false);
         return;
     };
-    audit(Ok(()));
+    // No tunnel without its record: when the audit log cannot take it, the tunnel closes.
+    if !audit(Ok(()), true) {
+        return;
+    }
     // The ClientHello, then any bytes the client sent after it that are already buffered.
     let early = reader.buffer().to_vec();
     if upstream.write_all(&hello).is_err()
@@ -245,19 +340,62 @@ pub fn serve(
     {
         return;
     }
-    let _ = client.set_read_timeout(None);
-    let (Ok(mut up_read), Ok(mut client_write)) = (upstream.try_clone(), client.try_clone()) else {
+    relay(client, upstream, limits.idle);
+}
+
+/// Copy bytes both ways until both sides have closed, or until neither side has sent anything
+/// for `idle`, then close both.
+fn relay(client: TcpStream, upstream: TcpStream, idle: Duration) {
+    let start = Instant::now();
+    let last = Arc::new(AtomicU64::new(0));
+    let tick = (idle / 4).clamp(Duration::from_millis(10), Duration::from_secs(1));
+    let pump = move |mut from: TcpStream, mut to: TcpStream, last: Arc<AtomicU64>| {
+        let mut buf = vec![0u8; MAX_RECORD];
+        let _ = from.set_read_timeout(Some(tick));
+        loop {
+            match from.read(&mut buf) {
+                Ok(0) => {
+                    let _ = to.shutdown(Shutdown::Write);
+                    return;
+                }
+                Ok(n) => {
+                    if to.write_all(&buf[..n]).is_err() {
+                        break;
+                    }
+                    let now = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
+                    last.store(now, Ordering::Relaxed);
+                }
+                Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
+                    let quiet = start
+                        .elapsed()
+                        .saturating_sub(Duration::from_millis(last.load(Ordering::Relaxed)));
+                    if quiet >= idle {
+                        break;
+                    }
+                }
+                Err(e) if e.kind() == ErrorKind::Interrupted => {}
+                Err(_) => break,
+            }
+        }
+        let _ = from.shutdown(Shutdown::Both);
+        let _ = to.shutdown(Shutdown::Both);
+    };
+    let (Ok(up_read), Ok(client_write)) = (upstream.try_clone(), client.try_clone()) else {
         return;
     };
-    let down = std::thread::spawn(move || {
-        let _ = std::io::copy(&mut up_read, &mut client_write);
-        let _ = client_write.shutdown(std::net::Shutdown::Write);
-    });
-    let mut client_read = reader.into_inner();
-    let _ = std::io::copy(&mut client_read, &mut upstream);
-    let _ = upstream.shutdown(std::net::Shutdown::Write);
+    let down_last = last.clone();
+    let Ok(down) = std::thread::Builder::new()
+        .stack_size(STACK)
+        .spawn(move || pump(up_read, client_write, down_last))
+    else {
+        return;
+    };
+    pump(client, upstream, last);
     let _ = down.join();
 }
+
+/// Stack for each connection's threads: their buffers are on the heap.
+const STACK: usize = 256 * 1024;
 
 /// The largest TLS record body (RFC 8446 5.1: 2^14 bytes of plaintext).
 const MAX_RECORD: usize = 16 * 1024;
@@ -372,46 +510,185 @@ impl<'a> Cursor<'a> {
     }
 }
 
-/// The audit log shared by every connection: each `write` goes to the sink whole, under the
-/// lock, so one connection's line is never split by another's.
+/// The audit log shared by every connection. Connections hand lines to one writer thread
+/// through a bounded queue, so a slow or stalled sink never stalls a decision, and a session
+/// that floods refusals cannot fill the disk at its own pace:
+/// - a line marked `keep` (an allowed tunnel) is refused when the queue is full, and the
+///   tunnel does not open;
+/// - other lines (refusals) are dropped when the queue is full, and at most `refusals` of
+///   them are written per `window`. Both are counted, and the count is written once per
+///   window as a `"verdict":"unlogged"` line.
 #[derive(Clone)]
-pub struct SharedLog(std::sync::Arc<std::sync::Mutex<Box<dyn Write + Send>>>);
+pub struct AuditLog {
+    tx: SyncSender<(String, bool)>,
+    dropped: Arc<AtomicU64>,
+}
 
-impl SharedLog {
-    pub fn new(sink: Box<dyn Write + Send>) -> SharedLog {
-        SharedLog(std::sync::Arc::new(std::sync::Mutex::new(sink)))
+impl AuditLog {
+    /// Up to 1024 queued lines and 50 refusal lines per second.
+    pub fn start(sink: Box<dyn Write + Send>) -> AuditLog {
+        AuditLog::with(sink, 1024, 50, Duration::from_secs(1))
+    }
+
+    fn with(
+        mut sink: Box<dyn Write + Send>,
+        queue: usize,
+        refusals: usize,
+        window: Duration,
+    ) -> AuditLog {
+        let (tx, rx) = std::sync::mpsc::sync_channel::<(String, bool)>(queue);
+        let dropped = Arc::new(AtomicU64::new(0));
+        let counted = dropped.clone();
+        std::thread::spawn(move || {
+            let (mut opened, mut written, mut unlogged) = (Instant::now(), 0, 0);
+            loop {
+                let next = rx.recv_timeout(window);
+                if opened.elapsed() >= window || next == Err(RecvTimeoutError::Disconnected) {
+                    let n = unlogged + counted.swap(0, Ordering::Relaxed);
+                    if n > 0 {
+                        let _ = writeln!(sink, "{}", unlogged_line(n));
+                        let _ = sink.flush();
+                    }
+                    (opened, written, unlogged) = (Instant::now(), 0, 0);
+                }
+                match next {
+                    Ok((line, keep)) if keep || written < refusals => {
+                        written += usize::from(!keep);
+                        let _ = writeln!(sink, "{line}");
+                        let _ = sink.flush();
+                    }
+                    Ok(_) => unlogged += 1,
+                    Err(RecvTimeoutError::Timeout) => {}
+                    Err(RecvTimeoutError::Disconnected) => return,
+                }
+            }
+        });
+        AuditLog { tx, dropped }
     }
 }
 
-impl Write for SharedLog {
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        let mut sink = self.0.lock().unwrap_or_else(|p| p.into_inner());
-        sink.write_all(buf)?;
-        sink.flush()?;
-        Ok(buf.len())
-    }
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
+impl Audit for AuditLog {
+    fn record(&mut self, line: String, keep: bool) -> bool {
+        match self.tx.try_send((line, keep)) {
+            Ok(()) => true,
+            Err(TrySendError::Full(_)) if !keep => {
+                self.dropped.fetch_add(1, Ordering::Relaxed);
+                true
+            }
+            Err(_) => false,
+        }
     }
 }
 
-/// Listen on `addr`, which must be a loopback address, and serve each connection on its own
-/// thread with real DNS through `resolve_public`. Returns only when the listener fails.
-pub fn listen(addr: SocketAddr, policy: Policy, log: SharedLog) -> Result<(), String> {
+/// How many refusals in the last window were counted but not written one by one.
+fn unlogged_line(n: u64) -> String {
+    let time = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    serde_json::json!({
+        "schema": "zwinger.proxy.v1", "time": time, "verdict": "unlogged", "refusals": n,
+    })
+    .to_string()
+}
+
+/// Listen on `addr`, which must be a loopback address, and serve connections with real DNS
+/// through `resolve_public`, within the default `Limits`. Returns only on a bind failure.
+pub fn listen(addr: SocketAddr, policy: Policy, log: AuditLog) -> Result<(), String> {
     if !addr.ip().is_loopback() {
         return Err(format!(
             "proxy: {addr} is not a loopback address; the proxy listens only where the host's own sessions reach it"
         ));
     }
-    let listener =
-        std::net::TcpListener::bind(addr).map_err(|e| format!("proxy: bind {addr}: {e}"))?;
-    let policy = std::sync::Arc::new(policy);
-    for conn in listener.incoming() {
-        let Ok(client) = conn else { continue };
-        let (policy, mut log) = (policy.clone(), log.clone());
-        std::thread::spawn(move || serve(client, &policy, &resolve_public, &mut log));
-    }
+    let listener = TcpListener::bind(addr).map_err(|e| format!("proxy: bind {addr}: {e}"))?;
+    let limits = Limits::default();
+    let running = Arc::new(AtomicUsize::new(0));
+    let resolve =
+        move |host: &str, port: u16| resolve_within(resolve_public, host, port, &limits, &running);
+    accept_loop(listener, policy, limits, Arc::new(resolve), log);
     Err("proxy: the listener stopped".into())
+}
+
+type Resolve = dyn Fn(&str, u16) -> Result<SocketAddr, &'static str> + Send + Sync;
+
+/// Serve each connection on its own thread, at most `limits.clients` at once. A connection
+/// beyond that is answered 503 and closed, and recorded as "proxy at capacity".
+fn accept_loop(
+    listener: TcpListener,
+    policy: Policy,
+    limits: Limits,
+    resolve: Arc<Resolve>,
+    log: AuditLog,
+) {
+    /// One served connection; dropping it frees the slot, however the thread ends.
+    struct Slot(Arc<AtomicUsize>);
+    impl Drop for Slot {
+        fn drop(&mut self) {
+            self.0.fetch_sub(1, Ordering::Relaxed);
+        }
+    }
+    let policy = Arc::new(policy);
+    let active = Arc::new(AtomicUsize::new(0));
+    for conn in listener.incoming() {
+        let mut client = match conn {
+            Ok(c) => c,
+            // Out of descriptors (EMFILE) or similar: the error repeats until a connection
+            // closes, so wait instead of spinning.
+            Err(_) => {
+                std::thread::sleep(Duration::from_millis(100));
+                continue;
+            }
+        };
+        if active.load(Ordering::Relaxed) >= limits.clients {
+            let _ = client.set_nonblocking(true);
+            let _ = client.write_all(
+                b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            );
+            log.clone()
+                .record(audit_line("", 0, Err("proxy at capacity")), false);
+            continue;
+        }
+        active.fetch_add(1, Ordering::Relaxed);
+        let slot = Slot(active.clone());
+        let (policy, resolve, mut log) = (policy.clone(), resolve.clone(), log.clone());
+        // If the thread cannot start, the closure is dropped with the slot and the client.
+        let _ = std::thread::Builder::new()
+            .stack_size(STACK)
+            .spawn(move || {
+                let _slot = slot;
+                serve(client, &policy, &limits, &*resolve, &mut log);
+            });
+    }
+}
+
+/// `resolve(host, port)`, waiting at most `limits.resolve`. The system resolver cannot be
+/// cancelled, so a resolution past its deadline keeps running on its own thread. `running`
+/// counts resolutions in progress; while `limits.resolutions` run, every name is refused.
+fn resolve_within(
+    resolve: fn(&str, u16) -> Result<SocketAddr, &'static str>,
+    host: &str,
+    port: u16,
+    limits: &Limits,
+    running: &Arc<AtomicUsize>,
+) -> Result<SocketAddr, &'static str> {
+    if running.load(Ordering::Relaxed) >= limits.resolutions {
+        return Err("too many names still resolving");
+    }
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    let (host, count) = (host.to_string(), running.clone());
+    count.fetch_add(1, Ordering::Relaxed);
+    let spawned = std::thread::Builder::new()
+        .stack_size(STACK)
+        .spawn(move || {
+            let _ = tx.send(resolve(&host, port));
+            count.fetch_sub(1, Ordering::Relaxed);
+        });
+    if spawned.is_err() {
+        running.fetch_sub(1, Ordering::Relaxed);
+        return Err("does not resolve");
+    }
+    rx.recv_timeout(limits.resolve)
+        .unwrap_or(Err("name did not resolve in time"))
 }
 
 /// Read the request line and the headers up to the blank line, at most `MAX_HEADER` bytes.
@@ -446,7 +723,6 @@ fn read_request(reader: &mut impl BufRead) -> Result<(String, u16), &'static str
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::net::TcpListener;
 
     fn policy() -> Policy {
         Policy::new(&["api.github.com".into(), "Example.org.".into()]).unwrap()
@@ -549,12 +825,19 @@ mod tests {
     fn proxy_once(
         resolve: impl Fn(&str, u16) -> Result<SocketAddr, &'static str> + Send + 'static,
     ) -> (SocketAddr, std::thread::JoinHandle<String>) {
+        proxy_once_with(Limits::default(), resolve)
+    }
+
+    fn proxy_once_with(
+        limits: Limits,
+        resolve: impl Fn(&str, u16) -> Result<SocketAddr, &'static str> + Send + 'static,
+    ) -> (SocketAddr, std::thread::JoinHandle<String>) {
         let l = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = l.local_addr().unwrap();
         let h = std::thread::spawn(move || {
             let (c, _) = l.accept().unwrap();
             let mut log = Vec::new();
-            serve(c, &policy(), &resolve, &mut log);
+            serve(c, &policy(), &limits, &resolve, &mut log);
             String::from_utf8(log).unwrap()
         });
         (addr, h)
@@ -760,5 +1043,331 @@ mod tests {
         let (got, _s) = reply(addr, &long);
         assert!(got.starts_with("HTTP/1.1 400"), "{got}");
         assert!(h.join().unwrap().contains("header too long"));
+    }
+
+    fn quick(ms: u64) -> Duration {
+        Duration::from_millis(ms)
+    }
+
+    /// Send `head`, then `trickle` one byte every 100 ms, and return the first line the proxy
+    /// answers with (empty when it closed without one) and how long that took.
+    fn trickle(addr: SocketAddr, head: &[u8], trickle: Vec<u8>) -> (String, Duration) {
+        let mut s = TcpStream::connect(addr).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        s.write_all(head).unwrap();
+        let mut w = s.try_clone().unwrap();
+        std::thread::spawn(move || {
+            for b in trickle {
+                std::thread::sleep(quick(100));
+                if w.write_all(&[b]).is_err() {
+                    return;
+                }
+            }
+        });
+        let t = Instant::now();
+        let mut got = Vec::new();
+        let mut b = [0u8; 1];
+        while !got.ends_with(b"\n") {
+            match s.read(&mut b) {
+                Ok(1) => got.push(b[0]),
+                Ok(_) => break,
+                Err(e) => panic!("no answer and no close after {:?}: {e}", t.elapsed()),
+            }
+        }
+        (String::from_utf8(got).unwrap(), t.elapsed())
+    }
+
+    // rivet: verifies REQ-ZW-056
+    #[test]
+    fn a_client_that_trickles_its_request_is_cut_at_the_decision_deadline() {
+        let limits = Limits {
+            decide: quick(400),
+            ..Limits::default()
+        };
+        // The request line, then one header byte every 100 ms: each read is quick, so only a
+        // deadline over the whole request ends it.
+        let (addr, h) = proxy_once_with(limits, |_, _| Err("does not resolve"));
+        let (got, took) = trickle(
+            addr,
+            b"CONNECT api.github.com:443 HTTP/1.1\r\n",
+            vec![b'X'; 40],
+        );
+        assert!(got.starts_with("HTTP/1.1 408"), "{got}");
+        assert!(took < Duration::from_secs(2), "{took:?}");
+        assert!(
+            h.join()
+                .unwrap()
+                .contains("did not finish the request in time")
+        );
+
+        // The same for the ClientHello after the 200: the deadline covers both.
+        let echo = TcpListener::bind("127.0.0.1:0").unwrap();
+        let echo_addr = echo.local_addr().unwrap();
+        let (addr, h) = proxy_once_with(limits, move |_, _| Ok(echo_addr));
+        let hello = client_hello(Some("api.github.com"));
+        let (got, _) = trickle(
+            addr,
+            b"CONNECT api.github.com:443 HTTP/1.1\r\n\r\n",
+            hello.clone(),
+        );
+        assert!(got.starts_with("HTTP/1.1 200"), "{got}");
+        let log = h.join().unwrap();
+        assert!(
+            log.contains("did not send its TLS ClientHello in time"),
+            "{log}"
+        );
+        assert!(!log.contains("\"verdict\":\"allowed\""), "{log}");
+        echo.set_nonblocking(true).unwrap();
+        assert!(echo.accept().is_err(), "nothing may reach the upstream");
+    }
+
+    /// An open tunnel through the proxy to a server that echoes every byte and never closes.
+    fn echo_tunnel(limits: Limits) -> TcpStream {
+        let echo = TcpListener::bind("127.0.0.1:0").unwrap();
+        let echo_addr = echo.local_addr().unwrap();
+        let hello = client_hello(Some("api.github.com"));
+        let hello_len = hello.len();
+        std::thread::spawn(move || {
+            let (mut c, _) = echo.accept().unwrap();
+            let mut skip = vec![0u8; hello_len];
+            c.read_exact(&mut skip).unwrap();
+            let mut b = [0u8; 1];
+            while let Ok(1) = c.read(&mut b) {
+                let _ = c.write_all(&b);
+            }
+            // Holds the connection until the proxy closes it.
+        });
+        let (addr, _h) = proxy_once_with(limits, move |_, _| Ok(echo_addr));
+        let (status, mut s) = reply(addr, "CONNECT api.github.com:443 HTTP/1.1\r\n\r\n");
+        assert!(status.starts_with("HTTP/1.1 200"), "{status}");
+        let mut blank = [0u8; 2];
+        s.read_exact(&mut blank).unwrap();
+        s.write_all(&hello).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        s
+    }
+
+    // rivet: verifies REQ-ZW-056
+    #[test]
+    fn an_idle_tunnel_is_closed_and_a_busy_one_is_not() {
+        let limits = Limits {
+            idle: quick(400),
+            ..Limits::default()
+        };
+        // Busy: a byte every 100 ms for 1.2 s, three times the idle limit, all echoed back.
+        let mut s = echo_tunnel(limits);
+        for i in 0..12u8 {
+            s.write_all(&[i]).unwrap();
+            let mut b = [0u8; 1];
+            s.read_exact(&mut b).unwrap();
+            assert_eq!(b[0], i);
+            std::thread::sleep(quick(100));
+        }
+        // Idle: nothing either way, and the proxy closes the tunnel.
+        let t = Instant::now();
+        let mut rest = Vec::new();
+        let r = s.read_to_end(&mut rest);
+        assert!(
+            r.is_ok(),
+            "the tunnel stayed open: {r:?} after {:?}",
+            t.elapsed()
+        );
+        assert!(t.elapsed() < Duration::from_secs(3), "{:?}", t.elapsed());
+    }
+
+    /// A sink tests can read while the writer thread holds it.
+    #[derive(Clone, Default)]
+    struct Shared(Arc<std::sync::Mutex<Vec<u8>>>);
+    impl Write for Shared {
+        fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend(b);
+            Ok(b.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    impl Shared {
+        fn text(&self) -> String {
+            String::from_utf8(self.0.lock().unwrap().clone()).unwrap()
+        }
+    }
+
+    /// Wait up to two seconds for `f` to hold.
+    fn eventually(mut f: impl FnMut() -> bool) -> bool {
+        let t = Instant::now();
+        while t.elapsed() < Duration::from_secs(2) {
+            if f() {
+                return true;
+            }
+            std::thread::sleep(quick(20));
+        }
+        false
+    }
+
+    // rivet: verifies REQ-ZW-056
+    #[test]
+    fn connections_beyond_the_limit_are_refused_and_slots_come_back() {
+        let limits = Limits {
+            clients: 2,
+            decide: Duration::from_secs(5),
+            ..Limits::default()
+        };
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = l.local_addr().unwrap();
+        let sink = Shared::default();
+        let log = AuditLog::start(Box::new(sink.clone()));
+        let resolve: Arc<Resolve> = Arc::new(|_: &str, _: u16| Err("does not resolve"));
+        std::thread::spawn(move || accept_loop(l, policy(), limits, resolve, log));
+        // Two clients that send nothing hold both slots.
+        let held: Vec<TcpStream> = (0..2).map(|_| TcpStream::connect(addr).unwrap()).collect();
+        std::thread::sleep(quick(200));
+        let (got, _s) = reply(addr, "CONNECT github.com:443 HTTP/1.1\r\n\r\n");
+        assert!(got.starts_with("HTTP/1.1 503"), "{got}");
+        assert!(
+            eventually(|| sink.text().contains("proxy at capacity")),
+            "{}",
+            sink.text()
+        );
+        // Closing them frees the slots, so the next request is decided again.
+        drop(held);
+        assert!(eventually(|| {
+            let (got, _s) = reply(addr, "CONNECT github.com:443 HTTP/1.1\r\n\r\n");
+            got.starts_with("HTTP/1.1 403")
+        }));
+    }
+
+    fn slow(_: &str, _: u16) -> Result<SocketAddr, &'static str> {
+        std::thread::sleep(Duration::from_secs(1));
+        Err("does not resolve")
+    }
+
+    fn fast(_: &str, _: u16) -> Result<SocketAddr, &'static str> {
+        Ok("1.1.1.1:443".parse().unwrap())
+    }
+
+    // rivet: verifies REQ-ZW-056
+    #[test]
+    fn a_resolution_that_hangs_is_refused_at_its_deadline_and_the_hung_ones_are_capped() {
+        let limits = Limits {
+            resolve: quick(50),
+            resolutions: 2,
+            ..Limits::default()
+        };
+        let running = Arc::new(AtomicUsize::new(0));
+        let t = Instant::now();
+        for _ in 0..2 {
+            assert_eq!(
+                resolve_within(slow, "a", 443, &limits, &running),
+                Err("name did not resolve in time")
+            );
+        }
+        assert!(t.elapsed() < quick(500), "{:?}", t.elapsed());
+        assert_eq!(
+            resolve_within(fast, "a", 443, &limits, &running),
+            Err("too many names still resolving")
+        );
+        assert!(eventually(|| running.load(Ordering::Relaxed) == 0));
+        assert!(resolve_within(fast, "a", 443, &limits, &running).is_ok());
+    }
+
+    /// A sink whose first write blocks until the test lets it go.
+    struct Gate(std::sync::mpsc::Receiver<()>, Shared);
+    impl Write for Gate {
+        fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+            let _ = self.0.recv();
+            self.1.write(b)
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    // rivet: verifies REQ-ZW-056
+    #[test]
+    fn a_stalled_audit_log_refuses_tunnels_and_counts_dropped_refusals() {
+        let (open, gate) = std::sync::mpsc::channel();
+        let out = Shared::default();
+        let mut log = AuditLog::with(Box::new(Gate(gate, out.clone())), 1, 50, quick(100));
+        assert!(log.record("first".into(), true));
+        std::thread::sleep(quick(100)); // the writer takes it and blocks in the sink
+        assert!(log.record("second".into(), true)); // fills the queue
+        assert!(
+            !log.record("allowed".into(), true),
+            "a tunnel without its record"
+        );
+        assert!(
+            log.record("refused".into(), false),
+            "a refusal is counted, not refused"
+        );
+        for _ in 0..8 {
+            let _ = open.send(());
+        }
+        assert!(
+            eventually(|| out.text().contains("\"refusals\":1")),
+            "{}",
+            out.text()
+        );
+        assert!(!out.text().contains("allowed"));
+
+        // And serve keeps its side: no record, no tunnel.
+        struct Full;
+        impl Audit for Full {
+            fn record(&mut self, _: String, keep: bool) -> bool {
+                !keep
+            }
+        }
+        let echo = TcpListener::bind("127.0.0.1:0").unwrap();
+        let echo_addr = echo.local_addr().unwrap();
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = l.local_addr().unwrap();
+        let h = std::thread::spawn(move || {
+            let (c, _) = l.accept().unwrap();
+            let limits = Limits {
+                idle: quick(300),
+                ..Limits::default()
+            };
+            serve(c, &policy(), &limits, &move |_, _| Ok(echo_addr), &mut Full);
+        });
+        let (status, mut s) = reply(addr, "CONNECT api.github.com:443 HTTP/1.1\r\n\r\n");
+        assert!(status.starts_with("HTTP/1.1 200"));
+        let mut blank = [0u8; 2];
+        s.read_exact(&mut blank).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        s.write_all(&client_hello(Some("api.github.com"))).unwrap();
+        h.join().unwrap();
+        let mut rest = Vec::new();
+        let _ = s.read_to_end(&mut rest);
+        assert!(rest.is_empty());
+        // The upstream was dialled (the record comes after the connect) but got no byte.
+        let (mut up, _) = echo.accept().unwrap();
+        up.set_read_timeout(Some(quick(200))).unwrap();
+        let mut b = [0u8; 1];
+        assert!(
+            !matches!(up.read(&mut b), Ok(1)),
+            "a byte left without its record"
+        );
+    }
+
+    // rivet: verifies REQ-ZW-056
+    #[test]
+    fn refusal_lines_are_rate_limited_and_the_rest_counted() {
+        let out = Shared::default();
+        let mut log = AuditLog::with(Box::new(out.clone()), 100, 2, quick(200));
+        for i in 0..5 {
+            assert!(log.record(format!("refused {i}"), false));
+        }
+        assert!(log.record("allowed".into(), true));
+        assert!(
+            eventually(|| out.text().contains("\"refusals\":3")),
+            "{}",
+            out.text()
+        );
+        let text = out.text();
+        assert_eq!(text.matches("refused ").count(), 2, "{text}");
+        assert!(
+            text.contains("allowed"),
+            "kept lines are never rate limited: {text}"
+        );
     }
 }

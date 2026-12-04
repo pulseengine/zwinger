@@ -489,7 +489,7 @@ fn proxy(args: &[String]) -> ExitCode {
         zwinger::proxy::PORT,
         allow.join(", ")
     );
-    match zwinger::proxy::listen(addr, policy, zwinger::proxy::SharedLog::new(sink)) {
+    match zwinger::proxy::listen(addr, policy, zwinger::proxy::AuditLog::start(sink)) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => refuse(&e),
     }
