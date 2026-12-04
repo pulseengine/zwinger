@@ -64,15 +64,14 @@ pub struct Opened {
 /// file parsed even if the path is swapped meanwhile.
 pub fn open_profile(path: &Path) -> Result<Opened, String> {
     use sha2::{Digest, Sha256};
-    use std::io::Read;
     use std::os::unix::fs::MetadataExt;
     let mut f = std::fs::File::open(path)
         .map_err(|e| crate::profile::ProfileError::Read(path.into(), e).to_string())?;
     let meta = f
         .metadata()
         .map_err(|e| format!("profile {}: {e}; refusing", path.display()))?;
-    let mut bytes = Vec::new();
-    f.read_to_end(&mut bytes)
+    // At most one byte over the limit, so a huge file is refused unread (REQ-ZW-057).
+    let bytes = crate::profile::read_bounded(&mut f)
         .map_err(|e| crate::profile::ProfileError::Read(path.into(), e).to_string())?;
     let text = String::from_utf8(bytes.clone())
         .map_err(|_| format!("profile {} is not UTF-8; refusing", path.display()))?;

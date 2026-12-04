@@ -52,8 +52,9 @@ fn check_refuses_a_missing_profile() {
 // rivet: verifies REQ-ZW-001
 #[test]
 fn run_never_starts_unconfined() {
-    // A valid profile no backend can enforce (no backend filters by host name), a harmless
-    // command: refused on every platform, with or without a backend (REQ-ZW-001).
+    // A valid profile none of these runs can enforce, a harmless command: refused on every
+    // platform, with or without a backend (REQ-ZW-001). macOS refuses host names; Linux enforces
+    // them only with events on, for the proxy's audit log, and these runs turn events off.
     let marker = std::env::temp_dir().join(format!("zwinger-ran-{}", std::process::id()));
     let p = profile("name: \"s\"\nnetwork:\n  allow: [\"example.org\"]\n");
     let o = zwinger(&[
@@ -285,4 +286,42 @@ fn init_writes_a_preset_once_and_refuses_bad_input() {
         Some(78)
     );
     assert_eq!(zwinger(&["init", "--bogus"]).status.code(), Some(2));
+}
+
+/// The measured cases behind REQ-ZW-057: flow sequences 20,000 deep made the release build of
+/// `zwinger check` abort with a stack overflow (exit 134) before it refused anything.
+// rivet: verifies REQ-ZW-057
+#[test]
+fn a_profile_too_deep_or_too_large_is_refused_before_parsing() {
+    let deep = format!(
+        "name: s\nread: {}{}\n",
+        "[".repeat(20_000),
+        "]".repeat(20_000)
+    );
+    let big = format!(
+        "name: s\n#{}\n",
+        "x".repeat(zwinger::profile::MAX_PROFILE_BYTES)
+    );
+    for (what, text, says) in [
+        ("20,000 nested flow sequences", deep.as_str(), "levels deep"),
+        (
+            "a profile over the size limit",
+            big.as_str(),
+            "bytes, over the limit",
+        ),
+    ] {
+        let p = profile(text);
+        for cmd in ["check", "run"] {
+            let marker = std::env::temp_dir().join(format!("zwinger-deep-{}", std::process::id()));
+            let mut args = vec![cmd, p.0.to_str().unwrap()];
+            if cmd == "run" {
+                args.extend(["--", "touch", marker.to_str().unwrap()]);
+            }
+            let o = zwinger(&args);
+            let err = String::from_utf8_lossy(&o.stderr);
+            assert_eq!(o.status.code(), Some(78), "{what}, {cmd}: {err}");
+            assert!(err.contains(says), "{what}, {cmd}: {err}");
+            assert!(!marker.exists(), "{what}: the command ran");
+        }
+    }
 }

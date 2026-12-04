@@ -198,13 +198,91 @@ fn home_dir() -> Result<PathBuf, String> {
     Err("~: no home directory lookup on this platform".into())
 }
 
+/// The largest profile accepted, in bytes (REQ-ZW-057). The presets are under 4 KiB.
+pub const MAX_PROFILE_BYTES: usize = 256 * 1024;
+/// The deepest nesting accepted (REQ-ZW-057), as `nesting_bound` counts it. A profile nests
+/// three levels; a parser that recurses per level overflowed its stack near 10,000.
+pub const MAX_PROFILE_DEPTH: usize = 64;
+
+/// An upper bound on how deep `text` nests, computed without parsing it, so a recursive parser
+/// never sees text deep enough to overflow its stack (REQ-ZW-057). Block nesting needs one more
+/// column of indentation per level, or one more `- `, `? ` or `: ` on the same line, so a line
+/// adds its indentation plus those indicators. Flow brackets outside quotes and comments add
+/// their open depth, carried across lines. The bound may exceed the real depth (brackets in a
+/// block scalar count too), never fall short of it.
+pub fn nesting_bound(text: &str) -> usize {
+    let (mut flow, mut deepest) = (0usize, 0usize);
+    for line in text.lines() {
+        let body = line.trim_start_matches(' ');
+        let mut block = line.len() - body.len();
+        let mut rest = body;
+        while let Some(r) = ["- ", "? ", ": "].iter().find_map(|i| rest.strip_prefix(i)) {
+            block += 1;
+            rest = r.trim_start_matches(' ');
+        }
+        let (mut quote, mut prev) = (None, ' ');
+        let mut line_max = flow;
+        for c in body.chars() {
+            match (quote, c) {
+                (Some(q), c) if c == q => quote = None,
+                (None, '\'' | '"') => quote = Some(c),
+                (None, '#') if prev == ' ' || prev == '\t' => break,
+                (None, '[' | '{') => {
+                    flow += 1;
+                    line_max = line_max.max(flow);
+                }
+                (None, ']' | '}') => flow = flow.saturating_sub(1),
+                _ => {}
+            }
+            prev = c;
+        }
+        deepest = deepest.max(block + line_max);
+    }
+    deepest
+}
+
+/// Refuse a profile text over `MAX_PROFILE_BYTES` or deeper than `MAX_PROFILE_DEPTH`.
+pub fn within_bounds(text: &str) -> Result<(), String> {
+    if text.len() > MAX_PROFILE_BYTES {
+        return Err(format!(
+            "the profile is {} bytes, over the limit of {MAX_PROFILE_BYTES}; refusing before \
+             parsing it",
+            text.len()
+        ));
+    }
+    let depth = nesting_bound(text);
+    if depth > MAX_PROFILE_DEPTH {
+        return Err(format!(
+            "the profile nests {depth} levels deep, over the limit of {MAX_PROFILE_DEPTH}; \
+             refusing before parsing it"
+        ));
+    }
+    Ok(())
+}
+
+/// Read at most `MAX_PROFILE_BYTES + 1` bytes from `r`, so a larger file is refused without
+/// being read into memory whole.
+pub fn read_bounded(r: impl std::io::Read) -> std::io::Result<Vec<u8>> {
+    use std::io::Read;
+    let mut bytes = Vec::new();
+    r.take(MAX_PROFILE_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)?;
+    Ok(bytes)
+}
+
 impl Profile {
     pub fn load(path: &Path) -> Result<Self, ProfileError> {
-        let text = std::fs::read_to_string(path).map_err(|e| ProfileError::Read(path.into(), e))?;
+        let read = |e| ProfileError::Read(path.into(), e);
+        let bytes = read_bounded(std::fs::File::open(path).map_err(read)?).map_err(read)?;
+        let text = String::from_utf8(bytes).map_err(|_| {
+            ProfileError::Invalid(path.into(), "the profile is not UTF-8; refusing".into())
+        })?;
         Self::parse(path, &text)
     }
 
     pub fn parse(path: &Path, text: &str) -> Result<Self, ProfileError> {
+        // REQ-ZW-057: before the parser recurses over anything.
+        within_bounds(text).map_err(|e| ProfileError::Invalid(path.into(), e))?;
         let mut p: Profile = rivet_yaml::from_str(text)
             .map_err(|e| ProfileError::Parse(path.into(), e.to_string()))?;
         // Normal form at the boundary: every later comparison (`within`) relies on it.
@@ -742,6 +820,70 @@ network:
         assert!(
             e.contains("write_if_present: /s/x lies inside deny_read /s"),
             "{e}"
+        );
+    }
+
+    // rivet: verifies REQ-ZW-057
+    #[test]
+    fn the_nesting_bound_never_falls_short_of_the_depth() {
+        let n = nesting_bound;
+        assert_eq!(n(""), 0);
+        assert_eq!(n("name: x\n"), 0);
+        assert_eq!(n("a: [b, c]\n"), 1);
+        assert_eq!(n("a: [[b], {c: [d]}]\n"), 3);
+        // Brackets in quotes and comments do not nest.
+        assert_eq!(n("a: \"[[[[\"\nb: '{{' # [[[[\n"), 0);
+        // After a quote closes, brackets count again.
+        assert_eq!(n("a: \"x\" [y]\n"), 1);
+        assert_eq!(n("a: '[' [[y]]\n"), 2);
+        // A # inside a word is not a comment.
+        assert_eq!(n("a: x#[\n"), 1);
+        // Block nesting: one column, or one compact indicator, per level.
+        assert_eq!(n("a:\n  b:\n    - c\n"), 5);
+        assert_eq!(n("- - - - x\n"), 4);
+        assert_eq!(n("? ? x\n"), 2);
+        // Flow depth carries across lines.
+        assert_eq!(n("a: [\n  [\n    [x]\n  ]\n]\n"), 7);
+        // The presets stay far below the limit.
+        for name in crate::presets::names() {
+            let text = crate::presets::get(name).unwrap();
+            assert!(n(text) < MAX_PROFILE_DEPTH / 4, "{name}: {}", n(text));
+        }
+    }
+
+    // rivet: verifies REQ-ZW-057
+    #[test]
+    fn a_profile_at_the_limits_parses_and_one_past_them_is_refused() {
+        let nested = |d: usize| format!("name: s\nread: {}{}\n", "[".repeat(d), "]".repeat(d));
+        // At the depth limit the text reaches the parser (which refuses it as a profile for its
+        // shape, not its depth); one past it never does.
+        let at = parse(&nested(MAX_PROFILE_DEPTH)).unwrap_err().to_string();
+        assert!(!at.contains("levels deep"), "{at}");
+        let past = parse(&nested(MAX_PROFILE_DEPTH + 1))
+            .unwrap_err()
+            .to_string();
+        assert!(past.contains("nests 65 levels deep"), "{past}");
+        let indented = format!("name: s\n{}x: 1\n", " ".repeat(MAX_PROFILE_DEPTH + 1));
+        assert!(
+            parse(&indented)
+                .unwrap_err()
+                .to_string()
+                .contains("levels deep"),
+            "deep indentation counts"
+        );
+        // Size: exactly the limit is read and parsed, one byte more is refused.
+        let pad = |len: usize| {
+            let head = "name: s\n#";
+            format!("{head}{}", "x".repeat(len - head.len()))
+        };
+        assert!(parse(&pad(MAX_PROFILE_BYTES)).is_ok());
+        let over = parse(&pad(MAX_PROFILE_BYTES + 1)).unwrap_err().to_string();
+        assert!(over.contains("bytes, over the limit"), "{over}");
+        // read_bounded stops one byte past the limit.
+        let huge = vec![b'#'; MAX_PROFILE_BYTES * 4];
+        assert_eq!(
+            read_bounded(&huge[..]).unwrap().len(),
+            MAX_PROFILE_BYTES + 1
         );
     }
 }
