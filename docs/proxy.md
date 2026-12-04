@@ -35,7 +35,7 @@ What one client can cost the proxy is bounded, and every bound fails closed (REQ
 
 - At most 64 connections at once. One more is answered 503 and closed.
 - 10 s from accept to a decision, over the request and the ClientHello together, so a client cannot hold a connection by sending one byte at a time.
-- An open tunnel with no bytes in either direction for 5 minutes is closed.
+- An open tunnel with no bytes in either direction for 5 minutes is closed, and so is one whose writes to either side have made no progress for 5 minutes, such as a client that sends but never reads.
 - 5 s for a name to resolve. The system resolver cannot be cancelled, so a lookup past its deadline keeps running; while 16 are running, names are refused.
 - About 64 KiB of buffers and a 256 KiB stack per connection.
 - When `accept` fails, for example because the proxy is out of descriptors, it waits 100 ms instead of spinning.
@@ -50,7 +50,7 @@ Every decision is one JSON line, appended to `--log FILE` or written to stderr:
 {"schema":"zwinger.proxy.v1","time":1764820002,"verdict":"unlogged","refusals":412}
 ```
 
-Lines go to one writer thread through a queue of 1024, so a slow log never stalls a decision. An allowed tunnel opens only once its line is queued; when the queue is full, the tunnel is closed instead. Refusals are written at most 50 per second; the rest, and refusals that found the queue full, are counted in one `unlogged` line per second, so a session that floods refusals cannot fill the disk at its own pace.
+Lines go to one writer thread through a queue of 1024, so a slow log never stalls a decision. An allowed tunnel opens only once the writer has written and flushed its line and confirmed it within 2 s; when the queue is full, the write fails or the confirmation is late, the tunnel is closed instead. Refusals are written at most 50 per second; the rest, and refusals that found the queue full, are counted in one `unlogged` line per second, so a session that floods refusals cannot fill the disk at its own pace.
 
 ## What it does not do
 
@@ -59,4 +59,4 @@ Lines go to one writer thread through a queue of 1024, so a slow log never stall
 - It checks the first ClientHello only. After a HelloRetryRequest, TLS 1.3 requires the second ClientHello to carry the same server name, but the proxy relies on the server to enforce that rather than checking it.
 - It does not stop a session that connects to the network directly. That is the profile's `network` section on macOS, and the namespace of #14 on Linux.
 - It does not cap bandwidth. All sessions that share one proxy share its 64 connections, and a session can hold all of them, so run one proxy per session where sessions must not starve each other.
-- An allowed record is queued, not yet written, when the tunnel opens: if the proxy process dies first, the line is lost.
+- An allowed line is flushed to the file before its tunnel opens, but not synced to disk: a host crash can still lose it.
