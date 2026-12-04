@@ -1340,6 +1340,11 @@ fn protect_unavailable(sc: &Scene, test: &str) -> bool {
     }
     let err = String::from_utf8_lossy(&o.stderr);
     assert!(err.contains("user and mount namespace"), "{err}");
+    // A runner set up for it (ZWINGER_REQUIRE_USERNS=1) must run the checks, never skip them.
+    assert!(
+        std::env::var("ZWINGER_REQUIRE_USERNS").map_or(true, |v| v != "1"),
+        "ZWINGER_REQUIRE_USERNS=1, but this host refuses the namespace: {err}"
+    );
     skipped(
         test,
         "this host forbids unprivileged user namespaces, so protect: is refused (exit 78)",
