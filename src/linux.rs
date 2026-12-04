@@ -160,6 +160,16 @@ impl Yama {
 }
 
 impl Enforcement {
+    /// The socket families other than AF_UNIX the seccomp program allows: AF_INET and AF_INET6
+    /// under `network.allow`, every family under mode `unfiltered`, none otherwise.
+    pub fn inet(&self) -> Inet {
+        if self.egress_port.is_some() {
+            Inet::Ip
+        } else {
+            Inet::from(self.inet_sockets)
+        }
+    }
+
     /// What this profile leaves unconfined on this kernel, for the startup line.
     pub fn not_enforced(&self) -> Vec<&'static str> {
         let mut gaps = Vec::new();
@@ -765,6 +775,27 @@ pub const RET_ERRNO: u32 = 0x0005_0000;
 pub const EPERM: u32 = 1;
 pub const EACCES: u32 = 13;
 pub const AF_UNIX: u32 = 1;
+pub const AF_INET: u32 = 2;
+pub const AF_INET6: u32 = 10;
+
+/// Which socket families other than `AF_UNIX` the seccomp program lets `socket(2)` create.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Inet {
+    /// None: every family but `AF_UNIX` fails with EACCES (`network.mode = none`).
+    Refused,
+    /// `AF_INET` and `AF_INET6` only: a session under `network.allow`, whose namespace has only
+    /// loopback, and the proxy that serves it. `AF_VSOCK`, `AF_PACKET`, `AF_NETLINK` and every
+    /// other family still fail, since some (vsock) are not confined by a network namespace.
+    Ip,
+    /// Every family (`network.mode = unfiltered`).
+    Any,
+}
+
+impl From<bool> for Inet {
+    fn from(any: bool) -> Inet {
+        if any { Inet::Any } else { Inet::Refused }
+    }
+}
 /// Terminal ioctls that act on a terminal on another process's behalf: TIOCSTI pushes bytes
 /// into the input queue (which an unconfined parent shell then reads), TIOCLINUX can paste the
 /// console selection. Refused because the session inherits the caller's terminal on fds 0-2,
@@ -859,9 +890,9 @@ pub fn native_arch() -> Option<Arch> {
     }
 }
 
-/// Upper bound on the program length (x86_64 with AF_UNIX allowed, the network refused and
+/// Upper bound on the program length (x86_64 with AF_UNIX, AF_INET and AF_INET6 allowed and
 /// signals limited to the process itself).
-pub const MAX_PROGRAM: usize = 41;
+pub const MAX_PROGRAM: usize = 45;
 
 /// A seccomp program in a fixed array, so building it allocates nothing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -907,7 +938,8 @@ const fn ret(k: u32) -> Insn {
 
 /// The seccomp program: kill a foreign architecture, refuse x32, io_uring, the kernel keyring
 /// syscalls and the terminal ioctls TIOCSTI and TIOCLINUX with EPERM. `socket(2)` with family `AF_UNIX` is allowed when
-/// `unix_sockets` holds, any other family when `inet_sockets` holds; the rest fail with EACCES.
+/// `unix_sockets` holds; other families as `inet` says (none, `AF_INET` and `AF_INET6`, or
+/// all); the rest fail with EACCES.
 ///
 /// Layout, block by block (jumps only go forward, so every target is computed from it):
 ///
@@ -917,7 +949,8 @@ const fn ret(k: u32) -> Insn {
 ///         jeq keyrings x3 -> deny; [jeq signals x5 -> sig; jeq pidfd_send_signal -> deny;
 ///         jeq fcntl -> fcntl]
 /// allow   ret ALLOW
-/// sock    one ret (both or neither family allowed), or ld arg0; jeq AF_UNIX +1; ret; ret
+/// sock    one ret (every family, or none), or ld arg0; then jeq FAMILY +0/+1; ret, for
+///         AF_UNIX alone, or for AF_UNIX, AF_INET and AF_INET6 (`Inet::Ip`); ret default
 /// ioctl   ld arg1; jeq TIOCSTI -> deny; jeq TIOCLINUX -> deny;
 ///         [jeq FIOSETOWN -> deny; jeq SIOCSPGRP -> deny; jeq TIOCSIG -> deny]; ret ALLOW
 /// [sig    ld arg0; jeq SELF +0 / -> deny; ret ALLOW]
@@ -933,7 +966,7 @@ const fn ret(k: u32) -> Insn {
 pub fn seccomp_program(
     arch: Arch,
     unix_sockets: bool,
-    inet_sockets: bool,
+    inet: Inet,
     self_pid: Option<u32>,
 ) -> Program {
     let own = self_pid.is_some();
@@ -946,7 +979,21 @@ pub fn seccomp_program(
     let first_check = 4;
     let allow_at = first_check + n_checks;
     let sock_at = allow_at + 1;
-    let sock_len = if unix_sockets == inet_sockets { 1 } else { 4 };
+    // The verdict for a family no check names, and the checks that differ from it.
+    let eacces = RET_ERRNO | EACCES;
+    let default = if inet == Inet::Any { RET_ALLOW } else { eacces };
+    let unix_ret = if unix_sockets { RET_ALLOW } else { eacces };
+    let sock_checks = [
+        (AF_UNIX, unix_ret),
+        (AF_INET, RET_ALLOW),
+        (AF_INET6, RET_ALLOW),
+    ];
+    let n_sock = if inet == Inet::Ip {
+        3
+    } else {
+        usize::from(unix_ret != default)
+    };
+    let sock_len = if n_sock == 0 { 1 } else { 2 + 2 * n_sock };
     let ioctl_at = sock_at + sock_len;
     let ioctl_len = if own { 7 } else { 4 };
     let sig_at = ioctl_at + ioctl_len;
@@ -991,26 +1038,20 @@ pub fn seccomp_program(
         p.push(jump(BPF_JEQ_K, arch.fcntl, p.len, fcntl_at));
     }
     p.push(ret(RET_ALLOW));
-    match (unix_sockets, inet_sockets) {
-        (true, true) => p.push(ret(RET_ALLOW)),
-        (false, false) => p.push(ret(RET_ERRNO | EACCES)),
-        (unix, _) => {
-            // Exactly one family class is allowed: AF_UNIX falls through to the first `ret`.
-            let (unix_ret, other_ret) = if unix {
-                (RET_ALLOW, RET_ERRNO | EACCES)
-            } else {
-                (RET_ERRNO | EACCES, RET_ALLOW)
-            };
-            p.push(ld(OFF_ARG0));
+    if n_sock == 0 {
+        p.push(ret(default));
+    } else {
+        p.push(ld(OFF_ARG0));
+        for (family, verdict) in sock_checks.iter().take(n_sock) {
             p.push(Insn {
                 code: BPF_JEQ_K,
                 jt: 0,
                 jf: 1,
-                k: AF_UNIX,
+                k: *family,
             });
-            p.push(ret(unix_ret));
-            p.push(ret(other_ret));
+            p.push(ret(*verdict));
         }
+        p.push(ret(default));
     }
     p.push(ld(OFF_ARG1));
     p.push(jump(BPF_JEQ_K, TIOCSTI, p.len, deny_at));
@@ -1083,8 +1124,8 @@ pub(crate) fn bpf_run(prog: &[Insn], arch: u32, nr: u32, arg0: u32, arg1: u32) -
 /// - io_uring_setup, io_uring_enter and io_uring_register fail with EPERM;
 /// - add_key, request_key and keyctl fail with EPERM;
 /// - ioctl with request TIOCSTI or TIOCLINUX (low 32 bits) fails with EPERM, any fd;
-/// - socket(AF_UNIX, ..) is allowed iff `unix_sockets`, any other family iff `inet_sockets`,
-///   otherwise it fails with EACCES;
+/// - socket(AF_UNIX, ..) is allowed iff `unix_sockets`; AF_INET and AF_INET6 iff `inet` is
+///   not `Refused`; any other family iff `inet` is `Any`; otherwise it fails with EACCES;
 /// - with `self_pid`: kill, tkill, tgkill, rt_sigqueueinfo and rt_tgsigqueueinfo are allowed
 ///   iff their first argument (low 32 bits) is `self_pid`, else EPERM; pidfd_send_signal fails
 ///   with EPERM; fcntl with F_SETOWN, F_SETSIG or F_SETOWN_EX and ioctl with FIOSETOWN,
@@ -1095,7 +1136,7 @@ pub(crate) fn bpf_run(prog: &[Insn], arch: u32, nr: u32, arg0: u32, arg1: u32) -
 pub(crate) fn seccomp_spec(
     arch: Arch,
     unix_sockets: bool,
-    inet_sockets: bool,
+    inet: Inet,
     self_pid: Option<u32>,
     audit_arch: u32,
     nr: u32,
@@ -1136,10 +1177,10 @@ pub(crate) fn seccomp_spec(
         return RET_ERRNO | EPERM;
     }
     if nr == arch.socket {
-        let allowed = if arg0 == AF_UNIX {
-            unix_sockets
-        } else {
-            inet_sockets
+        let allowed = match arg0 {
+            AF_UNIX => unix_sockets,
+            AF_INET | AF_INET6 => inet != Inet::Refused,
+            _ => inet == Inet::Any,
         };
         return if allowed {
             RET_ALLOW
@@ -1191,8 +1232,8 @@ pub fn preflight(profile: &Profile) -> Result<(Enforcement, Plan), String> {
                 enf.abi
             ));
         }
-        // AF_INET for the proxy's loopback port; the namespace has no other route.
-        enf.inet_sockets = true;
+        // AF_INET and AF_INET6 only (Inet::Ip), for the proxy's loopback port; the namespace has
+        // no other route.
         enf.egress_port = Some(SESSION_PROXY_PORT);
     }
     if !plan.protect.is_empty() || !plan.egress.is_empty() {
@@ -1379,7 +1420,7 @@ pub fn confine(
     // signals: self (REQ-ZW-049): this PID is the command's after exec.
     let self_pid = (profile.signals == crate::profile::Signals::OwnProcess).then(std::process::id);
     let mut filter: Vec<libc::sock_filter> =
-        seccomp_program(arch, enf.unix_sockets, enf.inet_sockets, self_pid)
+        seccomp_program(arch, enf.unix_sockets, enf.inet(), self_pid)
             .as_slice()
             .iter()
             .map(|i| libc::sock_filter {
@@ -1505,12 +1546,20 @@ pub const PROXY_READ: [&str; 6] = [
 /// truncated.
 pub const PROXY_CONNECT: [u16; 2] = [crate::proxy::PORT, 53];
 
+/// Directories whose UNIX sockets the proxy may connect to, for name lookup: systemd-resolved's
+/// and nscd's. Used from Landlock ABI 9, where pathname connections can be confined; below it
+/// the proxy's seccomp filter refuses `AF_UNIX`, and lookup falls back to DNS over UDP and TCP.
+pub const PROXY_RESOLVER_SOCKETS: [&str; 3] =
+    ["/run/systemd/resolve", "/run/nscd", "/var/run/nscd"];
+
 /// Confine the supervisor before it serves the proxy, which reads bytes the session controls.
 /// Landlock: read-only `PROXY_READ` without the right to execute, no write anywhere (the audit
-/// log is already open), TCP connect to `PROXY_CONNECT` only, no bind, and signals scoped to
-/// itself (ABI 6). seccomp: the session's filter with every socket family allowed. The core
-/// limit is 0. A parsing bug in the proxy then gets a process that can read system files and
-/// connect to port 443, not one that runs as the user unconfined.
+/// log is already open), TCP connect to `PROXY_CONNECT` only and no bind; from ABI 6 signals and
+/// abstract UNIX sockets scoped to itself; from ABI 9 UNIX connections only to
+/// `PROXY_RESOLVER_SOCKETS`; from ABI 10 UDP only to port 53. seccomp: the session's filter with
+/// `AF_INET` and `AF_INET6`, and `AF_UNIX` from ABI 9. The core limit is 0. A parsing bug in the
+/// proxy then gets a process that can read system files and reach ports 443 and 53, not one
+/// that runs as the user unconfined. Below ABI 10 its UDP is not limited by port.
 #[cfg(target_os = "linux")]
 pub fn confine_proxy() -> Result<(), String> {
     use landlock::BitFlags;
@@ -1527,20 +1576,20 @@ pub fn confine_proxy() -> Result<(), String> {
     let abi = ABI::from(raw.min(MAX_KNOWN_ABI));
     let err = |e: landlock::RulesetError| format!("proxy: Landlock: {e}; refusing");
     let arch = native_arch().ok_or("proxy: no seccomp syscall table for this architecture")?;
-    // ResolveUnix stays unhandled: name lookup may connect to nscd or systemd-resolved over
-    // a UNIX socket.
-    let mut fs_all = AccessFs::from_all(abi);
-    fs_all.remove(AccessFs::ResolveUnix);
+    // From ABI 9 every access is handled, ResolveUnix included; below it seccomp refuses AF_UNIX.
+    let fs_all = AccessFs::from_all(abi);
     let mut read = AccessFs::from_read(abi);
     read.remove(AccessFs::Execute);
     let mut ruleset = Ruleset::default()
         .set_compatibility(CompatLevel::HardRequirement)
         .handle_access(fs_all)
         .map_err(err)?
-        .handle_access(AccessNet::BindTcp | AccessNet::ConnectTcp)
+        .handle_access(AccessNet::from_all(abi))
         .map_err(err)?;
     if raw >= 6 {
-        ruleset = ruleset.scope(BitFlags::from(Scope::Signal)).map_err(err)?;
+        ruleset = ruleset
+            .scope(Scope::Signal | Scope::AbstractUnixSocket)
+            .map_err(err)?;
     }
     let mut created = ruleset.create().map_err(err)?;
     for tree in PROXY_READ {
@@ -1560,6 +1609,25 @@ pub fn confine_proxy() -> Result<(), String> {
             .add_rule(NetPort::new(port, AccessNet::ConnectTcp))
             .map_err(err)?;
     }
+    if raw >= 10 {
+        // DNS over UDP to port 53, and the implicit bind to an ephemeral port that sending from
+        // an unbound socket makes.
+        created = created
+            .add_rule(NetPort::new(53, AccessNet::ConnectSendUdp))
+            .map_err(err)?
+            .add_rule(NetPort::new(0, AccessNet::BindUdp))
+            .map_err(err)?;
+    }
+    if raw >= UNIX_SOCKET_ABI {
+        for dir in PROXY_RESOLVER_SOCKETS {
+            let Ok(f) = std::fs::File::open(dir) else {
+                continue;
+            };
+            created = created
+                .add_rule(PathBeneath::new(f, BitFlags::from(AccessFs::ResolveUnix)))
+                .map_err(err)?;
+        }
+    }
     let status = created.restrict_self().map_err(err)?;
     if status.ruleset != RulesetStatus::FullyEnforced || !status.no_new_privs {
         return Err(format!(
@@ -1567,16 +1635,19 @@ pub fn confine_proxy() -> Result<(), String> {
         ));
     }
     sys::core_limit_zero().map_err(|e| format!("proxy: setrlimit(RLIMIT_CORE): {e}; refusing"))?;
-    let mut filter: Vec<libc::sock_filter> = seccomp_program(arch, true, true, None)
-        .as_slice()
-        .iter()
-        .map(|i| libc::sock_filter {
-            code: i.code,
-            jt: i.jt,
-            jf: i.jf,
-            k: i.k,
-        })
-        .collect();
+    // AF_INET and AF_INET6 for the upstreams and DNS; AF_UNIX only where Landlock confines its
+    // connections (ABI 9), to the resolver sockets above.
+    let mut filter: Vec<libc::sock_filter> =
+        seccomp_program(arch, raw >= UNIX_SOCKET_ABI, Inet::Ip, None)
+            .as_slice()
+            .iter()
+            .map(|i| libc::sock_filter {
+                code: i.code,
+                jt: i.jt,
+                jf: i.jf,
+                k: i.k,
+            })
+            .collect();
     sys::set_seccomp_filter(&mut filter).map_err(|e| format!("proxy: seccomp: {e}; refusing"))?;
     Ok(())
 }
@@ -2912,8 +2983,8 @@ mod tests {
             );
         }
         let mut e = enforcement(4, &p.network).unwrap();
-        e.inet_sockets = true;
         e.egress_port = Some(SESSION_PROXY_PORT);
+        assert_eq!(e.inet(), Inet::Ip);
         assert!(
             e.summary("agent", &plan).contains(&format!(
                 "network: 1 host(s) through the proxy on 127.0.0.1:{SESSION_PROXY_PORT}, in a \
@@ -3043,8 +3114,6 @@ mod tests {
 
     use super::bpf_run as run;
 
-    const AF_INET: u32 = 2;
-    const AF_INET6: u32 = 10;
     const AF_NETLINK: u32 = 16;
     const AF_PACKET: u32 = 17;
 
@@ -3057,11 +3126,20 @@ mod tests {
     }
 
     fn every_case_signals(arch: Arch, self_pid: Option<u32>) {
-        for (unix, inet) in [(false, false), (true, false), (false, true), (true, true)] {
+        for (unix, inet) in [false, true]
+            .into_iter()
+            .flat_map(|u| [Inet::Refused, Inet::Ip, Inet::Any].map(|i| (u, i)))
+        {
             let program = seccomp_program(arch, unix, inet, self_pid);
             let prog = program.as_slice();
             let r = |nr, a0| run(prog, arch.audit_arch, nr, a0, 0);
-            let inet_expect = if inet { RET_ALLOW } else { RET_ERRNO | EACCES };
+            let verdict = |allowed: bool| {
+                if allowed {
+                    RET_ALLOW
+                } else {
+                    RET_ERRNO | EACCES
+                }
+            };
             // The program agrees with the independent spec on a grid of interesting inputs (the Kani
             // proof extends this to every input).
             let audits = [arch.audit_arch, arch.audit_arch ^ 1, 0x4000_0003];
@@ -3113,11 +3191,19 @@ mod tests {
                     );
                 }
             }
-            for fam in [AF_INET, AF_INET6, AF_NETLINK, AF_PACKET, 0, 0xffff_ffff] {
+            for fam in [AF_INET, AF_INET6] {
                 assert_eq!(
                     r(arch.socket, fam),
-                    inet_expect,
-                    "family {fam}, inet {inet}"
+                    verdict(inet != Inet::Refused),
+                    "family {fam}, inet {inet:?}"
+                );
+            }
+            // AF_VSOCK (40) is not confined by a network namespace: only Any allows it.
+            for fam in [AF_NETLINK, AF_PACKET, 40, 0, 0xffff_ffff] {
+                assert_eq!(
+                    r(arch.socket, fam),
+                    verdict(inet == Inet::Any),
+                    "family {fam}, inet {inet:?}"
                 );
             }
             let unix_expect = if unix { RET_ALLOW } else { RET_ERRNO | EACCES };
@@ -3288,14 +3374,14 @@ mod tests {
 mod proofs {
     use super::*;
 
-    // Unwind bound 48: the longest program (x86_64, AF_UNIX allowed, network refused, signals
-    // limited to the process itself) is 41 instructions and the builder walks at most 47 ops.
+    // Unwind bound 48: the longest program (x86_64, AF_UNIX, AF_INET and AF_INET6 allowed,
+    // signals limited to the process itself) is 45 instructions and the builder walks at most 47 ops.
     // Kani fails if a loop needs more.
 
     /// Structure (every instruction in the emitted subset, every jump inside the program, a `ret`
     /// last), then the spec for every (audit_arch, nr, arg0, arg1). One harness per architecture
     /// and socket mode, so each program is concrete and only the syscall is symbolic.
-    fn meets_spec(arch: Arch, unix: bool, inet: bool, self_pid: Option<u32>) {
+    fn meets_spec(arch: Arch, unix: bool, inet: Inet, self_pid: Option<u32>) {
         let program = seccomp_program(arch, unix, inet, self_pid);
         let prog = program.as_slice();
         assert!(!prog.is_empty() && prog.len() <= MAX_PROGRAM);
@@ -3324,7 +3410,7 @@ mod proofs {
         kani::cover!(got == RET_ALLOW, "allow");
         kani::cover!(got == RET_ERRNO | EPERM, "eperm");
         kani::cover!(got == RET_KILL_PROCESS, "kill");
-        if !(unix && inet) {
+        if !(unix && inet == Inet::Any) {
             kani::cover!(got == RET_ERRNO | EACCES, "eacces");
         }
     }
@@ -3342,45 +3428,70 @@ mod proofs {
         };
     }
 
-    meets_spec_harness!(seccomp_x86_64_no_unix_no_inet, X86_64, false, false);
-    meets_spec_harness!(seccomp_x86_64_unix_no_inet, X86_64, true, false);
-    meets_spec_harness!(seccomp_x86_64_no_unix_inet, X86_64, false, true);
-    meets_spec_harness!(seccomp_x86_64_unix_inet, X86_64, true, true);
-    meets_spec_harness!(seccomp_aarch64_no_unix_no_inet, AARCH64, false, false);
-    meets_spec_harness!(seccomp_aarch64_unix_no_inet, AARCH64, true, false);
-    meets_spec_harness!(seccomp_aarch64_no_unix_inet, AARCH64, false, true);
-    meets_spec_harness!(seccomp_aarch64_unix_inet, AARCH64, true, true);
-    meets_spec_harness!(seccomp_riscv64_no_unix_no_inet, RISCV64, false, false);
-    meets_spec_harness!(seccomp_riscv64_unix_no_inet, RISCV64, true, false);
-    meets_spec_harness!(seccomp_riscv64_no_unix_inet, RISCV64, false, true);
-    meets_spec_harness!(seccomp_riscv64_unix_inet, RISCV64, true, true);
+    meets_spec_harness!(seccomp_x86_64_no_unix_no_inet, X86_64, false, Inet::Refused);
+    meets_spec_harness!(seccomp_x86_64_unix_no_inet, X86_64, true, Inet::Refused);
+    meets_spec_harness!(seccomp_x86_64_no_unix_inet, X86_64, false, Inet::Any);
+    meets_spec_harness!(seccomp_x86_64_unix_inet, X86_64, true, Inet::Any);
+    meets_spec_harness!(
+        seccomp_aarch64_no_unix_no_inet,
+        AARCH64,
+        false,
+        Inet::Refused
+    );
+    meets_spec_harness!(seccomp_aarch64_unix_no_inet, AARCH64, true, Inet::Refused);
+    meets_spec_harness!(seccomp_aarch64_no_unix_inet, AARCH64, false, Inet::Any);
+    meets_spec_harness!(seccomp_aarch64_unix_inet, AARCH64, true, Inet::Any);
+    meets_spec_harness!(
+        seccomp_riscv64_no_unix_no_inet,
+        RISCV64,
+        false,
+        Inet::Refused
+    );
+    meets_spec_harness!(seccomp_riscv64_unix_no_inet, RISCV64, true, Inet::Refused);
+    meets_spec_harness!(seccomp_riscv64_no_unix_inet, RISCV64, false, Inet::Any);
+    meets_spec_harness!(seccomp_riscv64_unix_inet, RISCV64, true, Inet::Any);
+    // network.allow: AF_INET and AF_INET6 only, with and without AF_UNIX.
+    meets_spec_harness!(seccomp_x86_64_ip, X86_64, false, Inet::Ip);
+    meets_spec_harness!(seccomp_x86_64_unix_ip, X86_64, true, Inet::Ip);
+    meets_spec_harness!(seccomp_aarch64_ip, AARCH64, false, Inet::Ip);
+    meets_spec_harness!(seccomp_aarch64_unix_ip, AARCH64, true, Inet::Ip);
+    meets_spec_harness!(seccomp_riscv64_ip, RISCV64, false, Inet::Ip);
+    meets_spec_harness!(seccomp_riscv64_unix_ip, RISCV64, true, Inet::Ip);
+    // The longest program: every family check and the signal rules.
+    meets_spec_harness!(
+        seccomp_x86_64_unix_ip_self_signals,
+        X86_64,
+        true,
+        Inet::Ip,
+        Some(kani::any())
+    );
     // signals: self (REQ-ZW-049), for every PID: the PID is symbolic too.
     meets_spec_harness!(
         seccomp_x86_64_self_signals,
         X86_64,
         false,
-        false,
+        Inet::Refused,
         Some(kani::any())
     );
     meets_spec_harness!(
         seccomp_x86_64_unix_self_signals,
         X86_64,
         true,
-        false,
+        Inet::Refused,
         Some(kani::any())
     );
     meets_spec_harness!(
         seccomp_aarch64_self_signals,
         AARCH64,
         false,
-        false,
+        Inet::Refused,
         Some(kani::any())
     );
     meets_spec_harness!(
         seccomp_riscv64_self_signals,
         RISCV64,
         false,
-        false,
+        Inet::Refused,
         Some(kani::any())
     );
 
@@ -3389,10 +3500,10 @@ mod proofs {
     /// asserts the spec; Kani must find the counterexample (`should_panic`). If the spec or the
     /// interpreter stopped looking, a control would pass and the proof job would fail.
     fn planted(mutate: fn(&mut [Insn])) {
-        planted_in(false, false, None, mutate)
+        planted_in(false, Inet::Refused, None, mutate)
     }
 
-    fn planted_in(unix: bool, inet: bool, self_pid: Option<u32>, mutate: fn(&mut [Insn])) {
+    fn planted_in(unix: bool, inet: Inet, self_pid: Option<u32>, mutate: fn(&mut [Insn])) {
         let mut program = seccomp_program(X86_64, unix, inet, self_pid);
         mutate(program.as_mut_slice());
         let prog = program.as_slice();
@@ -3488,12 +3599,14 @@ mod proofs {
     #[kani::should_panic]
     fn planted_af_unix_check_tests_af_inet() {
         // The mode where only AF_UNIX is allowed: the family test is the whole decision.
-        planted_in(true, false, None, |p| set_jeq(p, BPF_JEQ_K, AF_UNIX, 2));
+        planted_in(true, Inet::Refused, None, |p| {
+            set_jeq(p, BPF_JEQ_K, AF_UNIX, 2)
+        });
     }
 
     /// signals: self with PID 4242 on x86_64 (kill is 62, pidfd_send_signal 424).
     fn planted_signals(mutate: fn(&mut [Insn])) {
-        planted_in(false, false, Some(4242), mutate)
+        planted_in(false, Inet::Refused, Some(4242), mutate)
     }
 
     #[kani::proof]
@@ -3555,7 +3668,7 @@ mod proofs {
             allow_loopback_ports: Vec::new(),
         };
         let e = enforcement(abi, &network).expect("abi >= MIN_ABI is accepted");
-        let program = seccomp_program(arch, e.unix_sockets, e.inet_sockets, None);
+        let program = seccomp_program(arch, e.unix_sockets, Inet::from(e.inet_sockets), None);
         let family: u32 = kani::any();
         let got = bpf_run(
             program.as_slice(),
