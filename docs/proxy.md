@@ -17,11 +17,12 @@ A session reaches it through the profile's loopback grant (`network.allow_loopba
 | An IP literal, so the name check cannot be skipped | 403 |
 | A host not in the allow list (exact match, case-insensitive, trailing dot ignored), or a port other than 443 | 403 |
 | A name that resolves to any non-public address, even once among public ones | 403 |
-| An allowed name whose public address does not accept the connection | 502 |
+| After the 200, a first TLS record that is not a ClientHello naming the same host (a different server name, none, a ClientHello split over records, or ECH, whose outer name is the provider's) | connection closed |
+| An allowed name whose public address does not accept the connection | connection closed, logged as "upstream did not accept the connection" |
 
 A non-public address is anything outside global unicast. That means loopback, private, link-local, carrier-grade NAT, documentation and benchmarking ranges, multicast and broadcast. In IPv6 only 2000::/3 counts, minus blocks that carry or stand in for another address: Teredo, 6to4, NAT64 and IPv4-compatible addresses are refused. An IPv4-mapped IPv6 address is judged as the IPv4 address it carries.
 
-The proxy connects to the address it checked; it does not resolve the name a second time, so a name cannot be re-pointed at an internal address between the check and the connection.
+Nothing reaches the upstream before that ClientHello check passes, so an allowed name cannot front for another site served from the same address by naming it in TLS. The proxy connects to the address it checked; it does not resolve the name a second time, so a name cannot be re-pointed at an internal address between the check and the connection.
 
 The proxy listens only on a loopback address. `--listen 0.0.0.0:PORT` is refused, so starting it cannot expose an open proxy to the network.
 
@@ -36,6 +37,6 @@ Every decision is one JSON line, appended to `--log FILE` or written to stderr:
 
 ## What it does not do
 
-- It does not inspect the TLS inside the tunnel. An allowed host is trusted with whatever the session sends it.
+- It reads only the server name in the ClientHello, not the encrypted stream after it. A CDN that routes by the HTTP `Host` header inside TLS can still be used to reach another of its customers; an allowed host on a shared CDN is trusted that far.
 - It does not stop a session that connects to the network directly. That is the profile's `network` section on macOS, and the namespace of #14 on Linux.
 - It does not cap bandwidth or connection counts.

@@ -8,7 +8,9 @@
 //! - a host not named exactly in the allow list, and any port other than 443;
 //! - a name that resolves to any address that is not public (loopback, private, link-local,
 //!   carrier-grade NAT, unique-local and the like), so an allowed name cannot be pointed at
-//!   an internal service (DNS rebinding).
+//!   an internal service (DNS rebinding);
+//! - a tunnel whose TLS ClientHello names a different server, or none, so an allowed name
+//!   cannot front for another site on the same address; nothing leaves before that check.
 //!
 //! Every decision is one JSON line in the audit log. The proxy runs outside the session; its
 //! allow list is what the session may reach, so it is given on the command line or by the
@@ -204,16 +206,13 @@ pub fn serve(
         }
     };
     // One write per line, so lines from concurrent connections never interleave.
-    let _ = log.write_all(
-        format!(
-            "{}\n",
-            audit_line(&host, port, verdict.map(|_| ()).map_err(|(why, _)| why))
-        )
-        .as_bytes(),
-    );
+    let mut audit = |verdict: Result<(), &str>| {
+        let _ = log.write_all(format!("{}\n", audit_line(&host, port, verdict)).as_bytes());
+    };
     let addr = match verdict {
         Ok(a) => a,
-        Err((_, status)) => {
+        Err((why, status)) => {
+            audit(Err(why));
             let _ = write!(
                 client,
                 "HTTP/1.1 {status}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
@@ -221,20 +220,29 @@ pub fn serve(
             return;
         }
     };
-    // Connect to the address that was checked, not to a second resolution of the name.
-    let Ok(mut upstream) = TcpStream::connect_timeout(&addr, Duration::from_secs(10)) else {
-        let _ = write!(
-            client,
-            "HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-        );
-        return;
-    };
     if write!(client, "HTTP/1.1 200 Connection established\r\n\r\n").is_err() {
         return;
     }
-    // Bytes the client sent after the header, already read into the buffer.
+    // Nothing leaves before the TLS ClientHello names the same host as the CONNECT line, so
+    // an allowed name cannot front for another site on the same address.
+    let hello = match read_client_hello(&mut reader, &host) {
+        Ok(record) => record,
+        Err(why) => {
+            audit(Err(why));
+            return;
+        }
+    };
+    // Connect to the address that was checked, not to a second resolution of the name.
+    let Ok(mut upstream) = TcpStream::connect_timeout(&addr, Duration::from_secs(10)) else {
+        audit(Err("upstream did not accept the connection"));
+        return;
+    };
+    audit(Ok(()));
+    // The ClientHello, then any bytes the client sent after it that are already buffered.
     let early = reader.buffer().to_vec();
-    if !early.is_empty() && upstream.write_all(&early).is_err() {
+    if upstream.write_all(&hello).is_err()
+        || (!early.is_empty() && upstream.write_all(&early).is_err())
+    {
         return;
     }
     let _ = client.set_read_timeout(None);
@@ -249,6 +257,113 @@ pub fn serve(
     let _ = std::io::copy(&mut client_read, &mut upstream);
     let _ = upstream.shutdown(std::net::Shutdown::Write);
     let _ = down.join();
+}
+
+/// The largest TLS record body (RFC 8446 5.1: 2^14 bytes of plaintext).
+const MAX_RECORD: usize = 16 * 1024;
+
+/// Read the client's first TLS record and return it whole, if it is a ClientHello whose
+/// server name equals `host`. Refuses a first record that is not a handshake, a ClientHello
+/// split over several records, a missing server name and a different one. With ECH the outer
+/// name is the provider's public name, so it differs and is refused too.
+fn read_client_hello(reader: &mut impl Read, host: &str) -> Result<Vec<u8>, &'static str> {
+    let mut record = vec![0u8; 5];
+    reader
+        .read_exact(&mut record)
+        .map_err(|_| "no TLS ClientHello")?;
+    let len = usize::from(u16::from_be_bytes([record[3], record[4]]));
+    if record[0] != 0x16 || len > MAX_RECORD {
+        return Err("first bytes are not a TLS handshake");
+    }
+    record.resize(5 + len, 0);
+    reader
+        .read_exact(&mut record[5..])
+        .map_err(|_| "no TLS ClientHello")?;
+    match server_name(&record[5..])? {
+        Some(name) if normal(&name) == host => Ok(record),
+        Some(_) => Err("TLS server name differs from the CONNECT host"),
+        None => Err("TLS ClientHello names no server"),
+    }
+}
+
+/// The server name in a ClientHello handshake message (RFC 8446 4.1.2, RFC 6066 3).
+pub fn server_name(msg: &[u8]) -> Result<Option<String>, &'static str> {
+    const BAD: &str = "malformed TLS ClientHello";
+    let mut c = Cursor { b: msg };
+    if c.u8()? != 1 {
+        return Err("first handshake message is not a ClientHello");
+    }
+    let len = c.u24()?;
+    let body = c
+        .bytes(len)
+        .map_err(|_| "TLS ClientHello split over records")?;
+    let mut c = Cursor { b: body };
+    c.bytes(2 + 32)?; // legacy_version, random
+    let n = usize::from(c.u8()?);
+    c.bytes(n)?; // legacy_session_id
+    let n = c.u16()?;
+    c.bytes(n)?; // cipher_suites
+    let n = usize::from(c.u8()?);
+    c.bytes(n)?; // legacy_compression_methods
+    if c.b.is_empty() {
+        return Ok(None);
+    }
+    let n = c.u16()?;
+    let mut ext = Cursor { b: c.bytes(n)? };
+    let mut found = None;
+    while !ext.b.is_empty() {
+        let kind = ext.u16()?;
+        let n = ext.u16()?;
+        let data = ext.bytes(n)?;
+        if kind != 0 {
+            continue;
+        }
+        if found.is_some() {
+            return Err(BAD);
+        }
+        let mut list = Cursor { b: data };
+        let n = list.u16()?;
+        let mut names = Cursor { b: list.bytes(n)? };
+        while !names.b.is_empty() {
+            let name_type = names.u8()?;
+            let n = names.u16()?;
+            let name = names.bytes(n)?;
+            if name_type == 0 {
+                if found.is_some() {
+                    return Err(BAD);
+                }
+                found = Some(String::from_utf8(name.to_vec()).map_err(|_| BAD)?);
+            }
+        }
+    }
+    Ok(found)
+}
+
+/// A reader over a byte slice that refuses to run past its end.
+struct Cursor<'a> {
+    b: &'a [u8],
+}
+
+impl<'a> Cursor<'a> {
+    fn bytes(&mut self, n: usize) -> Result<&'a [u8], &'static str> {
+        if n > self.b.len() {
+            return Err("malformed TLS ClientHello");
+        }
+        let (head, rest) = self.b.split_at(n);
+        self.b = rest;
+        Ok(head)
+    }
+    fn u8(&mut self) -> Result<u8, &'static str> {
+        Ok(self.bytes(1)?[0])
+    }
+    fn u16(&mut self) -> Result<usize, &'static str> {
+        let b = self.bytes(2)?;
+        Ok(usize::from(u16::from_be_bytes([b[0], b[1]])))
+    }
+    fn u24(&mut self) -> Result<usize, &'static str> {
+        let b = self.bytes(3)?;
+        Ok(usize::from(b[0]) << 16 | usize::from(b[1]) << 8 | usize::from(b[2]))
+    }
 }
 
 /// The audit log shared by every connection: each `write` goes to the sink whole, under the
@@ -452,17 +567,67 @@ mod tests {
         (String::from_utf8(status).unwrap(), s)
     }
 
+    /// A TLS record holding a ClientHello, with `name` as its server_name extension.
+    fn client_hello(name: Option<&str>) -> Vec<u8> {
+        let mut body = vec![3, 3];
+        body.extend([7u8; 32]); // random
+        body.push(0); // session id
+        body.extend([0, 2, 0x13, 1]); // one cipher suite
+        body.extend([1, 0]); // null compression
+        let mut ext = Vec::new();
+        // An extension before the name, which the parser must skip.
+        ext.extend([0, 43, 0, 3, 2, 3, 4]);
+        if let Some(n) = name {
+            let n = n.as_bytes();
+            let entry_len = 3 + n.len();
+            ext.extend([0, 0]);
+            ext.extend(u16::try_from(2 + entry_len).unwrap().to_be_bytes());
+            ext.extend(u16::try_from(entry_len).unwrap().to_be_bytes());
+            ext.push(0);
+            ext.extend(u16::try_from(n.len()).unwrap().to_be_bytes());
+            ext.extend(n);
+        }
+        body.extend(u16::try_from(ext.len()).unwrap().to_be_bytes());
+        body.extend(ext);
+        let mut msg = vec![1];
+        msg.extend(&u32::try_from(body.len()).unwrap().to_be_bytes()[1..]);
+        msg.extend(body);
+        let mut record = vec![0x16, 3, 1];
+        record.extend(u16::try_from(msg.len()).unwrap().to_be_bytes());
+        record.extend(msg);
+        record
+    }
+
     // rivet: verifies REQ-ZW-054
     #[test]
-    fn an_allowed_tunnel_relays_both_ways_and_is_logged() {
-        // An echo server stands in for the allowed host's public address.
+    fn the_server_name_is_read_from_a_client_hello() {
+        let r = client_hello(Some("api.github.com"));
+        assert_eq!(server_name(&r[5..]), Ok(Some("api.github.com".into())));
+        assert_eq!(server_name(&client_hello(None)[5..]), Ok(None));
+        // Every truncation is refused, never read past the end.
+        for cut in 5..r.len() {
+            assert!(server_name(&r[5..cut]).is_err(), "cut at {cut}");
+        }
+        let mut not_hello = r[5..].to_vec();
+        not_hello[0] = 2;
+        assert!(server_name(&not_hello).is_err());
+    }
+
+    /// CONNECT to the allowed name through the proxy, then send `first` as the first bytes of
+    /// the tunnel. Returns what came back through the tunnel and the audit log.
+    fn tunnel(first: &[u8]) -> (Vec<u8>, String) {
+        // An echo server stands in for the allowed host's public address: it sends back the
+        // five bytes after the ClientHello.
         let echo = TcpListener::bind("127.0.0.1:0").unwrap();
         let echo_addr = echo.local_addr().unwrap();
+        let hello_len = first.len();
         std::thread::spawn(move || {
-            let (mut c, _) = echo.accept().unwrap();
-            let mut b = [0u8; 5];
-            c.read_exact(&mut b).unwrap();
-            c.write_all(&b).unwrap();
+            if let Ok((mut c, _)) = echo.accept() {
+                let mut b = vec![0u8; hello_len + 5];
+                if c.read_exact(&mut b).is_ok() {
+                    let _ = c.write_all(&b[hello_len..]);
+                }
+            }
         });
         let (addr, h) = proxy_once(move |_, _| Ok(echo_addr));
         let (status, mut s) = reply(
@@ -473,13 +638,42 @@ mod tests {
         // The blank line after the status, then the tunnel.
         let mut blank = [0u8; 2];
         s.read_exact(&mut blank).unwrap();
-        s.write_all(b"hello").unwrap();
-        let mut back = [0u8; 5];
-        s.read_exact(&mut back).unwrap();
-        assert_eq!(&back, b"hello");
-        drop(s);
-        let log = h.join().unwrap();
+        let mut sent = first.to_vec();
+        sent.extend(b"hello");
+        let _ = s.write_all(&sent);
+        let _ = s.shutdown(std::net::Shutdown::Write);
+        let mut back = Vec::new();
+        let _ = s.read_to_end(&mut back);
+        (back, h.join().unwrap())
+    }
+
+    // rivet: verifies REQ-ZW-054
+    #[test]
+    fn an_allowed_tunnel_relays_both_ways_and_is_logged() {
+        let (back, log) = tunnel(&client_hello(Some("API.github.com.")));
+        assert_eq!(back, b"hello");
         assert!(log.contains("\"verdict\":\"allowed\"") && log.contains("api.github.com"));
+    }
+
+    // rivet: verifies REQ-ZW-054
+    #[test]
+    fn a_tunnel_whose_tls_names_another_host_is_closed_before_anything_leaves() {
+        for (first, reason) in [
+            (
+                client_hello(Some("evil.example")),
+                "TLS server name differs from the CONNECT host",
+            ),
+            (client_hello(None), "TLS ClientHello names no server"),
+            (
+                b"GET / HTTP/1.1\r\n\r\n".to_vec(),
+                "first bytes are not a TLS handshake",
+            ),
+        ] {
+            let (back, log) = tunnel(&first);
+            assert!(back.is_empty(), "{reason}: {back:?}");
+            assert!(log.contains(reason), "{log}");
+            assert!(!log.contains("\"verdict\":\"allowed\""), "{log}");
+        }
     }
 
     // rivet: verifies REQ-ZW-054
