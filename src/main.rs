@@ -3,7 +3,7 @@ use std::process::ExitCode;
 use zwinger::events::{self, Event};
 use zwinger::{EXIT_REFUSED, profile::Profile};
 
-const USAGE: &str = "usage: zwinger init --preset NAME [--var KEY=VALUE]... [--output FILE]\n       zwinger init --list\n       zwinger check PROFILE\n       zwinger explain PROFILE PATH|tcp:PORT|udp:PORT\n       zwinger run PROFILE -- COMMAND [ARG...]";
+const USAGE: &str = "usage: zwinger init --preset NAME [--var KEY=VALUE]... [--output FILE]\n       zwinger init --list\n       zwinger check PROFILE\n       zwinger explain PROFILE PATH|tcp:PORT|udp:PORT\n       zwinger run PROFILE -- COMMAND [ARG...]\n       zwinger proxy --listen 127.0.0.1:PORT --allow HOST [--allow HOST]... [--log FILE]";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -41,6 +41,7 @@ fn main() -> ExitCode {
             }
         }
         Some("init") => init(&args[1..]),
+        Some("proxy") => proxy(&args[1..]),
         Some("--version" | "-V") => {
             println!("zwinger {}", env!("CARGO_PKG_VERSION"));
             ExitCode::SUCCESS
@@ -430,6 +431,67 @@ fn init(args: &[String]) -> ExitCode {
                 Err(e) => refuse(&format!("cannot write {path}: {e}")),
             }
         }
+    }
+}
+
+/// `proxy`: the egress proxy (REQ-ZW-054). It runs outside any session, so its allow list
+/// comes from whoever starts it, never from the session it serves.
+fn proxy(args: &[String]) -> ExitCode {
+    let (mut listen, mut log, mut allow) = (None, None, Vec::new());
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        let Some(v) = it.next().cloned() else {
+            eprintln!("zwinger: proxy: {a} needs a value\n{USAGE}");
+            return ExitCode::from(2);
+        };
+        match a.as_str() {
+            "--listen" => listen = Some(v),
+            "--allow" => allow.push(v),
+            "--log" => log = Some(v),
+            other => {
+                eprintln!("zwinger: proxy: unknown argument {other:?}\n{USAGE}");
+                return ExitCode::from(2);
+            }
+        }
+    }
+    let Some(listen) = listen else {
+        return refuse("proxy needs --listen 127.0.0.1:PORT");
+    };
+    let addr: std::net::SocketAddr = match listen.parse() {
+        Ok(a) => a,
+        Err(_) => return refuse(&format!("proxy: {listen:?} is not an address and port")),
+    };
+    if !addr.ip().is_loopback() {
+        return refuse(&format!(
+            "proxy: {addr} is not a loopback address; the proxy listens only where the host's own sessions reach it"
+        ));
+    }
+    if allow.is_empty() {
+        return refuse("proxy needs at least one --allow HOST");
+    }
+    let policy = match zwinger::proxy::Policy::new(&allow) {
+        Ok(p) => p,
+        Err(e) => return refuse(&e),
+    };
+    let sink: Box<dyn std::io::Write + Send> = match &log {
+        None => Box::new(std::io::stderr()),
+        Some(path) => match std::fs::OpenOptions::new()
+            .append(true)
+            .create(true)
+            .open(path)
+        {
+            Ok(f) => Box::new(f),
+            Err(e) => return refuse(&format!("cannot open {path}: {e}")),
+        },
+    };
+    eprintln!(
+        "zwinger: proxy on {addr}: CONNECT to port {} of {} only",
+        zwinger::proxy::PORT,
+        allow.join(", ")
+    );
+    match zwinger::proxy::listen(addr, policy, zwinger::proxy::SharedLog::new(sink)) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => refuse(&e),
     }
 }
 
