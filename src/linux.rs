@@ -1238,7 +1238,7 @@ pub fn preflight(profile: &Profile) -> Result<(Enforcement, Plan), String> {
     }
     if !plan.protect.is_empty() || !plan.egress.is_empty() {
         // check refuses what run would: try the namespaces in a child, changing nothing here.
-        sys::namespace_probe(!plan.egress.is_empty()).map_err(|e| namespace_refusal(&plan, &e))?;
+        sys::namespace_probe(&plan.egress).map_err(|e| namespace_refusal(&plan, &e))?;
     }
     enf.yama = std::fs::read_to_string("/proc/sys/kernel/yama/ptrace_scope")
         .map_or(Yama::Absent, |s| Yama::parse(&s));
@@ -1870,7 +1870,7 @@ mod sys {
 
     /// The unshare(2) flags for `namespaces`: a user namespace always, a mount namespace for
     /// `protect:`, a network namespace for `network.allow`.
-    fn namespace_flags(net: bool, mounts: bool) -> libc::c_int {
+    pub(super) fn namespace_flags(net: bool, mounts: bool) -> libc::c_int {
         let mut flags = libc::CLONE_NEWUSER;
         if mounts {
             flags |= libc::CLONE_NEWNS;
@@ -2069,7 +2069,8 @@ mod sys {
     /// Whether `namespaces` could set up its namespaces, tried in a forked child so that
     /// nothing changes here. The child makes only system calls, on buffers prepared before
     /// the fork, so a multi-threaded caller such as a test harness is safe as well.
-    pub(super) fn namespace_probe(net: bool) -> Result<(), String> {
+    pub(super) fn namespace_probe(egress: &[String]) -> Result<(), String> {
+        let net = !egress.is_empty();
         // SAFETY: getuid and getgid take no arguments and cannot fail.
         let (uid, gid) = unsafe { (libc::getuid(), libc::getgid()) };
         let files: [(&std::ffi::CStr, Vec<u8>); 3] = [
@@ -2204,6 +2205,19 @@ mod sys {
 #[cfg(all(test, target_os = "linux"))]
 mod bind_tests {
     use super::*;
+
+    // rivet: verifies REQ-ZW-054
+    #[test]
+    fn namespaces_are_unshared_only_for_what_the_profile_needs() {
+        use sys::namespace_flags as f;
+        assert_eq!(f(false, false), libc::CLONE_NEWUSER);
+        assert_eq!(f(false, true), libc::CLONE_NEWUSER | libc::CLONE_NEWNS);
+        assert_eq!(f(true, false), libc::CLONE_NEWUSER | libc::CLONE_NEWNET);
+        assert_eq!(
+            f(true, true),
+            libc::CLONE_NEWUSER | libc::CLONE_NEWNS | libc::CLONE_NEWNET
+        );
+    }
 
     fn tmp(tag: &str) -> PathBuf {
         let d = std::env::temp_dir().join(format!("zw-bind-{tag}-{}", std::process::id()));
@@ -2981,6 +2995,13 @@ mod tests {
                 "{other}: {}",
                 to(other)
             );
+        }
+        // Without network.allow, the same ports keep mode none's answer.
+        let none = profile(&t, "");
+        let none_plan = super::plan(&none).unwrap();
+        for w in ["tcp:443", &format!("tcp:{SESSION_PROXY_PORT}")] {
+            let got = explain(&none, &none_plan, w).join("\n");
+            assert!(got.contains("denied (network.mode = none"), "{w}: {got}");
         }
         let mut e = enforcement(4, &p.network).unwrap();
         e.egress_port = Some(SESSION_PROXY_PORT);
