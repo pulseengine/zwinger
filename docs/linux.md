@@ -12,6 +12,8 @@ No egress is enforced by seccomp (every socket family except `AF_UNIX`, and io_u
 
 `network.mode = "unfiltered"` and `unix_sockets = "unfiltered"` turn those off explicitly; the startup line then lists them as not enforced.
 
+The core-file limit is set to 0, soft and hard, so a crash writes no core file and the command cannot raise the limit again. Whether this user's processes outside the session can read the session's memory (`/proc/<pid>/mem`, ptrace) is up to Yama, not zwinger. `prctl(PR_SET_DUMPABLE, 0)` before exec would not help, because `execve` resets that flag for an ordinary binary. With `kernel.yama.ptrace_scope` at 1 or more, only a process that started the command can attach. At 0, or without Yama, the startup line lists "memory reads by this user's other processes" as not enforced. Processes inside the session cannot reach any process outside it at any setting, because Landlock forbids it. `/proc/<pid>/environ` stays readable to the same user even under Yama, so hand a secret to a confined command on its standard input, never in its environment.
+
 ## What a denial looks like
 
 zwinger writes one line to stderr (the journal under systemd) before it execs, e.g.
