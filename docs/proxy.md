@@ -17,7 +17,7 @@ A session reaches it through the profile's loopback grant (`network.allow_loopba
 | An IP literal, so the name check cannot be skipped | 403 |
 | A host not in the allow list (exact match, case-insensitive, trailing dot ignored), or a port other than 443 | 403 |
 | A name that resolves to any non-public address, even once among public ones | 403 |
-| After the 200, a first TLS record that is not a ClientHello naming the same host (a different server name, none, a ClientHello split over records, or ECH, whose outer name is the provider's) | connection closed |
+| After the 200, a first TLS record that is not a ClientHello naming the same host (a different server name, none, a ClientHello split over records, or an encrypted server name: ECH or ESNI, whose outer name the client chooses freely) | connection closed |
 | An allowed name whose public address does not accept the connection | connection closed, logged as "upstream did not accept the connection" |
 
 A non-public address is anything outside global unicast. That means loopback, private, link-local, carrier-grade NAT, documentation and benchmarking ranges, multicast and broadcast. In IPv6 only 2000::/3 counts, minus blocks that carry or stand in for another address: Teredo, 6to4, NAT64 and IPv4-compatible addresses are refused. An IPv4-mapped IPv6 address is judged as the IPv4 address it carries.
@@ -38,5 +38,6 @@ Every decision is one JSON line, appended to `--log FILE` or written to stderr:
 ## What it does not do
 
 - It reads only the server name in the ClientHello, not the encrypted stream after it. A CDN that routes by the HTTP `Host` header inside TLS can still be used to reach another of its customers; an allowed host on a shared CDN is trusted that far.
+- It checks the first ClientHello only. After a HelloRetryRequest, TLS 1.3 requires the second ClientHello to carry the same server name, but the proxy relies on the server to enforce that rather than checking it.
 - It does not stop a session that connects to the network directly. That is the profile's `network` section on macOS, and the namespace of #14 on Linux.
 - It does not cap bandwidth or connection counts.

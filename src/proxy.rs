@@ -264,8 +264,8 @@ const MAX_RECORD: usize = 16 * 1024;
 
 /// Read the client's first TLS record and return it whole, if it is a ClientHello whose
 /// server name equals `host`. Refuses a first record that is not a handshake, a ClientHello
-/// split over several records, a missing server name and a different one. With ECH the outer
-/// name is the provider's public name, so it differs and is refused too.
+/// split over several records, a missing server name, a different one, and an encrypted one
+/// (ECH or ESNI), whose outer name the client chooses freely.
 fn read_client_hello(reader: &mut impl Read, host: &str) -> Result<Vec<u8>, &'static str> {
     let mut record = vec![0u8; 5];
     reader
@@ -315,6 +315,11 @@ pub fn server_name(msg: &[u8]) -> Result<Option<String>, &'static str> {
         let kind = ext.u16()?;
         let n = ext.u16()?;
         let data = ext.bytes(n)?;
+        // encrypted_client_hello and the draft ESNI: the client picks the outer name freely,
+        // so it could name the allowed host and hide the real one inside.
+        if kind == 0xfe0d || kind == 0xffce {
+            return Err("TLS ClientHello carries an encrypted server name");
+        }
         if kind != 0 {
             continue;
         }
@@ -569,6 +574,11 @@ mod tests {
 
     /// A TLS record holding a ClientHello, with `name` as its server_name extension.
     fn client_hello(name: Option<&str>) -> Vec<u8> {
+        client_hello_with(name, &[])
+    }
+
+    /// The same, with `extra` appended to the extensions.
+    fn client_hello_with(name: Option<&str>, extra: &[u8]) -> Vec<u8> {
         let mut body = vec![3, 3];
         body.extend([7u8; 32]); // random
         body.push(0); // session id
@@ -587,6 +597,7 @@ mod tests {
             ext.extend(u16::try_from(n.len()).unwrap().to_be_bytes());
             ext.extend(n);
         }
+        ext.extend(extra);
         body.extend(u16::try_from(ext.len()).unwrap().to_be_bytes());
         body.extend(ext);
         let mut msg = vec![1];
@@ -664,6 +675,15 @@ mod tests {
                 "TLS server name differs from the CONNECT host",
             ),
             (client_hello(None), "TLS ClientHello names no server"),
+            // The allowed name outside, anything inside: ECH, then the draft ESNI.
+            (
+                client_hello_with(Some("api.github.com"), &[0xfe, 0x0d, 0, 1, 0]),
+                "encrypted server name",
+            ),
+            (
+                client_hello_with(Some("api.github.com"), &[0xff, 0xce, 0, 1, 0]),
+                "encrypted server name",
+            ),
             (
                 b"GET / HTTP/1.1\r\n\r\n".to_vec(),
                 "first bytes are not a TLS handshake",
