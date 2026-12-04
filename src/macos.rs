@@ -652,6 +652,8 @@ pub fn confine(p: &Profile, session_sockets: &Path) -> Result<Plan, String> {
     let (plan, _) = preflight(p)?;
     let policy = policy_with_session(p, &plan, Some(session_sockets))?;
     enforce::close_inherited_on_exec()?;
+    // No core file (REQ-ZW-052): soft and hard limit 0, kept across exec.
+    enforce::core_limit_zero()?;
     enforce::apply(&policy)?;
     Ok(plan)
 }
@@ -691,6 +693,23 @@ mod enforce {
             s
         };
         Err(format!("sandbox_init: {}; refusing", why.trim_end()))
+    }
+
+    /// RLIMIT_CORE to 0, soft and hard: no core file, and an unprivileged process cannot raise a
+    /// hard limit again.
+    pub fn core_limit_zero() -> Result<(), String> {
+        let lim = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        // SAFETY: setrlimit reads one struct owned by this frame.
+        if unsafe { libc::setrlimit(libc::RLIMIT_CORE, &lim) } != 0 {
+            return Err(format!(
+                "setrlimit(RLIMIT_CORE): {}; refusing",
+                std::io::Error::last_os_error()
+            ));
+        }
+        Ok(())
     }
 
     /// Mark every inherited descriptor above 2 close-on-exec: Seatbelt checks opens, not
