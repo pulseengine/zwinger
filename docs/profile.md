@@ -53,7 +53,7 @@ On macOS, Seatbelt enforces it. On Linux, zwinger creates a private user and mou
 
 ## Host names (Linux)
 
-`network.allow` lists exact host names the session may reach on port 443. On Linux, `zwinger run` starts a proxy outside the session that allows those names alone, and runs the session in its own network namespace whose only route is that proxy. docs/linux.md ("Host names") says how, and docs/proxy.md what the proxy refuses. It needs unprivileged user namespaces and events turned on, and is refused with `unix_sockets: unfiltered`. On macOS a non-empty `allow` is still refused; use `allow_loopback_ports` with a separately started `zwinger proxy`.
+`network.allow` lists exact host names the session may reach on port 443. On Linux, `zwinger run` starts a proxy outside the session that allows those names alone, and runs the session in its own network namespace whose only route is that proxy. docs/linux.md ("Host names") says how, and docs/proxy.md what the proxy refuses. It needs unprivileged user namespaces and events turned on, and is refused with `unix_sockets: unfiltered`. At most 64 hosts, 8192 bytes of names in total. On macOS a non-empty `allow` is still refused; use `allow_loopback_ports` with a separately started `zwinger proxy`.
 
 ## Loopback ports (macOS)
 

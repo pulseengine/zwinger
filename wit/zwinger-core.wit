@@ -39,8 +39,10 @@ interface decide {
         v6(tuple<u16, u16, u16, u16, u16, u16, u16, u16>),
     }
 
-    /// The session's allow list, once, before any request: exact host names. An entry that is not
-    /// one (a wildcard, a port, an IP literal) is refused with its text.
+    /// The session's allow list, once, before any request: exact host names, at most 64 of them
+    /// and at most 8192 bytes of names in total (MAX_ALLOW_HOSTS and MAX_ALLOW_BYTES in
+    /// src/proxy.rs, which refuses a longer profile before any call). An entry that is not an
+    /// exact host name (a wildcard, a port, an IP literal) is refused with its text.
     configure: func(allow: list<string>) -> result<_, string>;
 
     /// The CONNECT request line, at most 8192 bytes: method, host, port, version.
@@ -56,8 +58,15 @@ interface decide {
     client-hello: func(%record: list<u8>, host: string) -> result<_, refusal>;
 }
 
-/// What the tenant exports. Its canonical-ABI lists and strings live in a fixed arena reserved
-/// at start, so nothing is allocated per request.
+/// What the tenant exports.
+///
+/// Memory: one linear memory, its size fixed at start. The guest's `cabi_realloc`, through which
+/// the host passes every list and string, bumps inside a fixed arena in that memory and fails
+/// (traps) past the arena's end; it never calls `memory.grow`. The arena is reset after each
+/// call returns. The largest call is `client-hello` with a 16389-byte record and a host name of
+/// at most 253 bytes; `configure` takes at most 8192 bytes of names in 64 strings. A host that
+/// gives the tenant a 64 KiB window can check this module against those numbers instead of
+/// assuming them.
 world decide-core {
     export decide;
 }

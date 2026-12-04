@@ -29,6 +29,11 @@ use std::time::{Duration, Instant};
 pub const PORT: u16 = 443;
 /// The most header bytes read before the request is refused.
 const MAX_HEADER: usize = 8 * 1024;
+/// The most hosts an allow list may name (wit/zwinger-core.wit, `configure`).
+pub const MAX_ALLOW_HOSTS: usize = 64;
+/// The most bytes the names in an allow list may add up to (wit/zwinger-core.wit, `configure`):
+/// the decision core receives them in its fixed arena.
+pub const MAX_ALLOW_BYTES: usize = 8 * 1024;
 
 /// Exact host names, lower-case, without a trailing dot.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -39,6 +44,14 @@ pub struct Policy {
 impl Policy {
     /// The allow list, each name checked as the profile checks `network.allow`.
     pub fn new(hosts: &[String]) -> Result<Policy, String> {
+        let bytes: usize = hosts.iter().map(String::len).sum();
+        if hosts.len() > MAX_ALLOW_HOSTS || bytes > MAX_ALLOW_BYTES {
+            return Err(format!(
+                "proxy: the allow list names {} hosts in {bytes} bytes; at most {MAX_ALLOW_HOSTS} \
+                 hosts in {MAX_ALLOW_BYTES} bytes",
+                hosts.len()
+            ));
+        }
         let mut allow = Vec::new();
         for h in hosts {
             if !host_ok(h) {
@@ -826,6 +839,20 @@ mod tests {
         for bad in ["*.github.com", "a:1", "a b", "", "10.0.0.1", "[::1]", "a/b"] {
             assert!(Policy::new(&[bad.into()]).is_err(), "{bad}");
         }
+        // The bounds the decide interface states for configure: at the limit, and one past it.
+        let hosts = |n: usize, len: usize| -> Vec<String> {
+            (0..n).map(|i| format!("{i:0>len$}.example")).collect()
+        };
+        assert!(Policy::new(&hosts(MAX_ALLOW_HOSTS, 3)).is_ok());
+        assert!(Policy::new(&hosts(MAX_ALLOW_HOSTS + 1, 3)).is_err());
+        let fit = MAX_ALLOW_BYTES / 32 - ".example".len();
+        assert_eq!(
+            hosts(32, fit).iter().map(String::len).sum::<usize>(),
+            MAX_ALLOW_BYTES
+        );
+        assert!(Policy::new(&hosts(32, fit)).is_ok());
+        let e = Policy::new(&hosts(32, fit + 1)).unwrap_err();
+        assert!(e.contains("bytes; at most"), "{e}");
     }
 
     #[test]
