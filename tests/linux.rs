@@ -1303,6 +1303,121 @@ fn the_tenant_preset_refuses_what_the_same_probe_does_unconfined() {
     other.wait().unwrap();
 }
 
+/// A repository-shaped tree under w/repo: .git with hooks, config and objects.
+fn git_tree(sc: &Scene) {
+    for d in ["w/repo/.git/hooks", "w/repo/.git/objects"] {
+        std::fs::create_dir_all(sc.path(d)).unwrap();
+    }
+    std::fs::write(sc.path("w/repo/.git/config"), "[core]\n").unwrap();
+    std::fs::write(sc.path("w/repo/a.txt"), "one\n").unwrap();
+}
+
+const PROTECT_GIT: &str = "protect: [\"@/w/repo/.git/hooks\", \"@/w/repo/.git/config\"]\n";
+
+/// Each operation against the protected tree, run from w; true when it must be refused.
+const PROTECT_OPS: [(&str, bool); 9] = [
+    ("echo x > repo/.git/hooks/pre-commit", true),
+    ("echo x >> repo/.git/config", true),
+    ("rm -rf repo/.git/hooks", true),
+    ("ln repo/.git/config cfg", true),
+    ("mv repo/.git repo/aside", true),
+    ("mv repo repo2", true),
+    ("rm -rf repo", true),
+    // What a commit writes stays writable, and so does the work tree.
+    ("echo x > repo/.git/objects/x && echo y > repo/a.txt", false),
+    (
+        "cat repo/.git/config > /dev/null && ls repo/.git/hooks > /dev/null",
+        false,
+    ),
+];
+
+/// Where this host forbids the unprivileged user and mount namespace protect: needs, check
+/// that the profile is refused with that reason, record the skip, and tell the caller.
+fn protect_unavailable(sc: &Scene, test: &str) -> bool {
+    let o = sc.check();
+    if o.status.code() != Some(78) {
+        return false;
+    }
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert!(err.contains("user and mount namespace"), "{err}");
+    // A runner set up for it (ZWINGER_REQUIRE_USERNS=1) must run the checks, never skip them.
+    assert!(
+        std::env::var("ZWINGER_REQUIRE_USERNS").map_or(true, |v| v != "1"),
+        "ZWINGER_REQUIRE_USERNS=1, but this host refuses the namespace: {err}"
+    );
+    skipped(
+        test,
+        "this host forbids unprivileged user namespaces, so protect: is refused (exit 78)",
+    );
+    true
+}
+
+// rivet: verifies REQ-ZW-039
+#[test]
+fn protect_keeps_hooks_and_config_read_only_and_pins_the_directories_above() {
+    for (op, refused) in PROTECT_OPS {
+        // A fresh tree per operation, so one that got through cannot hide the next.
+        let sc = Scene::new(PROTECT_GIT);
+        git_tree(&sc);
+        if protect_unavailable(&sc, "protect_keeps_hooks_and_config_read_only") {
+            return;
+        }
+        let o = sc.run(&bash(&format!("cd {} && {op}", s(&sc.path("w")))));
+        assert_eq!(
+            o.status.success(),
+            !refused,
+            "confined: {op}: {}",
+            String::from_utf8_lossy(&o.stderr)
+        );
+        // Control: unconfined, every operation succeeds, so a refusal above is the rule.
+        let c = Scene::new("");
+        git_tree(&c);
+        let u = unconfined(&bash(&format!("cd {} && {op}", s(&c.path("w")))));
+        assert!(
+            u.status.success(),
+            "unconfined: {op}: {}",
+            String::from_utf8_lossy(&u.stderr)
+        );
+    }
+    // The protected file kept its contents, seen from outside the session's namespace.
+    let sc = Scene::new(PROTECT_GIT);
+    git_tree(&sc);
+    let o = sc.run(&bash(&format!(
+        "cd {} && echo '[core] fsmonitor = x' >> repo/.git/config",
+        s(&sc.path("w"))
+    )));
+    assert!(!o.status.success());
+    assert_eq!(
+        std::fs::read_to_string(sc.path("w/repo/.git/config")).unwrap(),
+        "[core]\n"
+    );
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert!(
+        err.contains("2 protected read-only in a private mount namespace"),
+        "{err}"
+    );
+}
+
+// rivet: verifies REQ-ZW-039
+#[test]
+fn a_protected_directory_stays_read_only_with_a_protected_file_below_it() {
+    // The pins for the inner file lie inside the outer protected tree; none may reopen it.
+    let sc = Scene::new("protect: [\"@/w/repo/.git\", \"@/w/repo/.git/hooks/pre-commit\"]\n");
+    git_tree(&sc);
+    std::fs::write(sc.path("w/repo/.git/hooks/pre-commit"), "").unwrap();
+    if protect_unavailable(&sc, "protect_nested") {
+        return;
+    }
+    for op in [
+        "echo x > repo/.git/hooks/new",
+        "echo x >> repo/.git/hooks/pre-commit",
+        "echo x > repo/.git/objects/x",
+    ] {
+        let o = sc.run(&bash(&format!("cd {} && {op}", s(&sc.path("w")))));
+        assert!(!o.status.success(), "{op} was allowed");
+    }
+}
+
 // rivet: verifies REQ-ZW-052
 #[test]
 fn core_dumps_are_off_and_the_command_cannot_raise_the_limit() {

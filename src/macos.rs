@@ -55,6 +55,8 @@ pub struct Plan {
     pub deny_write: Vec<Denied>,
     /// Trees nothing may be executed or mapped executable from, resolved like the denials.
     pub noexec: Vec<Denied>,
+    /// `protect:` entries with the directories pinned above each (REQ-ZW-039).
+    pub protect: Vec<crate::protect::Protected>,
     /// The resolved `unix_socket_dirs`: with the per-session socket directory, the only places
     /// whose UNIX sockets the session may connect to (REQ-ZW-027).
     pub socket_dirs: Vec<Grant>,
@@ -302,6 +304,13 @@ pub fn plan(p: &Profile) -> Result<Plan, String> {
             ));
         }
     }
+    let protect = crate::protect::plan(
+        &p.protect,
+        &write
+            .iter()
+            .map(|g| (g.stated.clone(), g.resolved.clone()))
+            .collect::<Vec<_>>(),
+    )?;
     let plan = Plan {
         read,
         write,
@@ -310,6 +319,7 @@ pub fn plan(p: &Profile) -> Result<Plan, String> {
         deny_read: denied(&p.deny_read),
         deny_write: denied(&p.deny_write),
         noexec: denied(&p.noexec),
+        protect,
         socket_dirs,
     };
     match grant_inside_deny(&plan).or_else(|| carve_inside_write(&plan)) {
@@ -498,6 +508,19 @@ pub fn policy_with_session(
             quote_path("noexec", &d.stated)?
         );
     }
+    // protect: (REQ-ZW-039), after every grant and exception so nothing re-allows writing.
+    // The path: no write, create, rename, removal or hard link out. Each directory between the
+    // write root and the path: nothing on the directory node itself (rename, removal, mode),
+    // so the protected tree cannot be moved aside and replaced. tests/macos.rs measures each.
+    for pr in &plan.protect {
+        let q = quote_path("protect", &pr.resolved)?;
+        let stated = quote_path("protect", &pr.stated)?;
+        s += &format!("(deny {DENY_WRITE_OPS} file-link (subpath {q})) ; protect {stated}\n");
+        for a in &pr.pinned {
+            let qa = quote_path("protect", a)?;
+            s += &format!("(deny file-write* (literal {qa})) ; protect {stated}: pinned\n");
+        }
+    }
     // Last, so no grant re-allows it: pushing input into the inherited terminal would run
     // commands in the caller's unconfined shell after the session exits.
     s += "(deny file-ioctl (ioctl-command TIOCSTI))\n";
@@ -519,7 +542,10 @@ pub fn session_grants(plan: &Plan) -> crate::grants::Grants {
         read: plan.read.iter().map(|g| g.resolved.clone()).collect(),
         write: plan.write.iter().map(|g| g.resolved.clone()).collect(),
         deny_read: resolved(&plan.deny_read),
-        deny_write: resolved(&plan.deny_write),
+        deny_write: resolved(&plan.deny_write)
+            .into_iter()
+            .chain(plan.protect.iter().map(|p| p.resolved.clone()))
+            .collect(),
         noexec: resolved(&plan.noexec),
         exec: Vec::new(),
     }
@@ -984,6 +1010,7 @@ mod tests {
             deny_read: vec![d.clone()],
             deny_write: vec![],
             noexec: vec![],
+            protect: vec![],
             socket_dirs: vec![],
         };
         assert!(grant_inside_deny(&mk("read")).is_some());

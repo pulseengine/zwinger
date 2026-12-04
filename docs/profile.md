@@ -27,6 +27,7 @@ write: [/home/me/git/demo, /tmp/demo, /dev/null]
 deny_read: [/home/me/.ssh]             # carve-outs
 deny_write: []
 noexec: [/tmp/demo]                 # nothing executes from here
+protect: [/home/me/git/demo/.git/hooks, /home/me/git/demo/.git/config]  # read-only inside a write tree
 mach_lookup: [com.apple.server.bluetooth]  # macOS only
 signals: sandbox            # or self: signals only to the session's own process
 
@@ -41,6 +42,14 @@ network:
 Profiles are read by [rivet-yaml](https://github.com/pulseengine/rivet/tree/main/rivet-yaml), the YAML parser rivet uses for every artifact file. It refuses duplicate keys, tags and multi-document files, and reads `yes`/`on` as strings, so a YAML 1.1 boolean is refused rather than guessed.
 
 Nothing outside `read` and `write` is accessible. A `read` entry inside a `deny_read` tree is a stated exception (one public key in a secrets directory). A path may start with `~/`, the home directory of the user running zwinger, taken from the password database, not from `$HOME`. No other expansion happens: `$HOME`, `~user` and a bare `~`, which is YAML's null, are refused as not absolute. A `write` inside a denied tree, the same path both allowed and denied, a relative or `..` path, an unknown or duplicate key, a null name or a wildcard host is refused when the profile loads.
+
+## protect
+
+`protect:` lists existing paths inside a write tree that the session may read but not write, rename, remove or hard-link out of. The typical entries are a repository's `.git/hooks` and `.git/config`, which your own unconfined `git` runs and reads after the session. Every directory between the write root and a protected path is pinned too: it cannot be renamed or removed, so the session cannot move `.git` aside and put its own in its place. Protect `.git/hooks` and `.git/config`, not the whole `.git`, or commits fail: a commit writes objects, refs and the index. Submodules have their own `.git/modules/*/hooks` and `config`; list those as well.
+
+A path must exist, lie strictly inside a write tree, and not be reached through a symlink inside that tree; otherwise the profile is refused (exit 78). A profile is refused too when a protected tree already holds a way around the rule: a regular file with a second hard link, which stays writable through the other name, or a symlink that resolves into the write tree outside every protected path. Both backends protect paths, not inodes.
+
+On macOS, Seatbelt enforces it. On Linux, zwinger creates a private user and mount namespace before it confines, with your uid and gid mapped to themselves. It bind-mounts each pinned directory onto itself, which makes renaming or removing it fail with `EBUSY`, and remounts each protected path read-only, so writes fail with `EROFS` and links out of it with `EXDEV`. Landlock then forbids the session any change to mounts. The mounts exist only in the session's namespace; files on disk are unchanged. Inside the namespace, files owned by other users show as owned by `nobody`. A host that forbids unprivileged user namespaces (`user.max_user_namespaces` = 0, `kernel.unprivileged_userns_clone` = 0, or Ubuntu's `kernel.apparmor_restrict_unprivileged_userns` = 1) refuses a profile with `protect:` (exit 78); `zwinger check` tries the namespace in a child process to tell.
 
 ## Loopback ports (macOS)
 

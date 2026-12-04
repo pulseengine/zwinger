@@ -21,6 +21,7 @@ pub mod macos;
 pub mod pathrules;
 pub mod presets;
 pub mod profile;
+pub mod protect;
 pub mod sockets;
 
 /// Exit status when zwinger refuses to start a session (EX_CONFIG).

@@ -54,6 +54,9 @@ pub struct Plan {
     /// The resolved `unix_socket_dirs`: the only places, with the per-session socket directory,
     /// whose UNIX sockets the session may connect to (REQ-ZW-027).
     pub socket_dirs: Vec<Grant>,
+    /// `protect:` entries with the directories pinned above each (REQ-ZW-039): read-only bind
+    /// mounts, and pinned mount points, in a private mount namespace.
+    pub protect: Vec<crate::protect::Protected>,
 }
 
 fn bytes<'a>(paths: &[&'a Path]) -> Vec<&'a [u8]> {
@@ -213,6 +216,12 @@ impl Enforcement {
                 .map(|p| p.display().to_string())
                 .collect();
             s += &format!(" (no execution under: {})", names.join(", "));
+        }
+        if !plan.protect.is_empty() {
+            s += &format!(
+                " ({} protected read-only in a private mount namespace)",
+                plan.protect.len()
+            );
         }
         s += &format!("; network: {network}; unix sockets: {unix}");
         if self.self_signals {
@@ -616,6 +625,13 @@ fn plan_in(p: &Profile, runtime_dir: &Path) -> Result<Plan, String> {
         p.unix_socket_dirs.iter().map(|d| ("unix_socket_dirs", d)),
         &mut no_skips,
     )?;
+    let protect = crate::protect::plan(
+        &p.protect,
+        &write
+            .iter()
+            .map(|g| (g.stated.clone(), g.resolved.clone()))
+            .collect::<Vec<_>>(),
+    )?;
     Ok(Plan {
         read,
         write,
@@ -623,6 +639,7 @@ fn plan_in(p: &Profile, runtime_dir: &Path) -> Result<Plan, String> {
         skipped,
         noexec,
         socket_dirs,
+        protect,
     })
 }
 
@@ -651,7 +668,17 @@ pub fn explain(p: &Profile, plan: &Plan, what: &str) -> Vec<String> {
             .map(|g| format!("{} {}", g.field, g.stated.display()))
     };
     let mut out = vec![format!("path {what} (resolved: {})", path.display())];
+    let protected = plan.protect.iter().find(|pr| within(&path, &pr.resolved));
     match best(&plan.write) {
+        Some(rule) if protected.is_some() => {
+            let pr = protected.map(|pr| pr.stated.display().to_string());
+            out.push(format!("read: allowed ({rule})"));
+            out.push(format!(
+                "write: denied (protect {}: a read-only bind mount; writes fail with EROFS, \
+                 renaming it with EBUSY, a link out of it with EXDEV)",
+                pr.unwrap_or_default()
+            ));
+        }
         Some(rule) => {
             out.push(format!("read: allowed ({rule})"));
             out.push(format!("write: allowed ({rule})"));
@@ -1106,6 +1133,7 @@ pub fn session_grants(profile: &Profile, plan: &Plan) -> crate::grants::Grants {
             .deny_write
             .iter()
             .map(|p| resolve_or_stated(p))
+            .chain(plan.protect.iter().map(|pr| pr.resolved.clone()))
             .collect(),
         noexec: plan.noexec.clone(),
         exec: Vec::new(),
@@ -1121,9 +1149,25 @@ pub fn preflight(profile: &Profile) -> Result<(Enforcement, Plan), String> {
     native_arch().ok_or("no seccomp syscall table for this architecture; refusing")?;
     let mut enf = enforcement(kernel_abi(), &profile.network).map_err(|e| e.to_string())?;
     enf.self_signals = profile.signals == crate::profile::Signals::OwnProcess;
+    if !plan.protect.is_empty() {
+        // check refuses what run would: try the namespace in a child, changing nothing here.
+        sys::mount_namespace_probe().map_err(|e| protect_refusal(&e))?;
+    }
     enf.yama = std::fs::read_to_string("/proc/sys/kernel/yama/ptrace_scope")
         .map_or(Yama::Absent, |s| Yama::parse(&s));
     Ok((enf, plan))
+}
+
+/// The refusal when the mount namespace for `protect:` cannot be set up, naming the host
+/// settings that usually decide it.
+#[cfg(target_os = "linux")]
+fn protect_refusal(why: &str) -> String {
+    format!(
+        "protect: needs an unprivileged user and mount namespace, and {why}. On this host check \
+         user.max_user_namespaces, kernel.unprivileged_userns_clone and \
+         kernel.apparmor_restrict_unprivileged_userns; refusing rather than leaving the \
+         protected paths writable"
+    )
 }
 
 /// Confine the calling process to `profile`. On success every later `exec` runs confined.
@@ -1136,6 +1180,10 @@ pub fn confine(profile: &Profile, session_sockets: &Path) -> Result<(Enforcement
     };
 
     let (enf, plan) = preflight(profile)?;
+    // protect: (REQ-ZW-039) before Landlock: once confined, the session may change no mount.
+    if !plan.protect.is_empty() {
+        sys::protect_mounts(&plan.protect).map_err(|e| protect_refusal(&e))?;
+    }
     let arch = native_arch().ok_or("no seccomp syscall table for this architecture; refusing")?;
     let abi = ABI::from(enf.abi);
     let err = |e: landlock::RulesetError| format!("Landlock: {e}; refusing");
@@ -1328,6 +1376,215 @@ mod sys {
         } else {
             Err(std::io::Error::last_os_error())
         }
+    }
+
+    /// A private user and mount namespace for `protect:` (REQ-ZW-039). The uid and gid map to
+    /// themselves, so files keep their owner. Every pinned directory becomes a mount point of
+    /// itself, which rename(2) and rmdir(2) refuse with EBUSY. Every protected path is bound
+    /// onto itself and remounted read-only, keeping the flags the kernel locks on a mount
+    /// from another user namespace. This runs before Landlock and seccomp; Landlock then
+    /// forbids the session any mount change.
+    pub(super) fn protect_mounts(protect: &[crate::protect::Protected]) -> Result<(), String> {
+        use std::path::Path;
+        // SAFETY: getuid and getgid take no arguments and cannot fail.
+        let (uid, gid) = unsafe { (libc::getuid(), libc::getgid()) };
+        // SAFETY: a plain syscall on flags. zwinger is single-threaded here, as a new user
+        // namespace requires.
+        if unsafe { libc::unshare(libc::CLONE_NEWUSER | libc::CLONE_NEWNS) } != 0 {
+            return Err(format!(
+                "unshare failed: {}",
+                std::io::Error::last_os_error()
+            ));
+        }
+        let put = |file: &str, s: String| {
+            std::fs::write(file, s).map_err(|e| format!("writing {file} failed: {e}"))
+        };
+        put("/proc/self/setgroups", "deny".into())?;
+        put("/proc/self/uid_map", format!("{uid} {uid} 1"))?;
+        put("/proc/self/gid_map", format!("{gid} {gid} 1"))?;
+        // Nothing done below propagates back to the host's mount namespace.
+        mount(None, Path::new("/"), libc::MS_REC | libc::MS_PRIVATE)?;
+        // Outer paths first: a bind of a directory would otherwise hide a mount made below it.
+        let outer_first = |v: &mut Vec<&Path>| {
+            v.sort_by(|a, b| (a.components().count(), a).cmp(&(b.components().count(), b)));
+            v.dedup();
+        };
+        // A pin inside a protected path is left out: the read-only tree above it already
+        // refuses renaming and removing there, and a writable bind inside it would reopen it.
+        let inside_protected = |a: &Path| protect.iter().any(|p| a.starts_with(&p.resolved));
+        let mut pins: Vec<&Path> = protect
+            .iter()
+            .flat_map(|p| p.pinned.iter().map(|a| a.as_path()))
+            .filter(|a| !inside_protected(a))
+            .collect();
+        outer_first(&mut pins);
+        for a in pins {
+            mount(Some(a), a, libc::MS_BIND | libc::MS_REC)?;
+        }
+        let mut paths: Vec<&Path> = protect.iter().map(|p| p.resolved.as_path()).collect();
+        outer_first(&mut paths);
+        for p in paths {
+            mount(Some(p), p, libc::MS_BIND | libc::MS_REC)?;
+            read_only_recursive(p)?;
+        }
+        Ok(())
+    }
+
+    fn cstring(p: &std::path::Path) -> Result<std::ffi::CString, String> {
+        use std::os::unix::ffi::OsStrExt;
+        std::ffi::CString::new(p.as_os_str().as_bytes())
+            .map_err(|_| format!("{} contains NUL", p.display()))
+    }
+
+    fn mount(
+        src: Option<&std::path::Path>,
+        target: &std::path::Path,
+        flags: libc::c_ulong,
+    ) -> Result<(), String> {
+        let t = cstring(target)?;
+        let s = src.map(cstring).transpose()?;
+        let src_ptr = s.as_ref().map_or(std::ptr::null(), |s| s.as_ptr());
+        // SAFETY: t and s are live NUL-terminated strings; a null fstype and data are what
+        // mount(2) takes for a bind, a remount and a propagation change.
+        let rc = unsafe {
+            libc::mount(
+                src_ptr,
+                t.as_ptr(),
+                std::ptr::null(),
+                flags,
+                std::ptr::null(),
+            )
+        };
+        if rc == 0 {
+            Ok(())
+        } else {
+            Err(format!(
+                "mount {} failed: {}",
+                target.display(),
+                std::io::Error::last_os_error()
+            ))
+        }
+    }
+
+    /// Make the mount at `p` and every mount below it read-only (mount_setattr, Linux 5.12;
+    /// Landlock ABI 3 already needs 6.2). It sets the read-only flag and changes no other, so
+    /// the flags the kernel locks on a mount from another user namespace stay as they are.
+    fn read_only_recursive(p: &std::path::Path) -> Result<(), String> {
+        /// struct mount_attr (linux/mount.h).
+        #[repr(C)]
+        struct MountAttr {
+            attr_set: u64,
+            attr_clr: u64,
+            propagation: u64,
+            userns_fd: u64,
+        }
+        const MOUNT_ATTR_RDONLY: u64 = 0x1;
+        const AT_RECURSIVE: libc::c_uint = 0x8000;
+        let c = cstring(p)?;
+        let attr = MountAttr {
+            attr_set: MOUNT_ATTR_RDONLY,
+            attr_clr: 0,
+            propagation: 0,
+            userns_fd: 0,
+        };
+        // SAFETY: c is a live NUL-terminated string; attr is a mount_attr of the size passed.
+        let rc = unsafe {
+            libc::syscall(
+                libc::SYS_mount_setattr,
+                libc::AT_FDCWD,
+                c.as_ptr(),
+                AT_RECURSIVE,
+                &attr as *const MountAttr,
+                std::mem::size_of::<MountAttr>(),
+            )
+        };
+        if rc == 0 {
+            Ok(())
+        } else {
+            Err(format!(
+                "mount_setattr {} read-only failed: {}",
+                p.display(),
+                std::io::Error::last_os_error()
+            ))
+        }
+    }
+
+    /// Whether `protect_mounts` could set up its namespace, tried in a forked child so that
+    /// nothing changes here. The child makes only system calls, on buffers prepared before
+    /// the fork, so a multi-threaded caller such as a test harness is safe as well.
+    pub(super) fn mount_namespace_probe() -> Result<(), String> {
+        // SAFETY: getuid and getgid take no arguments and cannot fail.
+        let (uid, gid) = unsafe { (libc::getuid(), libc::getgid()) };
+        let files: [(&std::ffi::CStr, Vec<u8>); 3] = [
+            (c"/proc/self/setgroups", b"deny".to_vec()),
+            (c"/proc/self/uid_map", format!("{uid} {uid} 1").into_bytes()),
+            (c"/proc/self/gid_map", format!("{gid} {gid} 1").into_bytes()),
+        ];
+        // SAFETY: the child runs probe_child, which makes only system calls, then _exit.
+        let pid = unsafe { libc::fork() };
+        if pid < 0 {
+            return Err(format!("fork failed: {}", std::io::Error::last_os_error()));
+        }
+        if pid == 0 {
+            let code = probe_child(&files);
+            // SAFETY: ends the child without running the parent's destructors or atexit.
+            unsafe { libc::_exit(code) };
+        }
+        let mut status = 0;
+        // SAFETY: waits for the child just forked; status is a valid out pointer.
+        if unsafe { libc::waitpid(pid, &mut status, 0) } < 0 {
+            return Err(format!(
+                "waitpid failed: {}",
+                std::io::Error::last_os_error()
+            ));
+        }
+        match (libc::WIFEXITED(status), libc::WEXITSTATUS(status)) {
+            (true, 0) => Ok(()),
+            (true, code) => Err(format!(
+                "a trial in a child process failed: {}",
+                std::io::Error::from_raw_os_error(code)
+            )),
+            _ => Err("a trial in a child process ended abnormally".into()),
+        }
+    }
+
+    /// The probe's child: unshare, map the ids, make the mounts private. Returns 0 or the
+    /// errno of the first step that failed.
+    fn probe_child(files: &[(&std::ffi::CStr, Vec<u8>); 3]) -> i32 {
+        let errno = || {
+            std::io::Error::last_os_error()
+                .raw_os_error()
+                .unwrap_or(255)
+        };
+        // SAFETY: plain syscalls on flags, string literals and buffers owned by the caller.
+        unsafe {
+            if libc::unshare(libc::CLONE_NEWUSER | libc::CLONE_NEWNS) != 0 {
+                return errno();
+            }
+            for (file, data) in files {
+                let fd = libc::open(file.as_ptr(), libc::O_WRONLY | libc::O_CLOEXEC);
+                if fd < 0 {
+                    return errno();
+                }
+                let n = libc::write(fd, data.as_ptr().cast(), data.len());
+                let e = errno();
+                libc::close(fd);
+                if n < 0 || n as usize != data.len() {
+                    return e;
+                }
+            }
+            if libc::mount(
+                std::ptr::null(),
+                c"/".as_ptr(),
+                std::ptr::null(),
+                libc::MS_REC | libc::MS_PRIVATE,
+                std::ptr::null(),
+            ) != 0
+            {
+                return errno();
+            }
+        }
+        0
     }
 
     /// RLIMIT_CORE to 0, soft and hard: no core file, and an unprivileged process cannot
@@ -1610,6 +1867,7 @@ mod tests {
             skipped: vec![PathBuf::from("/opt/x")],
             noexec: vec![],
             socket_dirs: vec![],
+            protect: vec![],
         };
         let e = enforcement(4, &net(NetworkMode::Unfiltered, UnixSockets::Confined)).unwrap();
         assert_eq!(
@@ -1626,6 +1884,7 @@ mod tests {
             skipped: vec![],
             noexec: vec![],
             socket_dirs: vec![],
+            protect: vec![],
         };
         let e = enforcement(10, &Network::default()).unwrap();
         assert_eq!(
@@ -1680,6 +1939,32 @@ mod tests {
     fn profile(t: &Tree, body: &str) -> Profile {
         let text = format!("name: \"t\"\n{}", body.replace("@", t.0.to_str().unwrap()));
         Profile::parse(Path::new("t.yaml"), &text).unwrap()
+    }
+
+    // rivet: verifies REQ-ZW-039
+    #[test]
+    fn protect_is_planned_explained_and_listed_as_not_writable() {
+        let t = tree();
+        let p = profile(
+            &t,
+            "write: [\"@/home/repo\"]\nprotect: [\"@/home/repo/.claude\"]\n",
+        );
+        let plan = plan(&p).unwrap();
+        let claude = t.0.join("home/repo/.claude").canonicalize().unwrap();
+        assert_eq!(plan.protect.len(), 1);
+        assert_eq!(plan.protect[0].resolved, claude);
+        let ex = explain(&p, &plan, claude.join("x").to_str().unwrap());
+        assert!(ex.iter().any(|l| l.starts_with("read: allowed")), "{ex:?}");
+        assert!(
+            ex.iter().any(|l| l.starts_with("write: denied (protect")),
+            "{ex:?}"
+        );
+        let elsewhere = explain(&p, &plan, t.0.join("home/repo/a").to_str().unwrap());
+        assert!(
+            elsewhere.iter().any(|l| l.starts_with("write: allowed")),
+            "{elsewhere:?}"
+        );
+        assert!(session_grants(&p, &plan).deny_write.contains(&claude));
     }
 
     // rivet: verifies REQ-ZW-004
