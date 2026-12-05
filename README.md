@@ -59,6 +59,7 @@ The demo grants only system directories. A real agent also needs its own binary,
 - [Architecture model](docs/architecture.md)
 - [Reporting to warte](docs/telemetry.md)
 - [Verifying a release](docs/releases.md)
+- [Egress proxy](docs/proxy.md)
 - [Plan](docs/plan.md) and the requirements in [`artifacts/`](artifacts/) (rivet)
 
 ## Licence
