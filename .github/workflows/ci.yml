@@ -54,6 +54,9 @@ jobs:
           # aarch64: the seccomp syscall table zwinger ships for the Raspberry Pi target.
           - name: hosted aarch64
             runs-on: '"ubuntu-24.04-arm"'
+            # A throwaway VM: unprivileged user namespaces are allowed here, so protect:
+            # (REQ-ZW-039) is enforced, and its tests must run their checks, not skip.
+            userns: true
     runs-on: ${{ fromJSON(matrix.runs-on) }}
     timeout-minutes: 30
     steps:
@@ -77,7 +80,20 @@ jobs:
       - name: Clippy
         run: cargo clippy --locked --all-targets -- -D warnings
 
+      # Ubuntu 24.04 restricts unprivileged user namespaces through AppArmor. On the throwaway
+      # hosted VM the restriction is lifted, so the mount namespace protect: needs is available
+      # and tests/linux.rs runs its protect checks (ZWINGER_REQUIRE_USERNS below).
+      - name: Allow unprivileged user namespaces
+        if: matrix.userns
+        run: |
+          if [ -e /proc/sys/kernel/apparmor_restrict_unprivileged_userns ]; then
+            sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          fi
+          unshare --user --map-root-user --mount true && echo "user and mount namespaces: available"
+
       - name: Tests (unit, CLI, end-to-end confinement)
+        env:
+          ZWINGER_REQUIRE_USERNS: ${{ matrix.userns && '1' || '' }}
         run: rm -rf target/tmp/skipped && cargo test --locked --no-fail-fast
 
       # A test that cannot run its checks on this kernel records why (tests/linux.rs skipped());
