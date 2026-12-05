@@ -891,8 +891,11 @@ artifacts:
       134); 10,000 deep is parsed and refused (exit 78), and the debug build aborts at 10,000.
       The parser is rivet-yaml. The abort happens before exec, so nothing runs unconfined, but
       the run leaves no refusal record and the reason shown is a crash. An alias-expansion
-      profile (ten levels of ten) is refused by rivet-yaml's repetition limit. Unenforced:
-      a proposed requirement bounds the profile's size and nesting before parsing.
+      profile (ten levels of ten) is refused by rivet-yaml's repetition limit. Now: the
+      profile is refused (exit 78, with a refusal record) when it is over 256 KiB or when a
+      conservative pre-scan bounds its nesting above 64, before rivet-yaml sees it; the 20,000
+      deep case is tested, and without the check the same test dies of the overflow. Residual:
+      the lasting fix is a depth limit in rivet-yaml (rivet#1392).
     links:
       - type: caused-by-sec-uca
         target: SUCA-ZW-42

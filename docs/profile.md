@@ -39,7 +39,7 @@ network:
   unix_sockets: confined     # or unfiltered: AF_UNIX allowed and not confined
 ```
 
-Profiles are read by [rivet-yaml](https://github.com/pulseengine/rivet/tree/main/rivet-yaml), the YAML parser rivet uses for every artifact file. It refuses duplicate keys, tags and multi-document files, and reads `yes`/`on` as strings, so a YAML 1.1 boolean is refused rather than guessed.
+Profiles are read by [rivet-yaml](https://github.com/pulseengine/rivet/tree/main/rivet-yaml), the YAML parser rivet uses for every artifact file. It refuses duplicate keys, tags and multi-document files, and reads `yes`/`on` as strings, so a YAML 1.1 boolean is refused rather than guessed. Before parsing, zwinger refuses a profile over 256 KiB, or one nested deeper than 64 levels, counting indentation, `- ` indicators and open brackets (exit 78), so no profile text can overflow the parser's stack. Real profiles nest three levels.
 
 Nothing outside `read` and `write` is accessible. A `read` entry inside a `deny_read` tree is a stated exception (one public key in a secrets directory). A path may start with `~/`, the home directory of the user running zwinger, taken from the password database, not from `$HOME`. No other expansion happens: `$HOME`, `~user` and a bare `~`, which is YAML's null, are refused as not absolute. A `write` inside a denied tree, the same path both allowed and denied, a relative or `..` path, an unknown or duplicate key, a null name or a wildcard host is refused when the profile loads.
 
@@ -53,7 +53,7 @@ On macOS, Seatbelt enforces it. On Linux, zwinger creates a private user and mou
 
 ## Host names (Linux)
 
-`network.allow` lists exact host names the session may reach on port 443. On Linux, `zwinger run` starts a proxy outside the session that allows those names alone, and runs the session in its own network namespace whose only route is that proxy. docs/linux.md ("Host names") says how, and docs/proxy.md what the proxy refuses. It needs unprivileged user namespaces and events turned on, and is refused with `unix_sockets: unfiltered`. On macOS a non-empty `allow` is still refused; use `allow_loopback_ports` with a separately started `zwinger proxy`.
+`network.allow` lists exact host names the session may reach on port 443. On Linux, `zwinger run` starts a proxy outside the session that allows those names alone, and runs the session in its own network namespace whose only route is that proxy. docs/linux.md ("Host names") says how, and docs/proxy.md what the proxy refuses. It needs unprivileged user namespaces and events turned on, and is refused with `unix_sockets: unfiltered`. At most 64 hosts, 8192 bytes of names in total. On macOS a non-empty `allow` is still refused; use `allow_loopback_ports` with a separately started `zwinger proxy`.
 
 ## Loopback ports (macOS)
 

@@ -367,8 +367,8 @@ artifacts:
     description: >
       Profile text, and any other input read before exec, is refused when it exceeds a size or
       nesting limit, before a parser recurses over it. The proxy's request and ClientHello are
-      parsed in one pass over at most 8 KiB and 16 KiB. Unenforced for the profile until the linked
-      proposed requirement lands.
+      parsed in one pass over at most 8 KiB and 16 KiB. For the profile: 256 KiB, and a nesting
+      bound of 64 computed before parsing (src/profile.rs, within_bounds).
     links:
       - type: prevents-sec-hazard
         target: SH-ZW-10

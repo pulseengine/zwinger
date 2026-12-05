@@ -95,4 +95,17 @@ else
   if [ "$into" != "preflight " ]; then echo "FAIL lifecycle: confined entered from: ${into:-nothing}"; fail=1; else echo "ok   lifecycle: confined is entered only from preflight"; fi
 fi
 
+# zwinger-core's decide WIT is hand-written because spar cannot generate request/response
+# functions (pulseengine/spar#702). Once it can, this fails, and wit/zwinger-core.wit is
+# replaced by the generated file instead of being kept by hand.
+wit_out="$(mktemp -d "${TMPDIR:-/tmp}/zwinger-wit.XXXXXX")"
+if ! spar codegen --root ZwingerCore::Host.Decide --format wit --output "$wit_out" "$dir/decide_core.aadl" >/dev/null; then
+  echo "FAIL decide: spar codegen exited non-zero"; fail=1
+elif grep -rq 'unsupported feature kind' "$wit_out"; then
+  echo "ok   decide: spar still cannot generate it (spar#702); wit/zwinger-core.wit stays hand-written"
+else
+  echo "FAIL decide: spar now generates subprogram access; replace wit/zwinger-core.wit with its output (spar#702)"; fail=1
+fi
+rm -rf "$wit_out"
+
 exit "$fail"
