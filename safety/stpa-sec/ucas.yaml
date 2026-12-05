@@ -746,3 +746,149 @@ artifacts:
         Inject: crafted input to a signed tool (a source file for a wasm rustc, say) triggers a
         runtime or JIT bug and runs native code in kapsel's process.
       attacker-type: insider
+
+  # ── Availability: the egress proxy (CTRL-ZW-PROXY) and its users (2026-12-04) ──
+
+  - id: SUCA-ZW-36
+    type: sec-uca
+    title: The agent opens or holds proxy connections without bound
+    status: approved
+    description: >
+      The agent opens many connections to the proxy, or keeps each one open by sending its
+      request or ClientHello a byte at a time.
+    links:
+      - type: issued-by
+        target: CTRL-ZW-AGENT
+      - type: leads-to-sec-hazard
+        target: SH-ZW-19
+    fields:
+      uca-type: providing
+      context: The proxy serves every connection on a thread and may be shared by several sessions.
+      adversarial-causation: >
+        Inject: a test or build script in a pull request opens thousands of CONNECTs, or
+        trickles each request, so the proxy runs out of threads or descriptors and every
+        session that shares it loses its network.
+      attacker-type: supply-chain
+
+  - id: SUCA-ZW-37
+    type: sec-uca
+    title: The agent keeps tunnels open without using them, or without reading
+    status: approved
+    description: >
+      Once a tunnel is open, the agent sends nothing, or sends but never reads what the upstream
+      returns.
+    links:
+      - type: issued-by
+        target: CTRL-ZW-AGENT
+      - type: leads-to-sec-hazard
+        target: SH-ZW-19
+    fields:
+      uca-type: providing
+      context: An open tunnel holds two threads, two sockets and its buffers until one side closes.
+      adversarial-causation: >
+        Tamper: the agent parks tunnels to an allowed host, or stops reading so the relay blocks
+        in a write while a byte now and then keeps the tunnel from looking idle.
+      attacker-type: insider
+
+  - id: SUCA-ZW-38
+    type: sec-uca
+    title: The agent floods requests the proxy refuses
+    status: approved
+    description: >
+      The agent sends requests it knows will be refused, as fast as it can.
+    links:
+      - type: issued-by
+        target: CTRL-ZW-AGENT
+      - type: leads-to-sec-hazard
+        target: SH-ZW-21
+    fields:
+      uca-type: providing
+      context: Every refusal is a line in the audit log, written at the pace the agent sets.
+      adversarial-causation: >
+        Inject: a prompt-injected loop CONNECTs to unallowed hosts, so the log grows until its
+        disk is full, or the one line that matters is buried among millions.
+      attacker-type: external-network
+
+  - id: SUCA-ZW-39
+    type: sec-uca
+    title: The proxy opens a tunnel without its checks or without its record
+    status: approved
+    description: >
+      The proxy relays a tunnel that skipped a check, or whose audit line was not written.
+    links:
+      - type: issued-by
+        target: CTRL-ZW-PROXY
+      - type: leads-to-sec-hazard
+        target: SH-ZW-20
+      - type: leads-to-sec-hazard
+        target: SH-ZW-21
+    fields:
+      uca-type: providing
+      context: The proxy is overloaded, or its log sink is slow, full or broken.
+      adversarial-causation: >
+        Tamper: the agent stalls the log (a full disk, a full stderr pipe) and then asks for a
+        tunnel, so a design that relays while the record waits opens it unrecorded.
+      attacker-type: insider
+
+  - id: SUCA-ZW-40
+    type: sec-uca
+    title: The proxy keeps taking on work it cannot finish
+    status: approved
+    description: >
+      The proxy accepts connections, waits on name resolutions or holds tunnels beyond what it
+      can serve, instead of refusing early.
+    links:
+      - type: issued-by
+        target: CTRL-ZW-PROXY
+      - type: leads-to-sec-hazard
+        target: SH-ZW-19
+    fields:
+      uca-type: providing
+      context: >
+        No cap on connections, no deadline over the whole request, no limit on lookups that
+        hang; the system resolver cannot be cancelled.
+      adversarial-causation: >
+        Inject: requests for an allowed name whose DNS answers slowly pile up threads; requests
+        trickled byte by byte each keep one thread.
+      attacker-type: insider
+
+  - id: SUCA-ZW-41
+    type: sec-uca
+    title: The operator withdraws confinement or the proxy to restore service
+    status: approved
+    description: >
+      The operator runs the session without zwinger, widens the profile, or points the agent
+      around the proxy because confined runs fail.
+    links:
+      - type: issued-by
+        target: CTRL-ZW-OPERATOR
+      - type: leads-to-sec-hazard
+        target: SH-ZW-20
+    fields:
+      uca-type: providing
+      context: >
+        Refusals caused by overload look like refusals caused by policy, or keep recurring, so
+        the confined path looks broken.
+      adversarial-causation: >
+        Inject: the agent causes overload on purpose, by opening or flooding connections, and reports that
+        the sandbox is blocking its work, steering the human to switch it off.
+      attacker-type: insider
+
+  - id: SUCA-ZW-42
+    type: sec-uca
+    title: zwinger spends unbounded stack, memory or time on the profile before exec
+    status: approved
+    description: >
+      zwinger's parser recurses or allocates in proportion to adversary-shaped profile text.
+    links:
+      - type: issued-by
+        target: CTRL-ZW-LAUNCHER
+      - type: leads-to-sec-hazard
+        target: SH-ZW-10
+    fields:
+      uca-type: providing
+      context: The profile text is in the adversary's reach when it comes from a repository.
+      adversarial-causation: >
+        Inject: a profile committed to a repository nests flow sequences tens of thousands deep,
+        so zwinger overflows its stack and aborts before it writes a refusal record.
+      attacker-type: supply-chain

@@ -318,3 +318,57 @@ artifacts:
     links:
       - type: prevents-sec-hazard
         target: SH-ZW-18
+
+  # ── Availability (2026-12-04) ───────────────────────────────────────────
+
+  - id: SC-ZW-25
+    type: sec-constraint
+    title: What a session can make a shared component spend is bounded
+    status: approved
+    description: >
+      Connections, time to a decision, idle and stalled time of an open tunnel, running name
+      resolutions, and memory per connection each have a limit, and the limits hold whatever
+      pace the client chooses. Enforced for the proxy by the linked requirement. Running one proxy per
+      session keeps one session's use from reaching another's.
+    links:
+      - type: prevents-sec-hazard
+        target: SH-ZW-19
+
+  - id: SC-ZW-26
+    type: sec-constraint
+    title: Under load or fault, a component refuses and says why; it never bypasses its check
+    status: approved
+    description: >
+      A component at a limit refuses or disconnects, with a reason distinct from a policy
+      refusal. No fallback path relays, runs or records without the check it exists for: a
+      circuit breaker trips to refuse, never to pass. Enforced for the proxy by the linked
+      requirement, and before exec by zwinger's exit-78 refusals.
+    links:
+      - type: prevents-sec-hazard
+        target: SH-ZW-20
+
+  - id: SC-ZW-27
+    type: sec-constraint
+    title: Nothing is allowed before its record is written; bulk records are rate-limited and counted
+    status: approved
+    description: >
+      An allowed action takes effect only after its record is written and flushed. Records the
+      session can cause in bulk (refusals) are written at a bounded rate, and those not written
+      are counted in the log, never dropped silently. Enforced for the proxy by the linked
+      requirement.
+    links:
+      - type: prevents-sec-hazard
+        target: SH-ZW-21
+
+  - id: SC-ZW-28
+    type: sec-constraint
+    title: zwinger reads adversary-shaped input within fixed size and depth
+    status: approved
+    description: >
+      Profile text, and any other input read before exec, is refused when it exceeds a size or
+      nesting limit, before a parser recurses over it. The proxy's request and ClientHello are
+      parsed in one pass over at most 8 KiB and 16 KiB. Unenforced for the profile until the linked
+      proposed requirement lands.
+    links:
+      - type: prevents-sec-hazard
+        target: SH-ZW-10

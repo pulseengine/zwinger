@@ -740,3 +740,166 @@ artifacts:
       causal-factors:
         - the tool shares kapsel's process and kernel domain
         - per-tool limits enforced by the runtime alone
+
+  # ── Availability (2026-12-04) ───────────────────────────────────────────
+  # Each says what the code did before, what bounds it now, and what is left.
+
+  - id: SSC-ZW-38
+    type: sec-scenario
+    title: A session trickles requests and opens connections until the proxy has no threads left
+    status: approved
+    description: >
+      Before 2026-12-04 the proxy started a thread per connection with no cap and timed out
+      each read after 10 s, not the request as a whole: a client sending one header byte every
+      9 s held a thread for hours within the 8 KiB header limit. Now at most 64
+      connections are served and one more is answered 503; a single 10 s deadline covers the
+      request and the ClientHello together. Residual: a session can hold all 64 slots, so
+      sessions that share one proxy can still starve each other; one proxy per session removes
+      that.
+    links:
+      - type: caused-by-sec-uca
+        target: SUCA-ZW-36
+      - type: leads-to-sec-hazard
+        target: SH-ZW-19
+    fields:
+      scenario-type: adversarial-process-interaction
+      attack-vector: local
+      attacker-type: supply-chain
+      causal-factors: [thread per connection, per-read timeout instead of a deadline, a proxy shared by sessions]
+
+  - id: SSC-ZW-39
+    type: sec-scenario
+    title: Parked or unread tunnels hold the proxy's threads
+    status: approved
+    description: >
+      Before 2026-12-04 the read timeout was cleared once a tunnel opened, and the relay wrote
+      with no timeout: an idle tunnel, or one whose client never read, stayed open for as long
+      as the client wished. Now a tunnel with no bytes either way for 5 minutes is closed, and
+      so is one whose writes made no progress for 5 minutes. Residual: a client that sends and
+      reads a byte every few minutes keeps its tunnel, bounded by the 64 connections.
+    links:
+      - type: caused-by-sec-uca
+        target: SUCA-ZW-37
+      - type: leads-to-sec-hazard
+        target: SH-ZW-19
+    fields:
+      scenario-type: adversarial-process-interaction
+      attack-vector: local
+      attacker-type: insider
+      causal-factors: [no idle limit, blocking writes]
+
+  - id: SSC-ZW-40
+    type: sec-scenario
+    title: A refusal flood fills the log's disk or buries the line that matters
+    status: approved
+    description: >
+      Before 2026-12-04 every refusal was written at once: about 120 bytes each, at whatever
+      rate the session sent requests. Now refusals are written at most 50 per second and the
+      rest are counted in one line per second, so the log grows by at most about 6 KB a second
+      from refusals, while every allowed tunnel is still written. Residual: allowed tunnels are
+      never rate-limited, so a session that opens and closes tunnels to an allowed host grows
+      the log at a rate bounded only by the upstream's round trip and the 64 connections; log
+      rotation is the operator's.
+    links:
+      - type: caused-by-sec-uca
+        target: SUCA-ZW-38
+      - type: leads-to-sec-hazard
+        target: SH-ZW-21
+    fields:
+      scenario-type: adversarial-feedback-injection
+      attack-vector: local
+      attacker-type: external-network
+      causal-factors: [one line per refusal, log size set by the session's pace]
+
+  - id: SSC-ZW-41
+    type: sec-scenario
+    title: A stalled log either stops every decision or lets tunnels open unrecorded
+    status: approved
+    description: >
+      Before 2026-12-04 every connection wrote its line under one lock: a full stderr pipe
+      stopped every decision behind it, and a failed write was ignored while the tunnel opened.
+      Now one writer thread takes lines from a bounded queue. Refusals never wait. An allowed
+      tunnel opens only once the writer confirms, within 2 s, that its line was written and
+      flushed; otherwise the tunnel closes. The circuit breaker trips to refuse, never to
+      relay. Residual: a flushed line is not synced to disk, so a host crash can lose it.
+    links:
+      - type: caused-by-sec-uca
+        target: SUCA-ZW-39
+      - type: leads-to-sec-hazard
+        target: SH-ZW-21
+      - type: leads-to-sec-hazard
+        target: SH-ZW-20
+    fields:
+      scenario-type: adversarial-control-algorithm
+      attack-vector: local
+      attacker-type: insider
+      causal-factors: [log writes on the decision path, write errors ignored]
+
+  - id: SSC-ZW-42
+    type: sec-scenario
+    title: Lookups that hang pile up threads
+    status: approved
+    description: >
+      Before 2026-12-04 the proxy resolved with the system resolver and no deadline; a name
+      whose DNS answers slowly held a thread for as long as the resolver took. Only allowed
+      names are resolved, so the agent cannot choose the DNS server, but it can request an
+      allowed name repeatedly while its resolution is slow. Now each lookup has 5 s; one past
+      its deadline keeps running (the resolver cannot be cancelled), and while 16 are running
+      every name is refused. Accept errors such as running out of descriptors now wait 100 ms
+      instead of spinning a core.
+    links:
+      - type: caused-by-sec-uca
+        target: SUCA-ZW-40
+      - type: leads-to-sec-hazard
+        target: SH-ZW-19
+    fields:
+      scenario-type: adversarial-control-algorithm
+      attack-vector: network
+      attacker-type: insider
+      causal-factors: [uncancellable resolver, no deadline, accept loop spinning on EMFILE]
+
+  - id: SSC-ZW-43
+    type: sec-scenario
+    title: The agent makes confinement look broken until it is switched off
+    status: approved
+    description: >
+      The agent causes overload, then tells the human that the sandbox blocks the build. If an
+      overload refusal looks like a policy refusal, or the confined path fails often, the human
+      drops zwinger or widens the profile. Partly enforced: the proxy answers overload with its
+      own codes and reasons (503 "proxy at capacity", 408, "name did not resolve in time"),
+      distinct from policy (403 "host not allowed"), and zwinger's refusals name their cause.
+      Unenforced: nothing stops a human from running without zwinger; one proxy per session
+      keeps one session's overload from breaking the others, so the fix stays local.
+    links:
+      - type: caused-by-sec-uca
+        target: SUCA-ZW-41
+      - type: leads-to-sec-hazard
+        target: SH-ZW-20
+    fields:
+      scenario-type: insider-threat
+      attack-vector: local
+      attacker-type: insider
+      causal-factors: [overload indistinguishable from policy, shared proxies]
+
+  - id: SSC-ZW-44
+    type: sec-scenario
+    title: A deeply nested profile overflows zwinger's stack before it writes a record
+    status: approved
+    description: >
+      Measured 2026-12-04 on macOS: a profile whose one value nests flow sequences 20,000 deep
+      (about 40 KB) aborts the release build of `zwinger check` with a stack overflow (exit
+      134); 10,000 deep is parsed and refused (exit 78), and the debug build aborts at 10,000.
+      The parser is rivet-yaml. The abort happens before exec, so nothing runs unconfined, but
+      the run leaves no refusal record and the reason shown is a crash. An alias-expansion
+      profile (ten levels of ten) is refused by rivet-yaml's repetition limit. Unenforced:
+      a proposed requirement bounds the profile's size and nesting before parsing.
+    links:
+      - type: caused-by-sec-uca
+        target: SUCA-ZW-42
+      - type: leads-to-sec-hazard
+        target: SH-ZW-10
+    fields:
+      scenario-type: adversarial-control-algorithm
+      attack-vector: local
+      attacker-type: supply-chain
+      causal-factors: [recursive descent parser, no input size or depth limit]
