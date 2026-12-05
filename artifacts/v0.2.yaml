@@ -584,7 +584,12 @@ artifacts:
       subtree where one is delegated (pids.max, memory.max), and with setrlimit otherwise;
       RLIMIT_NPROC counts every process of the user, so it is not used as a per-session limit.
       On macOS only per-process rlimits exist, so the profile states what is enforced there.
-      A limit the platform cannot enforce is refused (exit 78). Tests: a fork bomb and an
+      A limit the platform cannot enforce is refused (exit 78). Processes zwinger starts
+      for itself are not sessions: the gale host process that runs zwinger-core reserves, per tenant, the
+      embedder window synth's manifest records (2^33+6 bytes under synth#1827, so about 8 GiB
+      plus a guard page) and exits with a named refusal when RLIMIT_AS is below its total
+      reservation (gale#579). The memory limit is therefore never RLIMIT_AS on that process;
+      memory.max on the session's cgroup bounds what is actually used. Tests: a fork bomb and an
       allocation loop end at their limits, and the host stays responsive.
     links:
       - type: constraint-satisfies
