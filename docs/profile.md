@@ -33,7 +33,7 @@ signals: sandbox            # or self: signals only to the session's own process
 
 network:
   mode: none                 # none (default) or unfiltered (paths confined, network not)
-  allow: []                  # exact host names; empty = no egress
+  allow: []                  # exact host names, port 443, through a proxy (Linux); empty = no egress
   allow_local_binding: false
   allow_loopback_ports: []   # macOS: TCP ports on this host to connect to under mode none
   unix_sockets: confined     # or unfiltered: AF_UNIX allowed and not confined
@@ -50,6 +50,10 @@ Nothing outside `read` and `write` is accessible. A `read` entry inside a `deny_
 A path must exist, lie strictly inside a write tree, and not be reached through a symlink inside that tree; otherwise the profile is refused (exit 78). A profile is refused too when a protected tree already holds a way around the rule: a regular file with a second hard link, which stays writable through the other name, or a symlink that resolves into the write tree outside every protected path. Both backends protect paths, not inodes.
 
 On macOS, Seatbelt enforces it. On Linux, zwinger creates a private user and mount namespace before it confines, with your uid and gid mapped to themselves. It bind-mounts each pinned directory onto itself, which makes renaming or removing it fail with `EBUSY`, and remounts each protected path read-only, so writes fail with `EROFS` and links out of it with `EXDEV`. Landlock then forbids the session any change to mounts. The mounts exist only in the session's namespace; files on disk are unchanged. Inside the namespace, files owned by other users show as owned by `nobody`. A host that forbids unprivileged user namespaces (`user.max_user_namespaces` = 0, `kernel.unprivileged_userns_clone` = 0, or Ubuntu's `kernel.apparmor_restrict_unprivileged_userns` = 1) refuses a profile with `protect:` (exit 78); `zwinger check` tries the namespace in a child process to tell.
+
+## Host names (Linux)
+
+`network.allow` lists exact host names the session may reach on port 443. On Linux, `zwinger run` starts a proxy outside the session that allows those names alone, and runs the session in its own network namespace whose only route is that proxy. docs/linux.md ("Host names") says how, and docs/proxy.md what the proxy refuses. It needs unprivileged user namespaces and events turned on, and is refused with `unix_sockets: unfiltered`. On macOS a non-empty `allow` is still refused; use `allow_loopback_ports` with a separately started `zwinger proxy`.
 
 ## Loopback ports (macOS)
 

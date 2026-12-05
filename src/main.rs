@@ -113,7 +113,49 @@ fn run(opened: &zwinger::inputs::Opened, path: &Path, cmd: &str, args: &[String]
         }
         None => p,
     };
-    let (enf, plan) = match zwinger::linux::confine(p, &socket_dir) {
+    // network.allow (REQ-ZW-054, zwinger#14 option A): this process forks. The parent stays
+    // outside the session as the supervisor and serves the proxy; the child becomes the
+    // session, in a network namespace whose only route is the proxy's loopback port.
+    let mut bridge = None;
+    if !p.network.allow.is_empty() {
+        let log = match &pending {
+            None => Err(
+                "network.allow: the proxy's audit log is written beside the run's \
+                         event, and events are off or would lie inside a write grant; refusing"
+                    .to_string(),
+            ),
+            Some(pe) => pe.sibling("proxy.jsonl").map_err(|e| {
+                format!("network.allow: cannot create the proxy's audit log: {e}; refusing")
+            }),
+        };
+        let checked = log.and_then(|l| {
+            zwinger::proxy::Policy::new(&p.network.allow)
+                .map(|pol| (l, pol))
+                .map_err(|e| format!("network.allow: {e}"))
+        });
+        let forked = checked.and_then(|c| zwinger::linux::fork_supervisor().map(|f| (c, f)));
+        match forked {
+            Err(e) => {
+                events::end(
+                    pending,
+                    &Event::refused(Some(p.name.clone()), sha, "network"),
+                );
+                return refuse(&e);
+            }
+            Ok((c, zwinger::linux::Forked::Supervisor { child, bridge })) => {
+                return supervise(&p.name, child, &bridge, c.1, c.0);
+            }
+            Ok((_, zwinger::linux::Forked::Session(b))) => bridge = Some(b),
+        }
+    }
+    let confined = zwinger::linux::confine(p, &socket_dir, bridge.as_ref()).and_then(|c| {
+        // Exec only once the supervisor's proxy is confined and serving.
+        bridge
+            .as_ref()
+            .map_or(Ok(()), zwinger::linux::await_proxy)?;
+        Ok(c)
+    });
+    let (enf, plan) = match confined {
         Ok(c) => c,
         Err(e) => {
             let ev = Event::refused(Some(p.name.clone()), sha, events::category(&e));
@@ -130,9 +172,10 @@ fn run(opened: &zwinger::inputs::Opened, path: &Path, cmd: &str, args: &[String]
             return refuse(&e);
         }
     };
-    let network = match enf.network {
-        NetworkMode::None => "none",
-        NetworkMode::Unfiltered => "unfiltered",
+    let network = match (enf.network, enf.egress_port) {
+        (NetworkMode::None, Some(_)) => "proxy",
+        (NetworkMode::None, None) => "none",
+        (NetworkMode::Unfiltered, _) => "unfiltered",
     };
     let ev = Event::confined(
         p.name.clone(),
@@ -152,6 +195,16 @@ fn run(opened: &zwinger::inputs::Opened, path: &Path, cmd: &str, args: &[String]
     if let Some(d) = &session_tmp {
         command.env(zwinger::sockets::TMP_VAR, d);
     }
+    if let Some(port) = enf.egress_port {
+        // Plain HTTP is answered 405 by the proxy, which says why instead of timing out.
+        let url = format!("http://127.0.0.1:{port}");
+        for k in ["HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy"] {
+            command.env(k, &url);
+        }
+        for k in ["NO_PROXY", "no_proxy"] {
+            command.env(k, "localhost,127.0.0.1,::1");
+        }
+    }
     let err = command
         .args(args)
         .env("ZWINGER_PROFILE", &p.name)
@@ -165,6 +218,71 @@ fn run(opened: &zwinger::inputs::Opened, path: &Path, cmd: &str, args: &[String]
     } else {
         126
     })
+}
+
+/// The supervisor of a run with `network.allow`: receive the socket the session listens on in
+/// its network namespace, confine this process to what the proxy needs, serve the proxy there,
+/// and leave with the session's exit status. If the proxy cannot start, the session never
+/// execs: it waits for `proxy_ready`, and the bridge is shut instead. Once confined, Landlock's
+/// signal scoping keeps this process from signalling the session, so shutting the bridge, not
+/// SIGKILL, is what ends it.
+#[cfg(target_os = "linux")]
+fn supervise(
+    name: &str,
+    child: i32,
+    bridge: &std::os::unix::net::UnixStream,
+    policy: zwinger::proxy::Policy,
+    log: (std::fs::File, std::path::PathBuf),
+) -> ExitCode {
+    use zwinger::linux::{kill_session, wait_session};
+    let status = |code: i32| ExitCode::from(u8::try_from(code).unwrap_or(1));
+    // End the session before it execs: it reads EOF on the bridge and refuses. SIGKILL as
+    // well, which only works while this process is not yet confined.
+    let stop = || {
+        let _ = bridge.shutdown(std::net::Shutdown::Both);
+        kill_session(child);
+        wait_session(child);
+    };
+    zwinger::linux::ignore_terminal_signals();
+    let listener = match zwinger::linux::receive_listener(bridge) {
+        Ok(Some(l)) => l,
+        // The session refused before it listened, and said why.
+        Ok(None) => return status(wait_session(child)),
+        Err(e) => {
+            stop();
+            return refuse(&e);
+        }
+    };
+    if let Err(e) = zwinger::linux::confine_proxy() {
+        stop();
+        return refuse(&e);
+    }
+    let (file, path) = log;
+    let audit = zwinger::proxy::AuditLog::start(Box::new(file));
+    let serving = audit.clone();
+    let started = std::thread::Builder::new()
+        .name("proxy".into())
+        .spawn(move || zwinger::proxy::serve_on(listener, policy, serving));
+    if let Err(e) = started
+        .map_err(|e| e.to_string())
+        .and_then(|_| zwinger::linux::proxy_ready(bridge))
+    {
+        stop();
+        return refuse(&format!("network.allow: the proxy did not start: {e}"));
+    }
+    eprintln!(
+        "zwinger: {name}: proxy serving the session's 127.0.0.1:{}, audit log {}",
+        zwinger::linux::SESSION_PROXY_PORT,
+        path.display()
+    );
+    let code = wait_session(child);
+    if !audit.finish(std::time::Duration::from_secs(2)) {
+        eprintln!(
+            "zwinger: {name}: the proxy's audit log {} was not flushed at the end",
+            path.display()
+        );
+    }
+    status(code)
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]

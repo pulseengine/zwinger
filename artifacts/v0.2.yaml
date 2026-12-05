@@ -558,9 +558,11 @@ artifacts:
   - id: REQ-ZW-057
     type: requirement
     title: "A profile beyond a size or nesting limit is refused before it is parsed"
-    status: proposed
+    status: approved
+    release: v0.2.0
     description: >
-      Proposed, 2026-12-04, from the measured stack overflow on a deeply nested profile. zwinger refuses (exit 78, with a refusal record) a
+      Approved by the owner for v0.2.0, 2026-12-04 (option A, through the coordinator). Proposed
+      the same day, from the measured stack overflow on a deeply nested profile. zwinger refuses (exit 78, with a refusal record) a
       profile larger than a fixed size or nested deeper than a fixed depth, checked before
       rivet-yaml parses it, so no profile text can overflow the stack. An adversarial test
       feeds the measured cases (flow sequences 20,000 deep, the alias bomb) and requires exit
@@ -573,9 +575,11 @@ artifacts:
   - id: REQ-ZW-058
     type: requirement
     title: "A session's processes, memory, descriptors and file sizes are limited as the profile says"
-    status: proposed
+    status: approved
+    release: v0.2.0
     description: >
-      Proposed, 2026-12-04, for zwinger#30 and SC-ZW-14. A profile may set limits on processes,
+      Approved by the owner for v0.2.0, 2026-12-04 (option A, through the coordinator). Proposed
+      the same day for zwinger#30 and SC-ZW-14. A profile may set limits on processes,
       memory, open descriptors and file size. On Linux they are enforced with a cgroup v2
       subtree where one is delegated (pids.max, memory.max), and with setrlimit otherwise;
       RLIMIT_NPROC counts every process of the user, so it is not used as a per-session limit.
@@ -590,6 +594,7 @@ artifacts:
     type: design-decision
     title: "Overload trips to refuse, and the proxy's limits are fixed, not set by the profile"
     status: approved
+    release: v0.2.0
     description: >
       Taken 2026-12-04 while building the denial-of-service limits the owner asked for.
     decision: >
@@ -605,6 +610,89 @@ artifacts:
       answers carry their own reasons so an operator can tell them from policy, which takes
       away the agent's argument that the sandbox is broken. Fixed limits keep the trusted base
       small; making them configurable is a later choice if a real workload needs it.
+    links:
+      - type: satisfies
+        target: REQ-ZW-056
+
+  - id: DD-ZW-032
+    type: design-decision
+    title: "Linux egress: the session binds the proxy's socket in its own network namespace, and a confined supervisor serves it"
+    status: approved
+    release: v0.2.0
+    description: >
+      Owner decisions, 2026-12-04: option A of zwinger#14 (a user and network namespace with only
+      loopback), built with a passed socket rather than a forwarder process, and with the proxy
+      itself confined.
+    decision: >
+      With network.allow, zwinger run forks. The child unshares a user and network namespace,
+      brings up lo, listens on 127.0.0.1:3128 there and passes that socket to the parent over a
+      socket pair; it then confines itself (Landlock TCP connect to 3128 only, no bind) and execs
+      only after the parent reports the proxy serving. The parent confines itself to what the
+      proxy needs (read-only system trees without execute, no writes, TCP connect to 443 and 53,
+      signals scoped to itself, the seccomp filter with every family allowed) and serves the
+      proxy on the passed socket, connecting out from the host's network. The session dies with
+      the supervisor (PR_SET_PDEATHSIG). The audit log is a file beside the run's event.
+    rationale: >
+      The namespace closes address and port by construction: the session has no route but
+      loopback, where only the proxy listens. Passing the socket puts no code in the session's
+      domain and relays each byte once, where a forwarder would add a process the session can
+      kill and a second copy of every byte. The proxy parses bytes the session controls, so it
+      must not run as the user unconfined: confining it bounds what a parsing bug yields.
+    links:
+      - type: satisfies
+        target: REQ-ZW-054
+      - type: satisfies
+        target: REQ-ZW-056
+
+  - id: DD-ZW-033
+    type: design-decision
+    title: "zwinger-core: the decision code as a no_std, no-allocation, sans-IO crate behind a synchronous WIT world"
+    status: approved
+    release: v0.2.0
+    description: >
+      Owner decisions, 2026-12-04, after weighing no_std, WebAssembly and streams for the egress
+      proxy. Not built yet.
+    decision: >
+      The exact host match, the public-address check and the TLS ClientHello parser move into a
+      zwinger-core crate: no_std, no allocation after start, fixed buffers and connection slots,
+      written as state machines that take bytes and return a step (need more, decide, refuse).
+      The std proxy drives it natively. Its interface is a synchronous WIT world, decide. The same
+      crate is also built to WebAssembly and dissolved through meld, loom and synth into native
+      code, with no runtime; the native Rust build stays as the reference, and any disagreement
+      between the two fails CI. A P3 stream world (filter-stream) is a later step, waiting on
+      meld's ADR-10 step 6 (meld#666, meld#692), synth's async lowering and kiln#621.
+    rationale: >
+      Pure decision code is what synth's proved i32 and i64 selection covers, and a sans-IO core
+      runs unchanged under threads, an event loop, a sync export, a later stream export or a gale
+      partition. Fixed slots make the denial-of-service limits bounds known at build time. Two
+      builds of one source give a differential oracle neither build has alone.
+    links:
+      - type: satisfies
+        target: REQ-ZW-054
+      - type: satisfies
+        target: REQ-ZW-056
+
+  - id: DD-ZW-034
+    type: design-decision
+    title: "The dissolved zwinger-core runs in a gale host process that zwinger's supervisor starts"
+    status: approved
+    release: v0.2.0
+    description: >
+      Owner decisions, 2026-12-04: gale's POSIX host port contains the dissolved core, and on
+      the seam gale#579 the owner chose gale's option "process" over zwinger's "library".
+      zwinger's needs from synth are on synth#1811 (AArch64 embedder-protects, x86-64 linear
+      memory).
+    decision: >
+      zwinger does not build its own mprotect arena for the dissolved core. gale ships a small
+      host process that runs it as a tenant of the POSIX port; zwinger's supervisor starts one,
+      and decisions cross a pipe. A tenant fault ends only that process, and the proxy refuses
+      what it cannot get a decision for. This starts once gale's milestone 2 runs dissolved
+      objects. Until then, and on targets synth cannot compile, the native core runs in the
+      proxy.
+    rationale: >
+      One containment mechanism, verified and declared once in gale, serves both repos; gale
+      already depends on zwinger for authority containment (zwinger#80). The confined proxy
+      process stays the containment in every case.
     links:
       - type: satisfies
         target: REQ-ZW-056

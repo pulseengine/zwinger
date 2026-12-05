@@ -28,7 +28,16 @@ exclude_re = [
     # they enforce is checked end to end by tests/linux.rs (the protect_* tests), which must run
     # their checks, not skip, where CI sets ZWINGER_REQUIRE_USERNS=1. The plan they carry out,
     # src/protect.rs, is unit-tested.
-    '\bsys::(protect_mounts|mount|read_only_recursive|mount_namespace_probe|probe_child|cstring)\b',
+    '\bsys::(namespaces|mount|read_only_recursive|namespace_probe|probe_child|cstring)\b',
+    # network.allow (REQ-ZW-054): bringing lo up, passing the proxy's socket (sendmsg, recvmsg),
+    # fork with PR_SET_PDEATHSIG, waitpid, kill, signal dispositions, the supervisor's steps that
+    # wrap them, and the proxy's own Landlock and seccomp. Kernel-facing like confine; what they
+    # enforce is checked end to end by tests/linux.rs (network_allow_*, the_supervisor_serving_
+    # the_proxy_is_itself_confined), which must run their checks, not skip, where CI sets
+    # ZWINGER_REQUIRE_USERNS=1. The plan (plan_in's egress, explain, the summary), the namespace
+    # flags and the seccomp program they install are gated.
+    '\bsys::(loopback_up|send_fd|recv_fd|fork_with_parent_death|wait_exit|kill|ignore_terminal_signals)\b',
+    '\b(fork_supervisor|receive_listener|proxy_ready|await_proxy|wait_session|kill_session|ignore_terminal_signals|confine_proxy)\b',
     # cfg'd out on the Linux mutants job: macOS's home_dir (tested on the macOS runner by
     # src/profile.rs a_leading_tilde_...) and the fallback for platforms with no backend. The
     # decision both backends share, passwd_found, is gated.

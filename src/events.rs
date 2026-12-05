@@ -215,6 +215,19 @@ impl Pending {
         Ok(Pending { file, path })
     }
 
+    /// Create a file beside the event, named like it with `ext` in place of `yaml` (mode 0600),
+    /// for a log written by a process outside the session, such as the proxy's.
+    pub fn sibling(&self, ext: &str) -> std::io::Result<(std::fs::File, PathBuf)> {
+        use std::os::unix::fs::OpenOptionsExt;
+        let path = self.path.with_extension(ext);
+        let file = std::fs::OpenOptions::new()
+            .append(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&path)?;
+        Ok((file, path))
+    }
+
     /// Remove the still-empty file, before the session is confined.
     fn discard(self) {
         let _ = std::fs::remove_file(&self.path);
@@ -385,7 +398,9 @@ mod tests {
             plan(&p).unwrap_err()
         };
         assert_eq!(
-            category(&refusal("network:\n  allow: [github.com]\n".into())),
+            category(&refusal(
+                "network:\n  allow_loopback_ports: [8443]\n".into()
+            )),
             "network"
         );
         assert_eq!(

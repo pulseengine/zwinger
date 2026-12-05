@@ -6,7 +6,7 @@
 zwinger proxy --listen 127.0.0.1:8443 --allow api.github.com --allow crates.io --log proxy.jsonl
 ```
 
-A session reaches it through the profile's loopback grant (`network.allow_loopback_ports: [8443]` on macOS) and an `HTTPS_PROXY=http://127.0.0.1:8443` setting for the agent. On Linux, routing a session's traffic through the proxy needs the network namespace of #14, which has not landed yet. Until then the proxy filters only clients that choose to use it.
+On Linux, `zwinger run` with `network.allow` in the profile starts the proxy itself, outside the session, and the session has no other route to the network (docs/linux.md, "Host names"). On macOS a session reaches a separately started `zwinger proxy` through the profile's loopback grant (`network.allow_loopback_ports: [8443]`) and an `HTTPS_PROXY=http://127.0.0.1:8443` setting for the agent.
 
 ## What it refuses
 
@@ -57,6 +57,6 @@ Lines go to one writer thread through a queue of 1024, so a slow log never stall
 - It reads only the server name in the ClientHello, not the encrypted stream after it. A CDN that routes by the HTTP `Host` header inside TLS can still be used to reach another of its customers; an allowed host on a shared CDN is trusted that far.
 - Encrypted server names are refused by extension number: ECH (0xfe0d, and the 0xfe00 to 0xfe0f block its drafts used) and ESNI (0xffce). An encrypted-name extension under a new number would pass. The proxy does not refuse unknown extensions, because clients add new ones and random GREASE values routinely, and an allow-list would refuse ordinary clients.
 - It checks the first ClientHello only. After a HelloRetryRequest, TLS 1.3 requires the second ClientHello to carry the same server name, but the proxy relies on the server to enforce that rather than checking it.
-- It does not stop a session that connects to the network directly. That is the profile's `network` section on macOS, and the namespace of #14 on Linux.
-- It does not cap bandwidth. All sessions that share one proxy share its 64 connections, and a session can hold all of them, so run one proxy per session where sessions must not starve each other.
+- It does not stop a session that connects to the network directly. That is the profile's `network` section on macOS, and the session's network namespace on Linux.
+- It does not cap bandwidth. All sessions that share one `zwinger proxy` share its 64 connections, and a session can hold all of them, so run one proxy per session where sessions must not starve each other. `zwinger run` on Linux starts one per session.
 - An allowed line is flushed to the file before its tunnel opens, but not synced to disk: a host crash can still lose it.
