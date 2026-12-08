@@ -1835,7 +1835,7 @@ fn limits_hold_in_the_session_and_the_command_cannot_raise_them() {
         format!(
             "ulimit -Sn; ulimit -Hn; ulimit -Hf; \
              if ulimit -Hn 64 2>/dev/null; then echo raised; else echo kept; fi; \
-             dd if=/dev/zero of='{}' bs=1048576 count=2 2>/dev/null; echo dd=$?",
+             /bin/dd if=/dev/zero of='{}' bs=1048576 count=2; echo dd=$?",
             s(f)
         )
     };
@@ -1848,7 +1848,8 @@ fn limits_hold_in_the_session_and_the_command_cannot_raise_them() {
     // bash counts RLIMIT_FSIZE in 1024-byte blocks.
     assert_eq!(lines[..4], ["37", "37", "1024", "kept"], "{why}");
     assert_ne!(lines[4], "dd=0", "{why}");
-    assert_eq!(std::fs::metadata(&big).unwrap().len(), 1 << 20, "{why}");
+    let len = std::fs::metadata(&big).map(|m| m.len()).ok();
+    assert_eq!(len, Some(1 << 20), "{why}");
     // Negative control: the same script unconfined is held to neither limit.
     let free = sc.path("o/big");
     let o = Command::new("/bin/bash")
