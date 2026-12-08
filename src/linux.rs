@@ -2826,7 +2826,7 @@ mod tests {
         let repo = t.0.join("home/repo");
         let v = require(&pl, Write, &t.0.join("link/x"));
         assert_eq!(v.path, t.0.join("link/x"));
-        assert_eq!(v.resolved, repo.join("x"));
+        assert_eq!(v.resolved, repo.canonicalize().unwrap().join("x"));
         assert!(v.allowed, "{v:?}");
         assert_eq!(v.reason, format!("write {}", repo.display()));
         let v = require(&pl, Write, &repo.join(".claude/settings.json"));
