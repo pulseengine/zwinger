@@ -82,6 +82,88 @@ pub struct Profile {
     /// `self`: only the confined process itself, on every ABI (REQ-ZW-049).
     #[serde(default)]
     pub signals: Signals,
+    /// Resource limits for the session (REQ-ZW-058). A limit the platform cannot enforce is
+    /// refused (exit 78).
+    #[serde(default)]
+    pub limits: Limits,
+}
+
+/// The session's resource limits. Absent means unchanged from what zwinger inherited.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Limits {
+    /// Open file descriptors per process (RLIMIT_NOFILE).
+    #[serde(default)]
+    pub open_files: Option<u64>,
+    /// The largest file a process may write, in MiB (RLIMIT_FSIZE).
+    #[serde(default)]
+    pub file_size_mib: Option<u64>,
+    /// Processes in the session. Needs a delegated cgroup v2 subtree; refused until then.
+    #[serde(default)]
+    pub processes: Option<u64>,
+    /// Memory of the session, in MiB. Needs a delegated cgroup v2 subtree; refused until then.
+    #[serde(default)]
+    pub memory_mib: Option<u64>,
+}
+
+/// A limit zwinger sets with setrlimit, soft and hard.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Rlimit {
+    OpenFiles,
+    FileSize,
+}
+
+impl Limits {
+    /// The per-process limits as (resource, value in the kernel's unit), in a fixed order.
+    pub fn rlimits(&self) -> Vec<(Rlimit, u64)> {
+        let mut v = Vec::new();
+        if let Some(n) = self.open_files {
+            v.push((Rlimit::OpenFiles, n));
+        }
+        if let Some(m) = self.file_size_mib {
+            v.push((Rlimit::FileSize, m << 20));
+        }
+        v
+    }
+
+    /// Refuse a limit this backend cannot enforce for the whole session yet. A cgroup v2 subtree
+    /// is what bounds processes and memory per session; RLIMIT_NPROC counts every process of
+    /// the user, and macOS refuses RLIMIT_AS and RLIMIT_DATA with EINVAL.
+    pub fn refuse_session_wide(&self, why: &str) -> Result<(), String> {
+        for (field, set) in [
+            ("processes", self.processes.is_some()),
+            ("memory_mib", self.memory_mib.is_some()),
+        ] {
+            if set {
+                return Err(format!("limits.{field}: {why}; remove it"));
+            }
+        }
+        Ok(())
+    }
+
+    fn validate(&self) -> Result<(), String> {
+        for (field, v) in [
+            ("open_files", self.open_files),
+            ("file_size_mib", self.file_size_mib),
+            ("processes", self.processes),
+            ("memory_mib", self.memory_mib),
+        ] {
+            if v == Some(0) {
+                return Err(format!(
+                    "limits.{field}: 0 leaves the session unable to run; remove it or raise it"
+                ));
+            }
+        }
+        for (field, v) in [
+            ("file_size_mib", self.file_size_mib),
+            ("memory_mib", self.memory_mib),
+        ] {
+            if v.is_some_and(|m| m > u64::MAX >> 20) {
+                return Err(format!("limits.{field}: too large to count in bytes"));
+            }
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
@@ -394,6 +476,7 @@ impl Profile {
                 ));
             }
         }
+        self.limits.validate()?;
         let mut ports = self.network.allow_loopback_ports.clone();
         ports.sort_unstable();
         if ports.contains(&0) {
@@ -848,6 +931,40 @@ network:
         for name in crate::presets::names() {
             let text = crate::presets::get(name).unwrap();
             assert!(n(text) < MAX_PROFILE_DEPTH / 4, "{name}: {}", n(text));
+        }
+    }
+
+    // rivet: verifies REQ-ZW-058
+    #[test]
+    fn limits_parse_and_zero_overflow_or_unknown_ones_are_refused() {
+        let p = parse("name: s\nlimits: {open_files: 64, file_size_mib: 3}\n").unwrap();
+        assert_eq!(
+            p.limits.rlimits(),
+            vec![(Rlimit::OpenFiles, 64), (Rlimit::FileSize, 3 << 20)]
+        );
+        assert!(p.limits.refuse_session_wide("x").is_ok());
+        assert!(parse("name: s\n").unwrap().limits.rlimits().is_empty());
+        for bad in [
+            "open_files: 0",
+            "file_size_mib: 0",
+            "processes: 0",
+            "memory_mib: 0",
+            "file_size_mib: 17592186044416",
+            "memory_mib: 17592186044416",
+        ] {
+            assert!(invalid(&format!("name: s\nlimits: {{{bad}}}\n")), "{bad}");
+        }
+        // The largest MiB count that fits in bytes is accepted.
+        let max = parse("name: s\nlimits: {file_size_mib: 17592186044415}\n").unwrap();
+        assert_eq!(max.limits.rlimits()[0].1, 17592186044415 << 20);
+        assert!(parse("name: s\nlimits: {cpu: 1}\n").is_err());
+        for (field, text) in [
+            ("processes", "processes: 10"),
+            ("memory_mib", "memory_mib: 10"),
+        ] {
+            let p = parse(&format!("name: s\nlimits: {{{text}}}\n")).unwrap();
+            let e = p.limits.refuse_session_wide("why").unwrap_err();
+            assert_eq!(e, format!("limits.{field}: why; remove it"));
         }
     }
 

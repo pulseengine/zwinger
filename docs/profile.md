@@ -37,6 +37,11 @@ network:
   allow_local_binding: false
   allow_loopback_ports: []   # macOS: TCP ports on this host to connect to under mode none
   unix_sockets: confined     # or unfiltered: AF_UNIX allowed and not confined
+
+limits:                      # each optional; absent leaves the inherited limit
+  open_files: 256            # RLIMIT_NOFILE, soft and hard
+  file_size_mib: 1024        # RLIMIT_FSIZE, soft and hard
+  # processes, memory_mib: refused for now (see Limits)
 ```
 
 Profiles are read by [rivet-yaml](https://github.com/pulseengine/rivet/tree/main/rivet-yaml), the YAML parser rivet uses for every artifact file. It refuses duplicate keys, tags and multi-document files, and reads `yes`/`on` as strings, so a YAML 1.1 boolean is refused rather than guessed. Before parsing, zwinger refuses a profile over 256 KiB, or one nested deeper than 64 levels, counting indentation, `- ` indicators and open brackets (exit 78), so no profile text can overflow the parser's stack. Real profiles nest three levels.
@@ -72,6 +77,12 @@ On Linux a profile with `allow_loopback_ports` is refused (exit 78): Landlock fi
 ## Signals
 
 `signals: sandbox` (the default) leaves signals to the backend: Seatbelt allows them within the same sandbox, and Landlock scopes them to the session from ABI 6 (Linux 6.12) and not at all below it. `signals: self` allows signals only to the session's own process, on every ABI. On Linux a seccomp rule compares the target of `kill`, `tkill`, `tgkill`, `rt_sigqueueinfo` and `rt_tgsigqueueinfo` with the PID zwinger had when it confined, which the command keeps across exec, and refuses `pidfd_send_signal`. It also refuses the calls that make the kernel signal another process later: `fcntl` with `F_SETOWN`, `F_SETOWN_EX` or `F_SETSIG` (the owner of SIGIO and SIGURG, and which signal that is), and `ioctl` with `FIOSETOWN`, `SIOCSPGRP` or `TIOCSIG`. Each fails with EPERM. A process the session forks keeps the filter with the session's PID, so it can signal nothing, itself included. If the session exits first and the kernel reuses its PID, below ABI 6 that process can signal the PID's new holder; from ABI 6 Landlock's scoping refuses it. A host runtime closes that by ending the session's descendants with it (a process group or a cgroup). On macOS Seatbelt allows signals whose target is the signalling process, and measured on the macOS runner that also matches its own children: signal 0 and SIGTERM to a forked child both succeed. zwinger reports this in the startup line and the event record as not enforced ("signals to the process's own children"); signals to any other process are refused. Whether Seatbelt applies that rule to SIGIO from an `F_SETOWN` owner is not measured. The `tenant` preset sets it: one process a host runtime starts per tenant, with its own binary, the shared libraries, no network and its own signals.
+
+## Limits
+
+`limits.open_files` and `limits.file_size_mib` set RLIMIT_NOFILE and RLIMIT_FSIZE, soft and hard, before exec, so the command cannot raise them again. Where the inherited hard limit is already lower, it is kept. A write past `file_size_mib` fails with EFBIG or ends the writer with SIGXFSZ. A value of 0 is refused when the profile loads.
+
+`limits.processes` and `limits.memory_mib` are refused (exit 78) on both platforms for now. A per-session bound on them needs a cgroup v2 subtree, which the Linux backend does not create yet. RLIMIT_NPROC counts every process of the user, not the session's. On macOS, setrlimit refuses RLIMIT_AS and RLIMIT_DATA with EINVAL (measured with `ulimit -v` and `ulimit -d`), so there is no per-process memory limit to set either. A profile that sets either one is refused rather than run unbounded.
 
 ## Per-session temporary directory
 

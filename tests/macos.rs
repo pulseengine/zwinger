@@ -1106,3 +1106,51 @@ fn a_protected_directory_stays_read_only_with_a_protected_file_below_it() {
         assert!(!o.status.success(), "{op} was allowed");
     }
 }
+
+// rivet: verifies REQ-ZW-058
+#[test]
+fn limits_hold_in_the_session_and_the_command_cannot_raise_them() {
+    let sc = Scene::new("limits: {open_files: 37, file_size_mib: 1}\n");
+    let script = |f: &Path| {
+        format!(
+            "ulimit -Sn; ulimit -Hn; ulimit -Hf; \
+             if ulimit -Hn 64 2>/dev/null; then echo raised; else echo kept; fi; \
+             dd if=/dev/zero of='{}' bs=1048576 count=2 2>/dev/null; echo dd=$?",
+            s(f)
+        )
+    };
+    let big = sc.path("w/big");
+    let o = sc.run(&["/bin/bash", "-c", &script(&big)]);
+    let out = String::from_utf8_lossy(&o.stdout).into_owned();
+    let lines: Vec<&str> = out.lines().collect();
+    let why = format!("{out}{}", String::from_utf8_lossy(&o.stderr));
+    assert_eq!(lines.len(), 5, "{why}");
+    // bash counts RLIMIT_FSIZE in 1024-byte blocks.
+    assert_eq!(lines[..4], ["37", "37", "1024", "kept"], "{why}");
+    assert_ne!(lines[4], "dd=0", "{why}");
+    assert_eq!(std::fs::metadata(&big).unwrap().len(), 1 << 20, "{why}");
+    // Negative control: the same script unconfined is held to neither limit.
+    let free = sc.path("o/big");
+    let o = Command::new("/bin/bash")
+        .args(["-c", &script(&free)])
+        .output()
+        .unwrap();
+    let out = String::from_utf8_lossy(&o.stdout).into_owned();
+    let lines: Vec<&str> = out.lines().collect();
+    assert_ne!(lines[0], "37", "{out}");
+    assert_eq!(lines[4], "dd=0", "{out}");
+    assert_eq!(std::fs::metadata(&free).unwrap().len(), 2 << 20, "{out}");
+}
+
+// rivet: verifies REQ-ZW-058
+#[test]
+fn process_and_memory_limits_are_refused_until_enforced_per_session() {
+    for l in ["processes: 100", "memory_mib: 512"] {
+        let sc = Scene::new(&format!("limits: {{{l}}}\n"));
+        let o = sc.check();
+        let err = String::from_utf8_lossy(&o.stderr);
+        assert_eq!(o.status.code(), Some(78), "{l}: {err}");
+        let field = l.split(':').next().unwrap();
+        assert!(err.contains(&format!("limits.{field}:")), "{l}: {err}");
+    }
+}

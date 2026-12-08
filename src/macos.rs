@@ -248,6 +248,10 @@ fn carve_inside_write(plan: &Plan) -> Option<String> {
 
 /// Resolve the profile's paths and refuse what Seatbelt cannot enforce as written.
 pub fn plan(p: &Profile) -> Result<Plan, String> {
+    p.limits.refuse_session_wide(
+        "macOS has no per-session process or memory limit: RLIMIT_NPROC counts every process of \
+         the user, and setrlimit refuses RLIMIT_AS and RLIMIT_DATA (EINVAL)",
+    )?;
     if !p.network.allow.is_empty() {
         return Err(format!(
             "network.allow lists {} host(s); Seatbelt filters by address and port, not host \
@@ -654,6 +658,9 @@ pub fn confine(p: &Profile, session_sockets: &Path) -> Result<Plan, String> {
     enforce::close_inherited_on_exec()?;
     // No core file (REQ-ZW-052): soft and hard limit 0, kept across exec.
     enforce::core_limit_zero()?;
+    for (r, v) in p.limits.rlimits() {
+        enforce::set_limit(r, v)?;
+    }
     enforce::apply(&policy)?;
     Ok(plan)
 }
@@ -706,6 +713,39 @@ mod enforce {
         if unsafe { libc::setrlimit(libc::RLIMIT_CORE, &lim) } != 0 {
             return Err(format!(
                 "setrlimit(RLIMIT_CORE): {}; refusing",
+                std::io::Error::last_os_error()
+            ));
+        }
+        Ok(())
+    }
+
+    /// Lower `r` to `value`, soft and hard, so the command cannot raise it again (REQ-ZW-058). A
+    /// hard limit already below `value` is kept.
+    pub fn set_limit(r: crate::profile::Rlimit, value: u64) -> Result<(), String> {
+        let (res, name) = match r {
+            crate::profile::Rlimit::OpenFiles => (libc::RLIMIT_NOFILE, "RLIMIT_NOFILE"),
+            crate::profile::Rlimit::FileSize => (libc::RLIMIT_FSIZE, "RLIMIT_FSIZE"),
+        };
+        let mut cur = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        // SAFETY: getrlimit writes one struct owned by this frame.
+        if unsafe { libc::getrlimit(res, &mut cur) } != 0 {
+            return Err(format!(
+                "getrlimit({name}): {}; refusing",
+                std::io::Error::last_os_error()
+            ));
+        }
+        let v = value.min(cur.rlim_max);
+        let lim = libc::rlimit {
+            rlim_cur: v,
+            rlim_max: v,
+        };
+        // SAFETY: setrlimit reads one struct owned by this frame.
+        if unsafe { libc::setrlimit(res, &lim) } != 0 {
+            return Err(format!(
+                "setrlimit({name}, {v}): {}; refusing",
                 std::io::Error::last_os_error()
             ));
         }
