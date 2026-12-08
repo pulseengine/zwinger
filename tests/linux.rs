@@ -1831,11 +1831,15 @@ fn network_allow_without_a_place_for_the_audit_log_is_refused() {
 #[test]
 fn limits_hold_in_the_session_and_the_command_cannot_raise_them() {
     let sc = Scene::new("limits: {open_files: 37, file_size_mib: 1}\n");
+    // The source is in the read tree: the profile grants no device but /dev/null.
+    let src = sc.path("r/two-mib");
+    std::fs::write(&src, vec![0u8; 2 << 20]).unwrap();
     let script = |f: &Path| {
         format!(
             "ulimit -Sn; ulimit -Hn; ulimit -Hf; \
              if ulimit -Hn 64 2>/dev/null; then echo raised; else echo kept; fi; \
-             /bin/dd if=/dev/zero of='{}' bs=1048576 count=2; echo dd=$?",
+             /bin/dd if='{}' of='{}' bs=1048576 count=2; echo dd=$?",
+            s(&src),
             s(f)
         )
     };
