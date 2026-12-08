@@ -69,7 +69,7 @@ Outside zwinger's code, it trusts:
 - `serde v1.0.229`
 - `serde_core v1.0.229`
 - `serde_derive v1.0.229 (proc-macro)`
-- `serde_json v1.0.154`
+- `serde_json v1.0.157`
 - `sha2 v0.11.1`
 - `syn v2.0.119`
 - `syn v3.0.10`
