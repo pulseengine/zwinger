@@ -591,6 +591,53 @@ pub fn loopback_rules(ports: &[u16]) -> String {
     s
 }
 
+/// `check --require` on the macOS plan: grants, the `deny_read` trees and the read exceptions
+/// inside them, and `protect`, decided as the policy's rule order decides them
+/// (`profile::decide`).
+pub fn require(
+    plan: &Plan,
+    access: crate::profile::Access,
+    path: &Path,
+) -> crate::profile::Verdict {
+    use crate::profile::Rule;
+    fn grants(gs: &[Grant]) -> Vec<Rule<'_>> {
+        gs.iter()
+            .map(|g| Rule {
+                field: g.field,
+                stated: &g.stated,
+                resolved: &g.resolved,
+            })
+            .collect()
+    }
+    let deny_read: Vec<Rule> = plan
+        .deny_read
+        .iter()
+        .map(|d| Rule {
+            field: "deny_read",
+            stated: &d.stated,
+            resolved: &d.resolved,
+        })
+        .collect();
+    let protect: Vec<Rule> = plan
+        .protect
+        .iter()
+        .map(|p| Rule {
+            field: "protect",
+            stated: &p.stated,
+            resolved: &p.resolved,
+        })
+        .collect();
+    crate::profile::decide(
+        access,
+        path,
+        &resolve(path),
+        &grants(&plan.read),
+        &grants(&plan.write),
+        &deny_read,
+        &protect,
+    )
+}
+
 /// The single startup line written to stderr.
 pub fn summary(p: &Profile, plan: &Plan) -> String {
     let network = match p.network.mode {
@@ -987,6 +1034,34 @@ mod tests {
         std::os::unix::fs::symlink(t.0.join("home/.ssh/k.pub"), t.0.join("pub")).unwrap();
         let p = profile(&t, "read: [\"@/pub\"]\ndeny_read: [\"@/home/.ssh\"]\n");
         assert!(plan(&p).is_err());
+    }
+
+    #[test]
+    fn require_follows_denials_exceptions_symlinks_and_protect() {
+        use crate::profile::Access::{Read, Write};
+        let t = tree();
+        std::fs::write(t.0.join("home/.ssh/id"), "k").unwrap();
+        std::os::unix::fs::symlink(t.0.join("home/repo"), t.0.join("link")).unwrap();
+        let p = profile(
+            &t,
+            "read: [\"@/home\", \"@/home/.ssh/k.pub\"]\nwrite: [\"@/home/repo\"]\n\
+             deny_read: [\"@/home/.ssh\"]\nprotect: [\"@/home/repo/.claude\"]\n",
+        );
+        let pl = plan(&p).unwrap();
+        let ssh = t.0.join("home/.ssh");
+        let v = require(&pl, Read, &ssh.join("id"));
+        assert_eq!(
+            (v.allowed, v.reason),
+            (false, format!("deny_read {}", ssh.display()))
+        );
+        assert!(require(&pl, Read, &ssh.join("k.pub")).allowed);
+        assert!(require(&pl, Read, &t.0.join("home/notes")).allowed);
+        let v = require(&pl, Write, &t.0.join("link/x"));
+        assert_eq!(v.resolved, t.0.join("home/repo/x"));
+        assert!(v.allowed, "{v:?}");
+        let v = require(&pl, Write, &t.0.join("home/repo/.claude/s.json"));
+        assert!(!v.allowed && v.reason.starts_with("protect "), "{v:?}");
+        assert!(!require(&pl, Write, &t.0.join("home/notes")).allowed);
     }
 
     #[test]

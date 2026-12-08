@@ -756,6 +756,43 @@ pub fn explain(p: &Profile, plan: &Plan, what: &str) -> Vec<String> {
     out
 }
 
+/// `check --require` on the Linux plan: Landlock only grants, so no denial is a rule, and
+/// `protect` takes writing back.
+pub fn require(
+    plan: &Plan,
+    access: crate::profile::Access,
+    path: &Path,
+) -> crate::profile::Verdict {
+    use crate::profile::Rule;
+    fn rules(gs: &[Grant]) -> Vec<Rule<'_>> {
+        gs.iter()
+            .map(|g| Rule {
+                field: g.field,
+                stated: &g.stated,
+                resolved: &g.resolved,
+            })
+            .collect()
+    }
+    let protect: Vec<Rule> = plan
+        .protect
+        .iter()
+        .map(|p| Rule {
+            field: "protect",
+            stated: &p.stated,
+            resolved: &p.resolved,
+        })
+        .collect();
+    crate::profile::decide(
+        access,
+        path,
+        &resolve(path),
+        &rules(&plan.read),
+        &rules(&plan.write),
+        &[],
+        &protect,
+    )
+}
+
 /// One classic-BPF instruction, laid out as `struct sock_filter`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Insn {
@@ -2773,6 +2810,30 @@ mod tests {
         );
         assert_eq!(o.len(), 4);
         assert_eq!(o[3], "execute: denied (no read or write grant covers it)");
+    }
+
+    #[test]
+    fn require_answers_from_the_plan_through_symlinks_and_protect() {
+        use crate::profile::Access::{Read, Write};
+        let t = tree();
+        std::fs::create_dir_all(t.0.join("home/repo/.claude")).unwrap();
+        std::os::unix::fs::symlink(t.0.join("home/repo"), t.0.join("link")).unwrap();
+        let pr = profile(
+            &t,
+            "read: [\"@/home\"]\nwrite: [\"@/home/repo\"]\nprotect: [\"@/home/repo/.claude\"]\n",
+        );
+        let pl = plan(&pr).unwrap();
+        let repo = t.0.join("home/repo");
+        let v = require(&pl, Write, &t.0.join("link/x"));
+        assert_eq!(v.path, t.0.join("link/x"));
+        assert_eq!(v.resolved, repo.join("x"));
+        assert!(v.allowed, "{v:?}");
+        assert_eq!(v.reason, format!("write {}", repo.display()));
+        let v = require(&pl, Write, &repo.join(".claude/settings.json"));
+        assert!(!v.allowed && v.reason.starts_with("protect "), "{v:?}");
+        assert!(require(&pl, Read, &repo.join(".claude/settings.json")).allowed);
+        assert!(!require(&pl, Write, &t.0.join("home/.ssh/k")).allowed);
+        assert!(!require(&pl, Read, &t.0.join("usr/bin")).allowed);
     }
 
     #[test]

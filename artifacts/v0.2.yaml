@@ -701,3 +701,49 @@ artifacts:
     links:
       - type: satisfies
         target: REQ-ZW-056
+
+  - id: REQ-ZW-059
+    type: requirement
+    title: "check can assert the accesses a deployment needs, and names the symlink target it denies"
+    status: proposed
+    release: v0.2.0
+    description: >
+      Proposed 2026-12-08 from smithy's rollout of agent sessions. A profile that loads and
+      plans still left a session without ~/.cargo, because ~/.cargo had become a symlink to a
+      tree the profile did not grant; it surfaced as a nightly alert, not a failed apply.
+      `zwinger check PROFILE --require read:PATH --require write:PATH` answers each access from
+      the plan run would enforce, after the same symlink resolution, and exits 1 when one is not
+      granted (0 when all are, 78 when run would refuse, 2 on a usage error). Each answer names
+      the resolved path when it differs and the rule that decides: the grant, the deny_read, the
+      protect entry, or that no grant covers it. With `--format json` the answers are in the
+      `requires` field of the zwinger-check/1 object. A deployment tool gates an apply on the
+      exit status. Test: for one profile with symlinks into and out of granted trees and a read
+      exception inside a deny_read, every answer equals what a confined shell then gets, on
+      Linux and on macOS.
+
+  - id: DD-ZW-035
+    type: design-decision
+    title: "check --require decides from the plan by the innermost rule, and checks that against the kernel in tests"
+    status: proposed
+    release: v0.2.0
+    description: >
+      Taken 2026-12-08 while building REQ-ZW-059.
+    decision: >
+      `check` does not probe the kernel: it confines nothing, and a probe would need a confined
+      child per access. It answers from the backend's resolved plan with one rule shared by both
+      backends (profile::decide): the innermost rule covering the resolved path decides, and
+      protect takes writing back. On Linux the plan only grants (deny_read is enforced by
+      omission); on macOS the policy emits grants, denials, read exceptions and denials inside
+      them in that order, and plan refuses the overlaps that would break nesting, so the
+      innermost rule is the last one Seatbelt matches. Paths every session gets from the base
+      policy count as denied, so an answer errs towards a reported gap.
+    rationale: >
+      The answer reports and does not enforce: Landlock and Seatbelt still decide every access,
+      so a wrong answer can fail a rollout or let one through that then fails at run time, but it
+      cannot widen what a session may do. The oracle for the rule is therefore the kernel itself:
+      tests/linux.rs and tests/macos.rs compare every answer with the access a confined shell
+      gets. A Verus proof of the innermost-rule property would need a planted-bug control in CI,
+      which is a workflow change for the owner; it is left as a follow-up.
+    links:
+      - type: satisfies
+        target: REQ-ZW-059

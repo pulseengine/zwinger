@@ -189,6 +189,132 @@ pub(crate) fn passwd_found(rc: i32, entry: bool, dir: bool) -> bool {
     rc == 0 && entry && dir
 }
 
+/// An access `check --require` asserts the session will have.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Access {
+    Read,
+    Write,
+}
+
+impl Access {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Access::Read => "read",
+            Access::Write => "write",
+        }
+    }
+}
+
+/// Parse a `--require` argument: `read:PATH` or `write:PATH`, PATH absolute or `~/...` (expanded
+/// from the password database, as profile paths are).
+pub fn parse_requirement(arg: &str) -> Result<(Access, PathBuf), String> {
+    let (access, path) = match arg.split_once(':') {
+        Some(("read", p)) => (Access::Read, p),
+        Some(("write", p)) => (Access::Write, p),
+        _ => {
+            return Err(format!("--require {arg}: expected read:PATH or write:PATH"));
+        }
+    };
+    let expanded = expand_home(Path::new(path))?;
+    if !expanded.is_absolute() {
+        return Err(format!(
+            "--require {arg}: the path must be absolute or start with ~/"
+        ));
+    }
+    Ok((access, normalize(&expanded)))
+}
+
+/// One rule that can decide a path: a grant or a denial, as stated and as resolved.
+#[derive(Debug, Clone, Copy)]
+pub struct Rule<'a> {
+    pub field: &'static str,
+    pub stated: &'a Path,
+    pub resolved: &'a Path,
+}
+
+/// What a backend's plan says about one path, for `check --require`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Verdict {
+    pub access: Access,
+    /// As the requirement named it, after `~/` expansion.
+    pub path: PathBuf,
+    /// What the kernel resolves it to: different when a symlink lies on the way.
+    pub resolved: PathBuf,
+    pub allowed: bool,
+    /// The rule that decides, or why none does.
+    pub reason: String,
+}
+
+/// The deepest rule whose resolved path contains `path`. Two rules that both contain a normal
+/// path are nested (linux::proofs::ancestors_of_a_path_are_nested), so the longest is the
+/// innermost.
+fn innermost<'a>(path: &Path, rules: &[Rule<'a>]) -> Option<Rule<'a>> {
+    rules
+        .iter()
+        .filter(|r| within(path, r.resolved))
+        .max_by_key(|r| r.resolved.as_os_str().len())
+        .copied()
+}
+
+/// Decide `access` to `resolved` from the plan's resolved rules. Both backends' plans make the
+/// innermost covering rule the deciding one:
+/// - Linux (Landlock) only grants; a `deny_read` is enforced by omission, so `deny_read` is
+///   empty, and a read stated inside a denied tree is a grant like any other.
+/// - macOS (Seatbelt, last matching rule wins) emits grants, then denials, then the read
+///   exceptions stated inside a `deny_read`, then denials inside those exceptions, then
+///   `protect`. `plan` refuses a denial inside a write grant, a write grant inside a denial and
+///   a read equal to a `deny_read`, so each later layer lies strictly inside the earlier one,
+///   and the innermost rule is the last one that matches.
+///
+/// `protect` takes writing back wherever it lies. Paths every session gets from the backend's
+/// base policy (the system libraries, /dev/null) are not rules here: they count as denied, so
+/// `--require` errs towards reporting a gap, never towards a grant that is not there.
+pub fn decide(
+    access: Access,
+    path: &Path,
+    resolved: &Path,
+    read: &[Rule],
+    write: &[Rule],
+    deny_read: &[Rule],
+    protect: &[Rule],
+) -> Verdict {
+    let grants: Vec<Rule> = match access {
+        Access::Read => write.iter().chain(read).copied().collect(),
+        Access::Write => write.to_vec(),
+    };
+    let grant = innermost(resolved, &grants);
+    let deny = innermost(resolved, deny_read);
+    let shown = |r: Rule| format!("{} {}", r.field, r.stated.display());
+    let (allowed, reason) = match (grant, deny) {
+        (None, Some(d)) => (false, shown(d)),
+        (None, None) => (
+            false,
+            format!(
+                "no {} grant covers it",
+                if access == Access::Read {
+                    "read or write"
+                } else {
+                    "write"
+                }
+            ),
+        ),
+        (Some(g), Some(d)) if g.resolved.as_os_str().len() <= d.resolved.as_os_str().len() => {
+            (false, shown(d))
+        }
+        (Some(g), _) => match protect.iter().find(|p| within(resolved, p.resolved)) {
+            Some(p) if access == Access::Write => (false, shown(*p)),
+            _ => (true, shown(g)),
+        },
+    };
+    Verdict {
+        access,
+        path: path.to_path_buf(),
+        resolved: resolved.to_path_buf(),
+        allowed,
+        reason,
+    }
+}
+
 #[cfg(target_os = "linux")]
 use crate::linux::home_dir;
 #[cfg(target_os = "macos")]
@@ -446,6 +572,114 @@ impl Profile {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn rule<'a>(field: &'static str, p: &'a str) -> Rule<'a> {
+        Rule {
+            field,
+            stated: Path::new(p),
+            resolved: Path::new(p),
+        }
+    }
+
+    /// decide(access, path) against: read /r, write /w, read exception /o/pub inside
+    /// deny_read /o, deny_read /o/pub/in inside that exception, protect /w/keep.
+    fn decided(access: Access, path: &str) -> (bool, String) {
+        let read = [rule("read", "/r"), rule("read", "/o/pub")];
+        let write = [rule("write", "/w")];
+        let deny = [rule("deny_read", "/o"), rule("deny_read", "/o/pub/in")];
+        let protect = [rule("protect", "/w/keep")];
+        let v = decide(
+            access,
+            Path::new(path),
+            Path::new(path),
+            &read,
+            &write,
+            &deny,
+            &protect,
+        );
+        assert_eq!((v.access, v.path.as_path()), (access, Path::new(path)));
+        (v.allowed, v.reason)
+    }
+
+    #[test]
+    fn require_is_decided_by_the_innermost_rule() {
+        let r = Access::Read;
+        let w = Access::Write;
+        assert_eq!(decided(r, "/r/a"), (true, "read /r".into()));
+        assert_eq!(decided(r, "/w/a"), (true, "write /w".into()));
+        assert_eq!(decided(w, "/w/a"), (true, "write /w".into()));
+        assert_eq!(
+            decided(w, "/r/a"),
+            (false, "no write grant covers it".into())
+        );
+        assert_eq!(
+            decided(r, "/x"),
+            (false, "no read or write grant covers it".into())
+        );
+        // a denial with no grant around it, the exception inside it, a denial inside that
+        assert_eq!(decided(r, "/o/a"), (false, "deny_read /o".into()));
+        assert_eq!(decided(r, "/o/pub/k"), (true, "read /o/pub".into()));
+        assert_eq!(
+            decided(r, "/o/pub/in/k"),
+            (false, "deny_read /o/pub/in".into())
+        );
+        // protect takes writing back, not reading
+        assert_eq!(decided(w, "/w/keep/f"), (false, "protect /w/keep".into()));
+        assert_eq!(decided(r, "/w/keep/f"), (true, "write /w".into()));
+        assert_eq!(decided(w, "/w/keeper"), (true, "write /w".into()));
+        // "/rx" shares a byte prefix with "/r" but is not inside it
+        assert!(!decided(r, "/rx").0);
+    }
+
+    #[test]
+    fn a_grant_and_a_denial_on_the_same_path_deny() {
+        // plan refuses this profile; decide still errs towards denied
+        let v = decide(
+            Access::Read,
+            Path::new("/d/f"),
+            Path::new("/d/f"),
+            &[rule("read", "/d")],
+            &[],
+            &[rule("deny_read", "/d")],
+            &[],
+        );
+        assert_eq!((v.allowed, v.reason.as_str()), (false, "deny_read /d"));
+    }
+
+    #[test]
+    fn the_verdict_keeps_the_path_as_asked_and_decides_on_the_resolved_one() {
+        let v = decide(
+            Access::Read,
+            Path::new("/link/f"),
+            Path::new("/r/f"),
+            &[rule("read", "/r")],
+            &[],
+            &[],
+            &[],
+        );
+        assert_eq!(v.path, Path::new("/link/f"));
+        assert_eq!(v.resolved, Path::new("/r/f"));
+        assert!(v.allowed);
+    }
+
+    #[test]
+    fn requirements_parse_read_and_write_with_absolute_or_home_paths() {
+        assert_eq!(
+            parse_requirement("read:/a//b/").unwrap(),
+            (Access::Read, PathBuf::from("/a/b"))
+        );
+        assert_eq!(
+            parse_requirement("write:/a").unwrap(),
+            (Access::Write, PathBuf::from("/a"))
+        );
+        let (_, home) = parse_requirement("read:~/x").unwrap();
+        assert!(home.is_absolute() && home.ends_with("x"), "{home:?}");
+        for bad in ["exec:/a", "read", "read:a/b", "/a", "read:~"] {
+            assert!(parse_requirement(bad).is_err(), "{bad}");
+        }
+        assert_eq!(Access::Read.as_str(), "read");
+        assert_eq!(Access::Write.as_str(), "write");
+    }
 
     fn parse(t: &str) -> Result<Profile, ProfileError> {
         Profile::parse(Path::new("t.yaml"), t)
