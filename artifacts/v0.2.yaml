@@ -804,7 +804,15 @@ artifacts:
       (which has its own check) component by component, and refuse one that meets a symlink
       whose parent directory, resolved, lies in a write tree. The macOS policy ends with
       (deny file-write* (literal ROOT)) for each write root that is a directory, after protect
-      and before the terminal rule, so files and directories inside stay writable.
+      and before the terminal rule, so files and directories inside stay writable. A write
+      grant to a file is not pinned, since that would stop atomic saves (a rename over the
+      file); a file write root whose stated path ends in a symlink is refused instead, so a
+      session that swaps its file for a link makes the next run refuse rather than grant the
+      link's target. Devices are exempt. After these checks every read and write grant is
+      resolved again and refused if it now resolves elsewhere. The check fails closed: a path
+      it cannot inspect is refused when its parent lies in a write tree. Two sessions running
+      at once over the same write tree can still swap a link and swap it back between the
+      walk and the second resolution; zwinger does not lock the trees.
     rationale: >
       A symlink stated as a write root is not refused: an operator's link such as ~/.cargo on
       another volume is common. Pinning the root keeps the session from turning a real root into

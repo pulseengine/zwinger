@@ -273,6 +273,11 @@ pub fn plan(p: &Profile) -> Result<Plan, String> {
     // DD-ZW-037: nothing the next run grants may go through a link the session could make.
     let trees: Vec<PathBuf> = write.iter().map(|g| g.resolved.clone()).collect();
     crate::profile::refuse_session_links(p, &trees)?;
+    for g in &write {
+        crate::profile::refuse_linked_file_root(g.field, &g.stated, &g.resolved)?;
+    }
+    let all = read.iter().chain(write.iter());
+    crate::profile::refuse_moved(all.map(|g| (g.field, g.stated.as_path(), g.resolved.as_path())))?;
     let mut no_skips = Vec::new();
     let socket_dirs = grants(
         p.unix_socket_dirs.iter().map(|d| ("unix_socket_dirs", d)),

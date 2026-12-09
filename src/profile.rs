@@ -258,22 +258,37 @@ pub fn within(inner: &Path, outer: &Path) -> bool {
 /// The first symlink on `stated` whose parent directory lies in one of `write_trees`
 /// (resolved), so the session could have made or replaced it. Every run resolves its grants
 /// again, so such a link would let a session choose what its next run is granted (DD-ZW-037).
-/// A symlink above every write tree is the operator's and is followed as before.
-pub fn session_link(stated: &Path, write_trees: &[PathBuf]) -> Option<PathBuf> {
+/// A symlink above every write tree is the operator's and is followed as before. A path that
+/// stops existing is not a link (nothing is granted there). Any other error refuses when the
+/// path lies in a write tree.
+pub fn session_link(stated: &Path, write_trees: &[PathBuf]) -> Result<Option<PathBuf>, String> {
     let mut p = PathBuf::new();
     for c in stated.components() {
         p.push(c);
-        let Ok(m) = std::fs::symlink_metadata(&p) else {
-            return None;
+        let m = match std::fs::symlink_metadata(&p) {
+            Ok(m) => m,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            // A path zwinger cannot inspect is refused only where the session could have
+            // made it; elsewhere it is the operator's (a deny_read zwinger itself cannot stat).
+            Err(e) => {
+                let parent = p.parent().unwrap_or(Path::new("/"));
+                return match parent.canonicalize() {
+                    Ok(d) if !write_trees.iter().any(|w| within(&d, w)) => Ok(None),
+                    _ => Err(format!("{}: {e}; refusing", p.display())),
+                };
+            }
         };
         if m.file_type().is_symlink() {
-            let parent = p.parent()?.canonicalize().ok()?;
+            let parent = p.parent().unwrap_or(Path::new("/"));
+            let parent = parent
+                .canonicalize()
+                .map_err(|e| format!("{}: {e}; refusing", parent.display()))?;
             if write_trees.iter().any(|w| within(&parent, w)) {
-                return Some(p);
+                return Ok(Some(p));
             }
         }
     }
-    None
+    Ok(None)
 }
 
 /// Refuse every path the profile states, other than `protect` (which has its own, stricter
@@ -284,7 +299,7 @@ pub fn refuse_session_links(p: &Profile, write_trees: &[PathBuf]) -> Result<(), 
             continue;
         }
         for stated in paths {
-            if let Some(link) = session_link(stated, write_trees) {
+            if let Some(link) = session_link(stated, write_trees)? {
                 return Err(format!(
                     "{field}: {} goes through the symlink {}, which lies in a write tree, so \
                      the session could point it elsewhere for the next run; name the target \
@@ -293,6 +308,52 @@ pub fn refuse_session_links(p: &Profile, write_trees: &[PathBuf]) -> Result<(), 
                     link.display()
                 ));
             }
+        }
+    }
+    Ok(())
+}
+
+/// A write grant to a file whose stated path ends in a symlink. A grant on a file covers its
+/// own node, so on macOS a session could replace the file with a link; refusing such a link
+/// turns that into a refused next run, not a redirected grant (DD-ZW-037). Devices are
+/// exempt: no grant lets the session replace a node in /dev.
+pub fn refuse_linked_file_root(field: &str, stated: &Path, resolved: &Path) -> Result<(), String> {
+    use std::os::unix::fs::FileTypeExt;
+    let Ok(target) = std::fs::metadata(resolved) else {
+        return Ok(());
+    };
+    let t = target.file_type();
+    if t.is_dir() || t.is_char_device() || t.is_block_device() {
+        return Ok(());
+    }
+    match std::fs::symlink_metadata(stated) {
+        Ok(m) if m.file_type().is_symlink() => Err(format!(
+            "{field}: {} is a symlink to the file {}; a write grant to a file must name the \
+             file itself",
+            stated.display(),
+            resolved.display()
+        )),
+        _ => Ok(()),
+    }
+}
+
+/// Resolve each grant again after the checks above and refuse one that now resolves elsewhere,
+/// so the plan is not built on a link swapped while it was checked (DD-ZW-037).
+pub fn refuse_moved<'a>(
+    grants: impl Iterator<Item = (&'static str, &'a Path, &'a Path)>,
+) -> Result<(), String> {
+    for (field, stated, resolved) in grants {
+        let again = stated
+            .canonicalize()
+            .map_err(|e| format!("{field}: {}: {e}; refusing", stated.display()))?;
+        if again != resolved {
+            return Err(format!(
+                "{field}: {} resolved to {} and then to {}; it changed while zwinger checked \
+                 it, refusing",
+                stated.display(),
+                resolved.display(),
+                again.display()
+            ));
         }
     }
     Ok(())
@@ -1234,7 +1295,7 @@ network:
         symlink(root.join("elsewhere"), root.join("w/vendor")).unwrap();
         symlink(root.join("w"), root.join("op")).unwrap();
         let trees = vec![root.join("w").canonicalize().unwrap()];
-        let found = |p: &str| session_link(&root.join(p), &trees);
+        let found = |p: &str| session_link(&root.join(p), &trees).unwrap();
         assert_eq!(found("w/vendor/x"), Some(root.join("w/vendor")));
         assert_eq!(found("w/vendor"), Some(root.join("w/vendor")));
         assert_eq!(found("w/real"), None);
@@ -1243,7 +1304,7 @@ network:
         assert_eq!(found("op/vendor"), Some(root.join("op/vendor")));
         assert_eq!(found("absent/x"), None);
         // Negative control: with no write tree, the same link is nobody's to change.
-        assert_eq!(session_link(&root.join("w/vendor/x"), &[]), None);
+        assert_eq!(session_link(&root.join("w/vendor/x"), &[]), Ok(None));
         let w = root.join("w");
         let text = format!(
             "name: s\nwrite: [{w:?}]\nread_if_present: [{:?}]\n",
@@ -1257,6 +1318,45 @@ network:
         );
         let text = format!("name: s\nwrite: [{w:?}]\nread: [{:?}]\n", w.join("real"));
         assert!(refuse_session_links(&parse(&text).unwrap(), &trees).is_ok());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    // rivet: verifies REQ-ZW-060
+    #[test]
+    fn a_file_write_root_through_a_link_and_a_grant_that_moved_are_refused() {
+        use std::os::unix::fs::symlink;
+        let root = std::env::temp_dir().join(format!("zw-fr-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("d")).unwrap();
+        std::fs::write(root.join("f"), "x").unwrap();
+        symlink(root.join("f"), root.join("lf")).unwrap();
+        symlink(root.join("d"), root.join("ld")).unwrap();
+        let rf = root.join("f").canonicalize().unwrap();
+        let rd = root.join("d").canonicalize().unwrap();
+        let e = refuse_linked_file_root("write", &root.join("lf"), &rf).unwrap_err();
+        assert!(
+            e.starts_with("write: ") && e.contains("must name the file itself"),
+            "{e}"
+        );
+        // Controls: the file named directly, a linked directory, and a linked device.
+        assert!(refuse_linked_file_root("write", &root.join("f"), &rf).is_ok());
+        assert!(refuse_linked_file_root("write", &root.join("ld"), &rd).is_ok());
+        let null = Path::new("/dev/null");
+        symlink(null, root.join("ln")).unwrap();
+        assert!(refuse_linked_file_root("write", &root.join("ln"), null).is_ok());
+        // A grant that resolves elsewhere on the second look is refused; the same one is not.
+        let same = [("read", root.join("ld"), rd.clone())];
+        fn it<'a>(
+            v: &'a [(&'static str, PathBuf, PathBuf)],
+        ) -> Vec<(&'static str, &'a Path, &'a Path)> {
+            v.iter()
+                .map(|(f, s, r)| (*f, s.as_path(), r.as_path()))
+                .collect()
+        }
+        assert!(refuse_moved(it(&same).into_iter()).is_ok());
+        let moved = [("read", root.join("ld"), rf.clone())];
+        let e = refuse_moved(it(&moved).into_iter()).unwrap_err();
+        assert!(e.contains("changed while zwinger checked it"), "{e}");
         let _ = std::fs::remove_dir_all(&root);
     }
 
