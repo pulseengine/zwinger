@@ -1303,6 +1303,18 @@ network:
         assert_eq!(found("op/real"), None);
         assert_eq!(found("op/vendor"), Some(root.join("op/vendor")));
         assert_eq!(found("absent/x"), None);
+        // A path that does not exist yet inside a write tree is not a link either.
+        assert_eq!(found("w/absent/x"), None);
+        // A path zwinger cannot inspect (ENOTDIR through a file, not NotFound) is refused in
+        // a write tree, where the session could have made it, and left alone outside them.
+        std::fs::write(root.join("w/file"), "").unwrap();
+        std::fs::write(root.join("elsewhere/file"), "").unwrap();
+        let e = session_link(&root.join("w/file/x"), &trees).unwrap_err();
+        assert!(e.contains("refusing"), "{e}");
+        assert_eq!(
+            session_link(&root.join("elsewhere/file/x"), &trees),
+            Ok(None)
+        );
         // Negative control: with no write tree, the same link is nobody's to change.
         assert_eq!(session_link(&root.join("w/vendor/x"), &[]), Ok(None));
         let w = root.join("w");
