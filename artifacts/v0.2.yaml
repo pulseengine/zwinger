@@ -824,3 +824,35 @@ artifacts:
     links:
       - type: satisfies
         target: REQ-ZW-060
+
+  - id: DD-ZW-038
+    type: design-decision
+    title: "A session cgroup under a delegated scope bounds and measures a Linux session, and the supervisor writes its end record"
+    status: proposed
+    release: v0.2.0
+    description: >
+      Second part of REQ-ZW-058, owner decision 2026-12-09 (cgroup first, after an outage
+      from agents using too much memory). The end record's shape is warte's answer on
+      warte#223: a separate file, schema zwinger.session-end.v1.
+    decision: >
+      When the cgroup zwinger runs in is delegated to it (writable, no other process, memory
+      and pids controllers available, as systemd-run --user --scope -p Delegate=yes makes),
+      zwinger moves into a supervisor leaf, creates a session cgroup, and forks. The child joins
+      it, confines itself and execs; the parent waits outside. limits.memory_mib sets
+      memory.max and memory.swap.max 0, so a session over its memory is killed rather than
+      pushing the host into swap; limits.processes sets pids.max. When the session exits the
+      supervisor reads memory.peak, oom_kill from memory.events and pids.peak, ends what the
+      session left behind with cgroup.kill, removes the cgroup, prints one line and writes
+      <start stem>-end.yaml (create_new, 0600, one write) beside the start record. A counter the
+      kernel does not offer is left out. Without delegation, a profile that sets processes or
+      memory_mib is refused (exit 78) with the systemd-run line to use; one that sets neither
+      runs unmeasured, as before. Limits with network.allow stay refused until the proxy's
+      supervisor creates the cgroup. A write grant reaching /sys/fs/cgroup is refused when a
+      session cgroup is used, because only Landlock keeps the session from raising its limits.
+    rationale: >
+      cgroup v2 enables controllers only below a cgroup without processes, so zwinger needs a
+      scope of its own; systemd delegates one to an unprivileged user. Measuring in the
+      supervisor keeps the record out of the session's reach.
+    links:
+      - type: satisfies
+        target: REQ-ZW-058

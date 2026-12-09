@@ -9,3 +9,20 @@ Every `zwinger run` writes one YAML event (schema `zwinger.event.v1`, file `<nan
 Paths, arguments and command lines are not written. zwinger opens the file before confining, so the session needs no grant for the events directory. When a write grant covers the events directory, zwinger writes no event and says so on stderr, because the session could forge or delete events there. A failure to write an event is reported on stderr and changes nothing else.
 
 The directory is `ZWINGER_EVENTS_DIR` if set (empty turns events off), else `$XDG_STATE_HOME/warte/zwinger`, else `~/.local/state/warte/zwinger`. A systemd unit that runs as a service user sets `ZWINGER_EVENTS_DIR` to the directory the probe reads.
+
+## The end record
+
+Under a delegated cgroup (docs/profile.md, Limits), zwinger's supervisor waits for the session and then writes `<nanos>-<pid>-end.yaml` beside the start event: schema `zwinger.session-end.v1` (warte#223, option A for the end record). It is created new, mode 0600, in one write, by the supervisor outside the session's cgroup and outside every write grant. Fields:
+
+| Field | Meaning |
+|---|---|
+| `start` | the start event's file stem, `<nanos>-<pid>`, to join on |
+| `profile` | the profile's name |
+| `duration_s` | whole seconds from fork to the session's exit |
+| `exit_code` | when the session exited |
+| `signal` | when a signal ended it; an out-of-memory kill is 9 with `oom_kills` of 1 or more |
+| `memory_peak_bytes` | memory.peak (Linux 5.19 and later) |
+| `oom_kills` | `oom_kill` from memory.events |
+| `pids_peak` | pids.peak (Linux 6.1 and later) |
+
+A counter the kernel does not offer is left out, never written as 0. A run with a start event and no end record ended without a supervisor that could write one: unmeasured, refused, or the supervisor was killed.
