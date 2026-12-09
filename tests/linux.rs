@@ -1869,7 +1869,7 @@ fn limits_hold_in_the_session_and_the_command_cannot_raise_them() {
 
 // rivet: verifies REQ-ZW-058
 #[test]
-fn process_and_memory_limits_are_refused_until_enforced_per_session() {
+fn process_and_memory_limits_are_refused_without_a_delegated_cgroup() {
     for l in ["processes: 100", "memory_mib: 512"] {
         let sc = Scene::new(&format!("limits: {{{l}}}\n"));
         let o = sc.check();
@@ -1877,6 +1877,7 @@ fn process_and_memory_limits_are_refused_until_enforced_per_session() {
         assert_eq!(o.status.code(), Some(78), "{l}: {err}");
         let field = l.split(':').next().unwrap();
         assert!(err.contains(&format!("limits.{field}:")), "{l}: {err}");
+        assert!(err.contains("systemd-run --user --scope"), "{l}: {err}");
     }
 }
 
@@ -1968,4 +1969,142 @@ fn check_require_answers_as_the_kernel_does() {
     }
     assert!(did.contains(&true) && did.contains(&false), "{did:?}");
     assert_eq!(o.status.code(), Some(1), "a required access is denied");
+}
+
+/// `zwinger run /bin/sh -c script` under `systemd-run --user --scope -p Delegate=yes`, so its
+/// cgroup is its own (sh, not bash: bash retries a failed fork until it succeeds),
+/// with an events directory outside every grant. `None` (and a recorded skip) where this host
+/// has no user service manager that can delegate one.
+fn delegated_run(sc: &Scene, events: &Path, script: &str, test: &str) -> Option<Output> {
+    let probe = Command::new("systemd-run")
+        .args([
+            "--user",
+            "--scope",
+            "-p",
+            "Delegate=yes",
+            "--quiet",
+            "--",
+            "/bin/true",
+        ])
+        .output();
+    match probe {
+        Ok(o) if o.status.success() => {}
+        Ok(o) => {
+            let why = String::from_utf8_lossy(&o.stderr).trim().to_string();
+            skipped(
+                test,
+                &format!("systemd-run --user --scope cannot delegate here: {why}"),
+            );
+            return None;
+        }
+        Err(e) => {
+            skipped(test, &format!("no systemd-run: {e}"));
+            return None;
+        }
+    }
+    let o = Command::new("systemd-run")
+        .args(["--user", "--scope", "-p", "Delegate=yes", "--quiet", "--"])
+        .arg(ZWINGER)
+        .arg("run")
+        .arg(&sc.profile)
+        .args(["--", "/bin/sh", "-c", script])
+        .env("ZWINGER_EVENTS_DIR", events)
+        .output()
+        .unwrap();
+    let err = String::from_utf8_lossy(&o.stderr).to_string();
+    if o.status.code() == Some(78) && err.contains("controller is not delegated") {
+        skipped(
+            test,
+            &format!("the delegated scope lacks a controller: {err}"),
+        );
+        return None;
+    }
+    Some(o)
+}
+
+/// The end record a measured run wrote in `events`.
+fn end_record(events: &Path) -> String {
+    let end = std::fs::read_dir(events)
+        .unwrap()
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .find(|p| p.to_string_lossy().ends_with("-end.yaml"))
+        .expect("no end record");
+    std::fs::read_to_string(end).unwrap()
+}
+
+// rivet: verifies REQ-ZW-058
+#[test]
+fn a_session_over_its_memory_is_ended_and_its_peak_is_recorded() {
+    let test = "a_session_over_its_memory_is_ended_and_its_peak_is_recorded";
+    // 200 MB held in one shell variable.
+    let grow = "x=$(/usr/bin/yes | /usr/bin/head -c 200000000); echo ${#x}";
+    let sc = Scene::new("limits: {memory_mib: 64}\n");
+    let events = sc.path("o/events");
+    let Some(o) = delegated_run(&sc, &events, grow, test) else {
+        return;
+    };
+    let err = String::from_utf8_lossy(&o.stderr).to_string();
+    assert_eq!(o.status.code(), Some(137), "{err}");
+    assert!(
+        err.contains("session ended") && !err.contains("oom kills 0"),
+        "{err}"
+    );
+    let end = end_record(&events);
+    assert!(end.contains("schema: zwinger.session-end.v1"), "{end}");
+    assert!(
+        end.contains("signal: 9") && !end.contains("exit_code"),
+        "{end}"
+    );
+    assert!(!end.contains("oom_kills: 0"), "{end}");
+    // Negative control: with room for it, the same session ends normally and its peak is
+    // measured above what it held.
+    let sc = Scene::new("limits: {memory_mib: 1024}\n");
+    let events = sc.path("o/events");
+    let o = delegated_run(&sc, &events, grow, test).unwrap();
+    let err = String::from_utf8_lossy(&o.stderr).to_string();
+    assert_eq!(o.status.code(), Some(0), "{err}");
+    // Command substitution drops the last newline of yes(1)'s output.
+    assert_eq!(String::from_utf8_lossy(&o.stdout).trim(), "199999999");
+    let end = end_record(&events);
+    assert!(
+        end.contains("exit_code: 0") && !end.contains("signal"),
+        "{end}"
+    );
+    if let Some(peak) = end
+        .lines()
+        .find_map(|l| l.strip_prefix("memory_peak_bytes: "))
+    {
+        assert!(peak.trim().parse::<u64>().unwrap() > 150_000_000, "{end}");
+    }
+}
+
+// rivet: verifies REQ-ZW-058
+#[test]
+fn a_session_cannot_start_more_processes_than_its_limit() {
+    let test = "a_session_cannot_start_more_processes_than_its_limit";
+    let spawn = "for i in 1 2 3 4 5 6 7 8 9 10 11 12; do /bin/sleep 3 & done; echo started; wait";
+    let sc = Scene::new("limits: {processes: 6}\n");
+    let events = sc.path("o/events");
+    let Some(o) = delegated_run(&sc, &events, spawn, test) else {
+        return;
+    };
+    let err = String::from_utf8_lossy(&o.stderr).to_string();
+    assert!(
+        err.to_lowercase().contains("fork") || err.contains("Resource temporarily"),
+        "{err}"
+    );
+    let end = end_record(&events);
+    if let Some(peak) = end.lines().find_map(|l| l.strip_prefix("pids_peak: ")) {
+        assert!(peak.trim().parse::<u64>().unwrap() <= 6, "{end}");
+    }
+    // Negative control: with room for them, all twelve start and nothing fails to fork.
+    let sc = Scene::new("limits: {processes: 64}\n");
+    let events = sc.path("o/events");
+    let o = delegated_run(&sc, &events, spawn, test).unwrap();
+    let err = String::from_utf8_lossy(&o.stderr).to_string();
+    assert!(!err.to_lowercase().contains("fork:"), "{err}");
+    assert!(
+        String::from_utf8_lossy(&o.stdout).contains("started"),
+        "{err}"
+    );
 }

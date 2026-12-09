@@ -570,10 +570,8 @@ pub fn plan(p: &Profile) -> Result<Plan, String> {
 
 /// [`plan`] with the user's runtime directory given, so the guard can be tested anywhere.
 fn plan_in(p: &Profile, runtime_dir: &Path) -> Result<Plan, String> {
-    p.limits.refuse_session_wide(
-        "the Linux backend does not create a cgroup v2 subtree for the session yet, and \
-         RLIMIT_NPROC and RLIMIT_AS are not per-session limits",
-    )?;
+    // processes and memory_mib need a delegated cgroup v2 subtree (DD-ZW-038).
+    check_session_limits(p)?;
     if !p.network.allow.is_empty() && p.network.unix_sockets == UnixSockets::Unfiltered {
         return Err(
             "network.allow with network.unix_sockets = \"unfiltered\": the session could reach \
@@ -1563,6 +1561,241 @@ pub fn wait_session(child: i32) -> i32 {
     sys::wait_exit(child).unwrap_or(crate::EXIT_REFUSED)
 }
 
+// ---- cgroup v2 per session (REQ-ZW-058, DD-ZW-038) ----
+
+/// Where cgroup v2 is mounted.
+pub const CGROUP_ROOT: &str = "/sys/fs/cgroup";
+
+/// How to start zwinger so its cgroup is delegated to it, for refusal messages.
+pub const DELEGATE_HINT: &str =
+    "start zwinger with `systemd-run --user --scope -p Delegate=yes zwinger run ...`";
+
+/// The cgroup v2 path in the text of `/proc/self/cgroup`: the `0::` line.
+pub fn cgroup_path(proc_self_cgroup: &str) -> Option<&str> {
+    proc_self_cgroup
+        .lines()
+        .find_map(|l| l.strip_prefix("0::"))
+        .filter(|p| p.starts_with('/'))
+}
+
+/// Why the cgroup this process is in cannot hold a session cgroup, or `None` when it can. It
+/// must be writable by this user, hold no process but `me` (cgroup v2 enables controllers only
+/// below a cgroup without processes), and have the memory and pids controllers delegated.
+pub fn delegation_problem(
+    procs: &str,
+    me: u32,
+    controllers: &str,
+    writable: bool,
+) -> Option<String> {
+    if !writable {
+        return Some("it is not writable by this user, so it was not delegated".into());
+    }
+    let me = me.to_string();
+    let others = procs.split_whitespace().filter(|p| *p != me).count();
+    if others > 0 {
+        return Some(format!(
+            "{others} other process(es) share it, and cgroup v2 enables controllers only below \
+             a cgroup that holds none"
+        ));
+    }
+    for c in ["memory", "pids"] {
+        if !controllers.split_whitespace().any(|x| x == c) {
+            return Some(format!("the {c} controller is not delegated to it"));
+        }
+    }
+    None
+}
+
+/// The value of `key` in a flat keyed file such as memory.events (`key value` per line).
+pub fn keyed(text: &str, key: &str) -> Option<u64> {
+    text.lines().find_map(|l| {
+        let (k, v) = l.split_once(' ')?;
+        if k == key {
+            v.trim().parse().ok()
+        } else {
+            None
+        }
+    })
+}
+
+/// What the kernel measured for a session. A counter the kernel does not offer is `None`, not
+/// 0 (memory.peak needs Linux 5.19, pids.peak 6.1).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SessionStats {
+    pub memory_peak_bytes: Option<u64>,
+    pub oom_kills: Option<u64>,
+    pub pids_peak: Option<u64>,
+}
+
+/// The delegated cgroup directory this process is in, or why there is none.
+#[cfg(target_os = "linux")]
+pub fn delegated_cgroup() -> Result<PathBuf, String> {
+    let text = std::fs::read_to_string("/proc/self/cgroup")
+        .map_err(|e| format!("/proc/self/cgroup: {e}"))?;
+    let rel = cgroup_path(&text).ok_or("this process is in no cgroup v2 hierarchy")?;
+    let dir = Path::new(CGROUP_ROOT).join(rel.trim_start_matches('/'));
+    let read = |f: &str| std::fs::read_to_string(dir.join(f)).unwrap_or_default();
+    // Opening for writing writes nothing; it only asks whether this user may.
+    let writable = std::fs::OpenOptions::new()
+        .write(true)
+        .open(dir.join("cgroup.subtree_control"))
+        .is_ok();
+    match delegation_problem(
+        &read("cgroup.procs"),
+        std::process::id(),
+        &read("cgroup.controllers"),
+        writable,
+    ) {
+        None => Ok(dir),
+        Some(why) => Err(format!(
+            "the cgroup {} cannot hold the session: {why}",
+            dir.display()
+        )),
+    }
+}
+
+/// Refuse `processes` and `memory_mib` where no delegated cgroup can bound them.
+pub fn check_session_limits(p: &Profile) -> Result<(), String> {
+    let field = match (p.limits.processes, p.limits.memory_mib) {
+        (_, Some(_)) => "memory_mib",
+        (Some(_), None) => "processes",
+        (None, None) => return Ok(()),
+    };
+    if !p.network.allow.is_empty() {
+        return Err(format!(
+            "limits.{field} with network.allow: the proxy's supervisor does not create the \
+             session cgroup yet; remove one of them"
+        ));
+    }
+    #[cfg(target_os = "linux")]
+    let delegated = delegated_cgroup().map(|_| ());
+    #[cfg(not(target_os = "linux"))]
+    let delegated: Result<(), String> = Err("no cgroup v2 on this platform".into());
+    delegated.map_err(|why| {
+        format!("limits.{field}: needs a cgroup for the session, and {why}; {DELEGATE_HINT}")
+    })
+}
+
+/// Create the session cgroup when this process's cgroup is delegated, or when the profile's
+/// limits need one (then a missing delegation is an error). This process moves into a
+/// `supervisor` leaf, the memory and pids controllers are enabled, and `session` gets the
+/// limits: memory.max, memory.swap.max 0 (a session over its memory is ended, not swapped),
+/// pids.max. `None`: no delegation and no limit that needs it; the session is not measured.
+#[cfg(target_os = "linux")]
+pub fn session_cgroup(p: &Profile) -> Result<Option<PathBuf>, String> {
+    check_session_limits(p)?;
+    if !p.network.allow.is_empty() {
+        return Ok(None);
+    }
+    let Ok(dir) = delegated_cgroup() else {
+        return Ok(None);
+    };
+    // The session runs as the user who owns these files: only Landlock keeps it from raising
+    // its own memory.max, so no write grant may reach them.
+    let cg = Path::new(CGROUP_ROOT);
+    if let Some((field, w)) = p.writes().find(|(_, w)| within(w, cg) || within(cg, w)) {
+        return Err(format!(
+            "{field}: {} reaches {CGROUP_ROOT}, where the session could lift its own limits; \
+             refusing",
+            w.display()
+        ));
+    }
+    let write = |path: PathBuf, v: &str| {
+        std::fs::write(&path, v).map_err(|e| format!("{}: {e}; refusing", path.display()))
+    };
+    let mkdir = |path: PathBuf| {
+        std::fs::create_dir(&path).map_err(|e| format!("{}: {e}; refusing", path.display()))?;
+        Ok::<PathBuf, String>(path)
+    };
+    let sup = mkdir(dir.join("supervisor"))?;
+    write(sup.join("cgroup.procs"), "0")?;
+    write(dir.join("cgroup.subtree_control"), "+memory +pids")?;
+    let session = mkdir(dir.join("session"))?;
+    if let Some(m) = p.limits.memory_mib {
+        write(session.join("memory.max"), &(m << 20).to_string())?;
+        let swap = session.join("memory.swap.max");
+        if swap.exists() {
+            write(swap, "0")?;
+        }
+    }
+    if let Some(n) = p.limits.processes {
+        write(session.join("pids.max"), &n.to_string())?;
+    }
+    Ok(Some(session))
+}
+
+/// Session: move this process into its cgroup, before it is confined.
+#[cfg(target_os = "linux")]
+pub fn join_cgroup(session: &Path) -> Result<(), String> {
+    let procs = session.join("cgroup.procs");
+    std::fs::write(&procs, "0").map_err(|e| format!("{}: {e}; refusing", procs.display()))
+}
+
+/// Supervisor: after the session exited, read what the kernel measured, end every process the
+/// session left behind (cgroup.kill), and remove the cgroup.
+#[cfg(target_os = "linux")]
+pub fn end_cgroup(session: &Path) -> SessionStats {
+    let read = |f: &str| std::fs::read_to_string(session.join(f)).ok();
+    let num = |f: &str| read(f).and_then(|t| t.trim().parse().ok());
+    let stats = SessionStats {
+        memory_peak_bytes: num("memory.peak"),
+        oom_kills: read("memory.events").and_then(|t| keyed(&t, "oom_kill")),
+        pids_peak: num("pids.peak"),
+    };
+    let _ = std::fs::write(session.join("cgroup.kill"), "1");
+    for _ in 0..50 {
+        if read("cgroup.events").and_then(|t| keyed(&t, "populated")) == Some(0) {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    let _ = std::fs::remove_dir(session);
+    stats
+}
+
+/// What became of the session: its exit code, or the signal that ended it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Outcome {
+    Exited(i32),
+    Signalled(i32),
+}
+
+impl Outcome {
+    /// The status zwinger exits with: the code, or 128 plus the signal, as a shell reports it.
+    pub fn code(self) -> i32 {
+        match self {
+            Outcome::Exited(c) => c,
+            Outcome::Signalled(s) => 128 + s,
+        }
+    }
+}
+
+/// Fork for a measured session: `Ok(None)` in the child, which becomes the session; the
+/// child's PID in the parent, which stays outside as its supervisor. Refused unless this
+/// process is single-threaded.
+#[cfg(target_os = "linux")]
+pub fn fork_session() -> Result<Option<i32>, String> {
+    let threads = std::fs::read_dir("/proc/self/task")
+        .map(|d| d.count())
+        .map_err(|e| format!("limits: reading /proc/self/task: {e}; refusing"))?;
+    if threads != 1 {
+        return Err(format!(
+            "limits: zwinger runs {threads} threads before fork; refusing"
+        ));
+    }
+    match sys::fork_with_parent_death() {
+        Err(e) => Err(format!("limits: fork: {e}; refusing")),
+        Ok(0) => Ok(None),
+        Ok(child) => Ok(Some(child)),
+    }
+}
+
+/// Supervisor: wait for the session and say how it ended.
+#[cfg(target_os = "linux")]
+pub fn wait_outcome(child: i32) -> Result<Outcome, String> {
+    sys::wait_outcome(child).map_err(|e| format!("waitpid: {e}"))
+}
+
 /// Supervisor: end the session at once (SIGKILL), when the proxy cannot serve it.
 #[cfg(target_os = "linux")]
 pub fn kill_session(child: i32) {
@@ -2095,6 +2328,27 @@ mod sys {
         })
     }
 
+    /// Wait for `pid`: its exit code, or the signal that ended it.
+    pub(super) fn wait_outcome(pid: libc::pid_t) -> std::io::Result<super::Outcome> {
+        let mut status = 0;
+        loop {
+            // SAFETY: waits for a child of this process; status is a valid out pointer.
+            let rc = unsafe { libc::waitpid(pid, &mut status, 0) };
+            if rc == pid {
+                break;
+            }
+            let e = std::io::Error::last_os_error();
+            if e.kind() != std::io::ErrorKind::Interrupted {
+                return Err(e);
+            }
+        }
+        Ok(if libc::WIFEXITED(status) {
+            super::Outcome::Exited(libc::WEXITSTATUS(status))
+        } else {
+            super::Outcome::Signalled(libc::WTERMSIG(status))
+        })
+    }
+
     /// SIGKILL to `pid`.
     pub(super) fn kill(pid: libc::pid_t) {
         // SAFETY: a plain syscall on integers.
@@ -2384,6 +2638,59 @@ pub fn home_dir() -> Result<std::path::PathBuf, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // rivet: verifies REQ-ZW-058
+    #[test]
+    fn the_session_cgroup_needs_a_delegated_cgroup_with_both_controllers() {
+        assert_eq!(
+            cgroup_path("0::/user.slice/s.scope\n"),
+            Some("/user.slice/s.scope")
+        );
+        assert_eq!(cgroup_path("1:name=x:/a\n0::/b\n"), Some("/b"));
+        assert_eq!(cgroup_path("1:cpu:/a\n"), None);
+        assert_eq!(cgroup_path("0::relative\n"), None);
+        assert_eq!(
+            delegation_problem("42\n", 42, "cpu memory pids", true),
+            None
+        );
+        assert_eq!(delegation_problem("", 42, "memory pids", true), None);
+        let not = |p: &str, c: &str, w: bool| delegation_problem(p, 42, c, w).unwrap();
+        assert!(not("42\n", "memory pids", false).contains("not writable"));
+        assert!(not("42\n7\n", "memory pids", true).contains("1 other process"));
+        assert!(not("42\n", "pids", true).contains("memory controller"));
+        assert!(not("42\n", "memory", true).contains("pids controller"));
+        // 420 is not 42.
+        assert!(not("420\n", "memory pids", true).contains("1 other process"));
+        let events = "low 0\nhigh 0\nmax 3\noom 1\noom_kill 2\n";
+        assert_eq!(keyed(events, "oom_kill"), Some(2));
+        assert_eq!(keyed(events, "oom"), Some(1));
+        assert_eq!(keyed(events, "absent"), None);
+        assert_eq!(keyed("populated 0\nfrozen 0\n", "populated"), Some(0));
+        assert_eq!(Outcome::Exited(3).code(), 3);
+        assert_eq!(Outcome::Signalled(9).code(), 137);
+    }
+
+    // rivet: verifies REQ-ZW-058
+    #[test]
+    fn session_limits_with_network_allow_or_without_a_cgroup_are_refused() {
+        let t = tree();
+        assert!(check_session_limits(&profile(&t, "read: [\"@/usr\"]\n")).is_ok());
+        let p = profile(
+            &t,
+            "limits: {memory_mib: 64}\nnetwork:\n  allow: [api.github.com]\n",
+        );
+        let e = check_session_limits(&p).unwrap_err();
+        assert!(e.starts_with("limits.memory_mib with network.allow"), "{e}");
+        // Wherever the test runs, its cgroup holds the test harness too, so it is not one
+        // zwinger could have been delegated.
+        let p = profile(&t, "limits: {processes: 10}\n");
+        let e = check_session_limits(&p).unwrap_err();
+        assert!(
+            e.starts_with("limits.processes: needs a cgroup") && e.contains("systemd-run"),
+            "{e}"
+        );
+    }
+
     use std::sync::atomic::{AtomicU32, Ordering};
 
     // ---- enforcement(abi, network) ----

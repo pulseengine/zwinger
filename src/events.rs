@@ -228,6 +228,11 @@ impl Pending {
         Ok((file, path))
     }
 
+    /// The start record's path.
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
     /// Remove the still-empty file, before the session is confined.
     fn discard(self) {
         let _ = std::fs::remove_file(&self.path);
@@ -280,6 +285,69 @@ pub fn begin_in(dir: &Path, write_grants: &[PathBuf]) -> Option<Pending> {
     Some(pending)
 }
 
+/// The schema of the record the supervisor writes when a measured session ends (warte#223,
+/// option A for the end record): a file of its own, `<start stem>-end.yaml`.
+pub const END_SCHEMA: &str = "zwinger.session-end.v1";
+
+/// How a measured session ended, as the probe receives it. Only numbers, the exit status and
+/// the profile name. A counter the kernel does not offer is left out, never written as 0.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct SessionEnd {
+    pub schema: &'static str,
+    pub zwinger_version: &'static str,
+    /// The start record's file stem, `<nanos>-<pid>`, to join on.
+    pub start: String,
+    pub profile: String,
+    /// Whole seconds from fork to the session's exit.
+    pub duration_s: u64,
+    /// The session's exit code, when it exited.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub exit_code: Option<i32>,
+    /// The signal that ended it, when one did. An out-of-memory kill is SIGKILL (9) with
+    /// `oom_kills` at least 1.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub signal: Option<i32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub memory_peak_bytes: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub oom_kills: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pids_peak: Option<u64>,
+}
+
+impl SessionEnd {
+    pub fn to_yaml(&self) -> String {
+        // Serializing a struct of strings, numbers and options cannot fail.
+        rivet_yaml::to_string(self).unwrap_or_default()
+    }
+}
+
+/// Where the end record of the run whose start record is `start` goes: the same directory,
+/// `<stem>-end.yaml`.
+pub fn end_path(start: &Path) -> Option<PathBuf> {
+    let stem = start.file_stem()?.to_str()?;
+    Some(start.with_file_name(format!("{stem}-end.yaml")))
+}
+
+/// Write `end` to `path` as one YAML document, in one write: a new file, mode 0600. Errors are
+/// reported, not fatal, as for the start record.
+pub fn write_end(path: &Path, end: &SessionEnd) {
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut text = end.to_yaml();
+    if !text.ends_with('\n') {
+        text.push('\n');
+    }
+    let written = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)
+        .and_then(|mut f| f.write_all(text.as_bytes()));
+    if let Err(e) = written {
+        eprintln!("zwinger: events: cannot write the session's end record: {e}");
+    }
+}
+
 /// Write `event` to `pending` if there is one, reporting (not failing on) any error.
 pub fn end(pending: Option<Pending>, event: &Event) {
     if let Some(p) = pending
@@ -292,6 +360,57 @@ pub fn end(pending: Option<Pending>, event: &Event) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // rivet: verifies REQ-ZW-058
+    #[test]
+    fn the_end_record_joins_its_start_and_leaves_out_what_was_not_measured() {
+        assert_eq!(
+            end_path(Path::new("/ev/123-45.yaml")),
+            Some(PathBuf::from("/ev/123-45-end.yaml"))
+        );
+        let mut e = SessionEnd {
+            schema: END_SCHEMA,
+            zwinger_version: "0",
+            start: "123-45".into(),
+            profile: "p".into(),
+            duration_s: 7,
+            exit_code: None,
+            signal: Some(9),
+            memory_peak_bytes: None,
+            oom_kills: Some(1),
+            pids_peak: None,
+        };
+        let y = e.to_yaml();
+        assert!(y.contains("signal: 9") && y.contains("oom_kills: 1"), "{y}");
+        assert!(
+            y.contains("start: 123-45") || y.contains("start: '123-45'"),
+            "{y}"
+        );
+        for absent in ["exit_code", "memory_peak_bytes", "pids_peak"] {
+            assert!(
+                !y.contains(absent),
+                "{absent} written though not measured: {y}"
+            );
+        }
+        e.memory_peak_bytes = Some(0);
+        assert!(e.to_yaml().contains("memory_peak_bytes: 0"));
+        let dir = std::env::temp_dir().join(format!("zw-end-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("1-2-end.yaml");
+        write_end(&path, &e);
+        use std::os::unix::fs::PermissionsExt;
+        let meta = std::fs::metadata(&path).unwrap();
+        assert_eq!(meta.permissions().mode() & 0o777, 0o600);
+        // create_new: a second write does not replace the first.
+        e.duration_s = 99;
+        write_end(&path, &e);
+        assert!(
+            std::fs::read_to_string(&path)
+                .unwrap()
+                .contains("duration_s: 7")
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     fn os(s: &str) -> Option<OsString> {
         Some(OsString::from(s))

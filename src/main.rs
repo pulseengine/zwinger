@@ -146,6 +146,46 @@ fn run(opened: &zwinger::inputs::Opened, path: &Path, cmd: &str, args: &[String]
             Ok((_, zwinger::linux::Forked::Session(b))) => bridge = Some(b),
         }
     }
+    // A measured session (REQ-ZW-058, DD-ZW-038): where this process's cgroup is delegated, or
+    // the profile limits processes or memory, the session runs in a cgroup of its own and this
+    // process stays outside it as the supervisor that reports how it ended.
+    if bridge.is_none() {
+        let cgroup = match zwinger::linux::session_cgroup(p) {
+            Ok(c) => c,
+            Err(e) => {
+                events::end(
+                    pending,
+                    &Event::refused(Some(p.name.clone()), sha, "kernel"),
+                );
+                return refuse(&e);
+            }
+        };
+        if let Some(cg) = cgroup {
+            let end = pending.as_ref().and_then(|pe| events::end_path(pe.path()));
+            let started = std::time::Instant::now();
+            match zwinger::linux::fork_session() {
+                Err(e) => {
+                    let _ = std::fs::remove_dir(&cg);
+                    events::end(
+                        pending,
+                        &Event::refused(Some(p.name.clone()), sha, "kernel"),
+                    );
+                    return refuse(&e);
+                }
+                // The session writes the start record; this process writes the end record.
+                Ok(Some(child)) => return watch(&p.name, child, &cg, end, started),
+                Ok(None) => {
+                    if let Err(e) = zwinger::linux::join_cgroup(&cg) {
+                        events::end(
+                            pending,
+                            &Event::refused(Some(p.name.clone()), sha, "kernel"),
+                        );
+                        return refuse(&e);
+                    }
+                }
+            }
+        }
+    }
     let confined = zwinger::linux::confine(p, &socket_dir, bridge.as_ref()).and_then(|c| {
         // Exec only once the supervisor's proxy is confined and serving.
         bridge
@@ -216,6 +256,64 @@ fn run(opened: &zwinger::inputs::Opened, path: &Path, cmd: &str, args: &[String]
     } else {
         126
     })
+}
+
+/// The supervisor of a measured session: wait for it, read what the kernel measured, end what
+/// it left behind, report on stderr and in the end record, and leave with its exit status.
+#[cfg(target_os = "linux")]
+fn watch(
+    name: &str,
+    child: i32,
+    cgroup: &Path,
+    end: Option<std::path::PathBuf>,
+    started: std::time::Instant,
+) -> ExitCode {
+    zwinger::linux::ignore_terminal_signals();
+    let outcome = zwinger::linux::wait_outcome(child);
+    let stats = zwinger::linux::end_cgroup(cgroup);
+    let shown = |v: Option<u64>, unit: &str| match v {
+        Some(n) if unit == "MiB" => format!("{} MiB", n >> 20),
+        Some(n) => n.to_string(),
+        None => "not measured".to_string(),
+    };
+    eprintln!(
+        "zwinger: {name}: session ended; memory peak {}, oom kills {}, processes peak {}",
+        shown(stats.memory_peak_bytes, "MiB"),
+        shown(stats.oom_kills, ""),
+        shown(stats.pids_peak, "")
+    );
+    let outcome = match outcome {
+        Ok(o) => o,
+        Err(e) => return refuse(&e),
+    };
+    if let Some(path) = end
+        && let Some(start) = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .and_then(|n| n.strip_suffix("-end.yaml"))
+    {
+        use zwinger::linux::Outcome;
+        let (exit_code, signal) = match outcome {
+            Outcome::Exited(c) => (Some(c), None),
+            Outcome::Signalled(s) => (None, Some(s)),
+        };
+        events::write_end(
+            &path,
+            &events::SessionEnd {
+                schema: events::END_SCHEMA,
+                zwinger_version: env!("CARGO_PKG_VERSION"),
+                start: start.to_string(),
+                profile: name.to_string(),
+                duration_s: started.elapsed().as_secs(),
+                exit_code,
+                signal,
+                memory_peak_bytes: stats.memory_peak_bytes,
+                oom_kills: stats.oom_kills,
+                pids_peak: stats.pids_peak,
+            },
+        );
+    }
+    ExitCode::from(u8::try_from(outcome.code()).unwrap_or(1))
 }
 
 /// The supervisor of a run with `network.allow`: receive the socket the session listens on in

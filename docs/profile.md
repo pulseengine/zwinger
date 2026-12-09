@@ -56,7 +56,8 @@ network:
 limits:                      # each optional; absent leaves the inherited limit
   open_files: 256            # RLIMIT_NOFILE, soft and hard
   file_size_mib: 1024        # RLIMIT_FSIZE, soft and hard
-  # processes, memory_mib: refused for now (see Limits)
+  processes: 512             # Linux, under a delegated cgroup (see Limits)
+  memory_mib: 8192           # Linux: memory.max, no swap
 ```
 
 Profiles are read by [rivet-yaml](https://github.com/pulseengine/rivet/tree/main/rivet-yaml), the YAML parser rivet uses for every artifact file. It refuses duplicate keys, tags and multi-document files, and reads `yes`/`on` as strings, so a YAML 1.1 boolean is refused rather than guessed. Before parsing, zwinger refuses a profile over 256 KiB, or one nested deeper than 64 levels, counting indentation, `- ` indicators and open brackets (exit 78), so no profile text can overflow the parser's stack. Real profiles nest three levels.
@@ -97,7 +98,7 @@ On Linux a profile with `allow_loopback_ports` is refused (exit 78): Landlock fi
 
 `limits.open_files` and `limits.file_size_mib` set RLIMIT_NOFILE and RLIMIT_FSIZE, soft and hard, before exec, so the command cannot raise them again. Where the inherited hard limit is already lower, it is kept. A write past `file_size_mib` fails with EFBIG or ends the writer with SIGXFSZ. A value of 0 is refused when the profile loads.
 
-`limits.processes` and `limits.memory_mib` are refused (exit 78) on both platforms for now. A per-session bound on them needs a cgroup v2 subtree, which the Linux backend does not create yet. RLIMIT_NPROC counts every process of the user, not the session's. On macOS, setrlimit refuses RLIMIT_AS and RLIMIT_DATA with EINVAL (measured with `ulimit -v` and `ulimit -d`), so there is no per-process memory limit to set either. A profile that sets either one is refused rather than run unbounded.
+`limits.processes` and `limits.memory_mib` need a cgroup v2 subtree of the session's own, so on Linux zwinger must run in a cgroup delegated to it: writable by the user, holding no other process, with the memory and pids controllers. `systemd-run --user --scope -p Delegate=yes zwinger run PROFILE -- CMD` makes one. zwinger then moves into a `supervisor` leaf, puts the session in a `session` cgroup with `memory.max` (and `memory.swap.max` 0, so a session over its memory is killed rather than swapped) and `pids.max`, and waits outside it. When the session exits, zwinger prints its memory peak, OOM kills and process peak, ends whatever the session left running, and writes an end record beside the start event (docs/telemetry.md). Under a delegated scope this happens for every session, with or without limits. Without one, a profile that sets either limit is refused (exit 78), and one that sets neither runs as before, unmeasured. Limits together with `network.allow` are refused for now. A write grant that reaches `/sys/fs/cgroup` is refused, because the session could raise its own limits there. On macOS both stay refused: setrlimit refuses RLIMIT_AS and RLIMIT_DATA with EINVAL (measured with `ulimit -v` and `ulimit -d`), and RLIMIT_NPROC counts every process of the user.
 
 ## Per-session temporary directory
 
