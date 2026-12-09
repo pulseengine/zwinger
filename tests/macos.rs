@@ -1159,3 +1159,93 @@ fn process_and_memory_limits_are_refused_until_enforced_per_session() {
         assert!(err.contains(&format!("limits.{field}:")), "{l}: {err}");
     }
 }
+
+/// `check --require` against the kernel: one profile, symlinks into and out of granted trees, a
+/// `deny_read` with a read exception inside it, writes through symlinks. Every verdict
+/// `check --format json` gives must be what a confined shell then gets, and both outcomes occur.
+// rivet: verifies REQ-ZW-059
+#[test]
+fn check_require_answers_as_the_kernel_does() {
+    let sc = Scene::new("deny_read: [\"@/o\"]\nread_if_present: [\"@/o/pub\"]\n");
+    std::fs::create_dir_all(sc.path("o/pub")).unwrap();
+    std::fs::write(sc.path("o/pub/f"), "f\n").unwrap();
+    std::fs::create_dir_all(sc.path("x")).unwrap();
+    std::fs::write(sc.path("x/data"), "x\n").unwrap();
+    std::os::unix::fs::symlink(sc.path("r"), sc.path("w/link")).unwrap();
+    std::os::unix::fs::symlink(sc.path("x"), sc.path("r/tox")).unwrap();
+    std::os::unix::fs::symlink(sc.path("w"), sc.path("r/tow")).unwrap();
+    let cases = [
+        ("read", "r/public"),
+        ("read", "o/secret"),
+        ("read", "o/pub/f"),
+        ("read", "w/link/public"),
+        ("read", "r/tox/data"),
+        ("read", "x/data"),
+        ("write", "w/new"),
+        ("write", "r/new"),
+        ("write", "w/link/new"),
+        ("write", "r/tow/new2"),
+    ];
+    let mut args = vec![
+        "check".to_string(),
+        s(&sc.profile).to_string(),
+        "--format".into(),
+        "json".into(),
+    ];
+    for (a, p) in cases {
+        args.push("--require".into());
+        args.push(format!("{a}:{}", s(&sc.path(p))));
+    }
+    let o = Command::new(ZWINGER)
+        .env("ZWINGER_EVENTS_DIR", "")
+        .args(&args)
+        .output()
+        .unwrap();
+    let v: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap_or_else(|e| {
+        panic!(
+            "check printed no JSON ({e}): {} {}",
+            String::from_utf8_lossy(&o.stdout),
+            String::from_utf8_lossy(&o.stderr)
+        )
+    });
+    assert_eq!(v["schema"], "zwinger-check/1", "{v}");
+    let said: Vec<bool> = v["requires"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["allowed"].as_bool().unwrap())
+        .collect();
+    let script = cases
+        .iter()
+        .map(|(a, p)| {
+            let p = s(&sc.path(p)).to_string();
+            if *a == "read" {
+                format!("if cat '{p}' >/dev/null 2>&1; then echo y; else echo n; fi")
+            } else {
+                format!("if ( : > '{p}' ) 2>/dev/null; then echo y; else echo n; fi")
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    let ran = sc.run(&bash(&script));
+    let did: Vec<bool> = String::from_utf8_lossy(&ran.stdout)
+        .lines()
+        .map(|l| l == "y")
+        .collect();
+    assert_eq!(
+        did.len(),
+        cases.len(),
+        "{}",
+        String::from_utf8_lossy(&ran.stderr)
+    );
+    assert_eq!(said.len(), cases.len(), "{v}");
+    for (i, (a, p)) in cases.iter().enumerate() {
+        assert_eq!(
+            said[i], did[i],
+            "{a} {p}: check said {}, the confined shell got {}\n{v}",
+            said[i], did[i]
+        );
+    }
+    assert!(did.contains(&true) && did.contains(&false), "{did:?}");
+    assert_eq!(o.status.code(), Some(1), "a required access is denied");
+}

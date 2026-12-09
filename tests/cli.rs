@@ -49,6 +49,98 @@ fn check_refuses_a_missing_profile() {
     assert_eq!(o.status.code(), Some(78));
 }
 
+fn json(o: &std::process::Output) -> serde_json::Value {
+    serde_json::from_slice(&o.stdout).unwrap_or_else(|e| {
+        panic!(
+            "not one JSON object ({e}): {}",
+            String::from_utf8_lossy(&o.stdout)
+        )
+    })
+}
+
+/// The fields every `check --format json` object carries, in every outcome.
+const CHECK_FIELDS: [&str; 11] = [
+    "schema", "zwinger", "profile", "name", "result", "exit", "refusal", "summary", "plan",
+    "requires", "notes",
+];
+
+// rivet: verifies REQ-ZW-034
+// rivet: verifies REQ-ZW-059
+#[test]
+fn check_json_states_the_result_and_its_exit_status() {
+    let dir = std::env::temp_dir().join(format!("zwinger-cli-j-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let d = dir.canonicalize().unwrap();
+    let p = profile(&format!("name: j\nwrite: [{:?}]\n", d.to_str().unwrap()));
+    let pp = p.0.to_str().unwrap();
+    let inside = format!("write:{}", d.join("f").display());
+    let outside = format!("write:{}", d.with_extension("not").join("f").display());
+    let cases: [(&[&str], i32, &str); 3] = [
+        (
+            &["check", pp, "--format", "json", "--require", &inside],
+            0,
+            "ok",
+        ),
+        (
+            &["check", pp, "--require", &outside, "--format", "json"],
+            1,
+            "unmet",
+        ),
+        (
+            &["check", "/nonexistent/zwinger.yaml", "--format", "json"],
+            78,
+            "refused",
+        ),
+    ];
+    for (args, code, result) in cases {
+        let o = zwinger(args);
+        let v = json(&o);
+        assert_eq!(o.status.code(), Some(code), "{v}");
+        assert_eq!(v["exit"], code, "{v}");
+        assert_eq!(v["result"], result, "{v}");
+        assert_eq!(v["schema"], "zwinger-check/1");
+        assert_eq!(v["zwinger"], env!("CARGO_PKG_VERSION"));
+        for f in CHECK_FIELDS {
+            assert!(v.get(f).is_some(), "{f} missing: {v}");
+        }
+    }
+    let ok = json(&zwinger(cases[0].0));
+    assert_eq!(ok["requires"][0]["allowed"], true, "{ok}");
+    assert_eq!(ok["requires"][0]["access"], "write");
+    assert_eq!(ok["name"], "j");
+    let refused = json(&zwinger(cases[2].0));
+    assert!(refused["refusal"].as_str().unwrap().contains("cannot read"));
+    // text mode: the verdict on stdout, the unmet note on stderr, the same exit status
+    let o = zwinger(&["check", pp, "--require", &outside]);
+    assert_eq!(o.status.code(), Some(1));
+    let out = String::from_utf8_lossy(&o.stdout);
+    assert!(
+        out.contains("zwinger: require write ")
+            && out.contains(": denied (no write grant covers it)"),
+        "{out}"
+    );
+    assert!(String::from_utf8_lossy(&o.stderr).contains("not granted"));
+    let _ = std::fs::remove_dir(&dir);
+}
+
+#[test]
+fn check_usage_errors_exit_2() {
+    for args in [
+        &["check"][..],
+        &["check", "a.yaml", "b.yaml"],
+        &["check", "a.yaml", "--format"],
+        &["check", "a.yaml", "--format", "yaml"],
+        &["check", "a.yaml", "--require"],
+        &["check", "a.yaml", "--require", "exec:/a"],
+        &["check", "a.yaml", "--require", "read:relative"],
+        &["check", "a.yaml", "--strict"],
+    ] {
+        let o = zwinger(args);
+        assert_eq!(o.status.code(), Some(2), "{args:?}");
+        assert!(o.stdout.is_empty(), "{args:?}");
+    }
+}
+
 // rivet: verifies REQ-ZW-001
 #[test]
 fn run_never_starts_unconfined() {
