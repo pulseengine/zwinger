@@ -772,6 +772,59 @@ artifacts:
       - type: satisfies
         target: REQ-ZW-059
 
+  - id: REQ-ZW-060
+    type: requirement
+    title: "What a run grants does not depend on links the previous session could make, and write roots stay in place"
+    status: proposed
+    release: v0.2.0
+    description: >
+      Every run resolves its grants again. A path the profile states is refused (exit 78) when
+      it goes through a symlink whose parent directory lies in a write tree, because the
+      session could have made or replaced that link. Links above every write tree are the
+      operator's and are followed. On macOS the node of each write root directory cannot be
+      written, renamed or removed, so the session cannot move a root aside and leave a link in
+      its place; on Linux, removing or renaming a root needs rights on its parent, which no
+      grant gives. A unix_socket_dirs entry overlapping a deny_read tree is refused when the
+      profile loads.
+    links:
+      - type: constraint-satisfies
+        target: SC-ZW-9
+      - type: constraint-satisfies
+        target: SC-ZW-2
+
+  - id: DD-ZW-037
+    type: design-decision
+    title: "Refuse grant paths through links inside write trees, and pin write roots on macOS"
+    status: proposed
+    release: v0.2.0
+    description: >
+      Implements REQ-ZW-060 in both planners and the macOS policy.
+    decision: >
+      After resolving the write grants, both planners walk every stated path except protect
+      (which has its own check) component by component, and refuse one that meets a symlink
+      whose parent directory, resolved, lies in a write tree. The macOS policy ends with
+      (deny file-write* (literal ROOT)) for each write root that is a directory, after protect
+      and before the terminal rule, so files and directories inside stay writable. A write
+      root that is a regular file gets (deny file-write-create file-write-unlink (literal F)):
+      its data stays writable, but it cannot be removed, renamed over or re-created as a link,
+      so an atomic save onto a file write root is refused. A write grant whose stated path ends
+      in a symlink to anything but a directory (a file or a device) is refused as a second
+      line. After these checks every read and write grant is
+      resolved again and refused if it now resolves elsewhere. The check fails closed: a path
+      it cannot inspect is refused when its parent lies in a write tree. Two sessions running
+      at once over the same write tree can still swap a link and swap it back between the
+      walk and the second resolution; zwinger does not lock the trees.
+    rationale: >
+      A symlink stated as a write root is not refused: an operator's link such as ~/.cargo on
+      another volume is common. Pinning the root keeps the session from turning a real root into
+      a link. The path walk keeps a link inside a write tree from deciding the next grant.
+    alternatives: >
+      Refusing every grant whose stated and resolved paths differ was rejected: it breaks
+      /tmp on macOS and operator links above the write trees.
+    links:
+      - type: satisfies
+        target: REQ-ZW-060
+
   - id: DD-ZW-038
     type: design-decision
     title: "A session cgroup under a delegated scope bounds and measures a Linux session, and the supervisor writes its end record"

@@ -1971,6 +1971,85 @@ fn check_require_answers_as_the_kernel_does() {
     assert_eq!(o.status.code(), Some(1), "a required access is denied");
 }
 
+// rivet: verifies REQ-ZW-060
+#[test]
+fn a_write_root_cannot_be_moved_or_removed_but_its_contents_can() {
+    let sc = Scene::new("write_if_present: [\"@/w2\"]\n");
+    std::fs::create_dir_all(sc.path("w2")).unwrap();
+    std::fs::create_dir_all(sc.path("o/root")).unwrap();
+    let script = |root: &Path, other: &Path| {
+        let (r, o) = (s(root), s(other));
+        format!(
+            "if mv '{r}' '{o}/moved' 2>/dev/null; then echo moved; else echo kept; fi; \
+             if rmdir '{r}' 2>/dev/null; then echo removed; else echo kept; fi; \
+             : > '{r}/f' && mv '{r}/f' '{r}/g' && mkdir '{r}/d' && mv '{r}/d' '{r}/e' \
+             && rmdir '{r}/e' && echo inside"
+        )
+    };
+    let o = sc.run(&["/bin/bash", "-c", &script(&sc.path("w"), &sc.path("w2"))]);
+    let out = String::from_utf8_lossy(&o.stdout).into_owned();
+    let why = format!("{out}{}", String::from_utf8_lossy(&o.stderr));
+    assert_eq!(
+        out.lines().collect::<Vec<_>>(),
+        ["kept", "kept", "inside"],
+        "{why}"
+    );
+    assert!(
+        sc.path("w").is_dir() && !sc.path("w2/moved").exists(),
+        "{why}"
+    );
+    // Negative control: unconfined, the same script moves the root.
+    let o = Command::new("/bin/bash")
+        .args(["-c", &script(&sc.path("o/root"), &sc.path("o"))])
+        .output()
+        .unwrap();
+    let out = String::from_utf8_lossy(&o.stdout).into_owned();
+    assert_eq!(out.lines().next(), Some("moved"), "{out}");
+    assert!(sc.path("o/moved").is_dir(), "{out}");
+}
+
+// rivet: verifies REQ-ZW-060
+#[test]
+fn a_file_write_root_can_be_written_but_not_removed_or_replaced() {
+    let sc = Scene::new("write_if_present: [\"@/o/root-file\"]\n");
+    std::fs::write(sc.path("o/root-file"), "a\n").unwrap();
+    std::fs::write(sc.path("o/free-file"), "a\n").unwrap();
+    let script = |f: &Path, w: &Path| {
+        let (f, w) = (s(f), s(w));
+        format!(
+            "echo b >> '{f}' && echo wrote; \
+             if rm -f '{f}' 2>/dev/null; then echo removed; else echo kept; fi; \
+             : > '{w}/new' && if mv '{w}/new' '{f}' 2>/dev/null; then echo replaced; \
+             else echo kept; fi"
+        )
+    };
+    let o = sc.run(&[
+        "/bin/bash",
+        "-c",
+        &script(&sc.path("o/root-file"), &sc.path("w")),
+    ]);
+    let out = String::from_utf8_lossy(&o.stdout).into_owned();
+    let why = format!("{out}{}", String::from_utf8_lossy(&o.stderr));
+    assert_eq!(
+        out.lines().collect::<Vec<_>>(),
+        ["wrote", "kept", "kept"],
+        "{why}"
+    );
+    let meta = std::fs::symlink_metadata(sc.path("o/root-file")).unwrap();
+    assert!(meta.is_file(), "{why}");
+    assert_eq!(
+        std::fs::read_to_string(sc.path("o/root-file")).unwrap(),
+        "a\nb\n"
+    );
+    // Negative control: unconfined, the same script removes the file.
+    let o = Command::new("/bin/bash")
+        .args(["-c", &script(&sc.path("o/free-file"), &sc.path("o"))])
+        .output()
+        .unwrap();
+    let out = String::from_utf8_lossy(&o.stdout).into_owned();
+    assert_eq!(out.lines().nth(1), Some("removed"), "{out}");
+}
+
 /// `zwinger run /bin/sh -c script` under `systemd-run --user --scope -p Delegate=yes`, so its
 /// cgroup is its own (sh, not bash: bash retries a failed fork until it succeeds),
 /// with an events directory outside every grant. `None` (and a recorded skip) where this host
