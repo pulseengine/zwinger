@@ -607,6 +607,9 @@ fn plan_in(p: &Profile, runtime_dir: &Path) -> Result<Plan, String> {
     let mut skipped = Vec::new();
     let read = grants(p.reads(), &mut skipped)?;
     let write = grants(p.writes(), &mut skipped)?;
+    // DD-ZW-037: nothing the next run grants may go through a link the session could make.
+    let trees: Vec<PathBuf> = write.iter().map(|g| g.resolved.clone()).collect();
+    crate::profile::refuse_session_links(p, &trees)?;
     let denied = |stated: &[PathBuf]| -> Vec<Denied> {
         stated
             .iter()

@@ -255,6 +255,49 @@ pub fn within(inner: &Path, outer: &Path) -> bool {
     crate::pathrules::within_bytes(inner.as_os_str().as_bytes(), outer.as_os_str().as_bytes())
 }
 
+/// The first symlink on `stated` whose parent directory lies in one of `write_trees`
+/// (resolved), so the session could have made or replaced it. Every run resolves its grants
+/// again, so such a link would let a session choose what its next run is granted (DD-ZW-037).
+/// A symlink above every write tree is the operator's and is followed as before.
+pub fn session_link(stated: &Path, write_trees: &[PathBuf]) -> Option<PathBuf> {
+    let mut p = PathBuf::new();
+    for c in stated.components() {
+        p.push(c);
+        let Ok(m) = std::fs::symlink_metadata(&p) else {
+            return None;
+        };
+        if m.file_type().is_symlink() {
+            let parent = p.parent()?.canonicalize().ok()?;
+            if write_trees.iter().any(|w| within(&parent, w)) {
+                return Some(p);
+            }
+        }
+    }
+    None
+}
+
+/// Refuse every path the profile states, other than `protect` (which has its own, stricter
+/// check), that goes through a symlink the session could have made.
+pub fn refuse_session_links(p: &Profile, write_trees: &[PathBuf]) -> Result<(), String> {
+    for (field, paths) in p.path_fields() {
+        if field == "protect" {
+            continue;
+        }
+        for stated in paths {
+            if let Some(link) = session_link(stated, write_trees) {
+                return Err(format!(
+                    "{field}: {} goes through the symlink {}, which lies in a write tree, so \
+                     the session could point it elsewhere for the next run; name the target \
+                     instead",
+                    stated.display(),
+                    link.display()
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// `~/rest` becomes the invoking user's home joined with `rest`. A bare `~` is YAML's null and
 /// stays as written, so it is refused as not absolute. Nothing else is expanded.
 fn expand_home(p: &Path) -> Result<PathBuf, String> {
@@ -599,6 +642,18 @@ impl Profile {
                     "protect: {} lies strictly inside no write tree; outside one it is read-only \
                      already, and a write root itself belongs out of write",
                     p.display()
+                ));
+            }
+        }
+        // A socket directory overlapping a denied tree: from Landlock ABI 9 the socket rule
+        // covers the whole hierarchy, so the session could connect to sockets deny_read keeps.
+        for s in &self.unix_socket_dirs {
+            if let Some(d) = self.deny_read.iter().find(|d| within(s, d) || within(d, s)) {
+                return Err(format!(
+                    "unix_socket_dirs: {} overlaps deny_read {}; name a directory outside every \
+                     deny_read tree",
+                    s.display(),
+                    d.display()
                 ));
             }
         }
@@ -1166,6 +1221,54 @@ network:
             let text = crate::presets::get(name).unwrap();
             assert!(n(text) < MAX_PROFILE_DEPTH / 4, "{name}: {}", n(text));
         }
+    }
+
+    // rivet: verifies REQ-ZW-060
+    #[test]
+    fn a_path_through_a_symlink_in_a_write_tree_is_found_and_one_above_it_is_not() {
+        use std::os::unix::fs::symlink;
+        let root = std::env::temp_dir().join(format!("zw-sl-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("w/real")).unwrap();
+        std::fs::create_dir_all(root.join("elsewhere")).unwrap();
+        symlink(root.join("elsewhere"), root.join("w/vendor")).unwrap();
+        symlink(root.join("w"), root.join("op")).unwrap();
+        let trees = vec![root.join("w").canonicalize().unwrap()];
+        let found = |p: &str| session_link(&root.join(p), &trees);
+        assert_eq!(found("w/vendor/x"), Some(root.join("w/vendor")));
+        assert_eq!(found("w/vendor"), Some(root.join("w/vendor")));
+        assert_eq!(found("w/real"), None);
+        // The operator's link above the write tree is followed; one inside it is found.
+        assert_eq!(found("op/real"), None);
+        assert_eq!(found("op/vendor"), Some(root.join("op/vendor")));
+        assert_eq!(found("absent/x"), None);
+        // Negative control: with no write tree, the same link is nobody's to change.
+        assert_eq!(session_link(&root.join("w/vendor/x"), &[]), None);
+        let w = root.join("w");
+        let text = format!(
+            "name: s\nwrite: [{w:?}]\nread_if_present: [{:?}]\n",
+            w.join("vendor")
+        );
+        let p = parse(&text).unwrap();
+        let e = refuse_session_links(&p, &trees).unwrap_err();
+        assert!(
+            e.starts_with("read_if_present: ") && e.contains("symlink"),
+            "{e}"
+        );
+        let text = format!("name: s\nwrite: [{w:?}]\nread: [{:?}]\n", w.join("real"));
+        assert!(refuse_session_links(&parse(&text).unwrap(), &trees).is_ok());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    // rivet: verifies REQ-ZW-060
+    #[test]
+    fn a_socket_directory_overlapping_deny_read_is_refused() {
+        for dirs in ["[/r/run]", "[/r/run/gnupg/s]", "[/r/run/gnupg]"] {
+            let t = format!("name: s\ndeny_read: [/r/run/gnupg]\nunix_socket_dirs: {dirs}\n");
+            assert!(invalid(&t), "{dirs}");
+        }
+        let ok = "name: s\ndeny_read: [/r/run/gnupg]\nunix_socket_dirs: [/r/run/sccache]\n";
+        assert!(parse(ok).is_ok());
     }
 
     // rivet: verifies REQ-ZW-058

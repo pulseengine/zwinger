@@ -1969,3 +1969,40 @@ fn check_require_answers_as_the_kernel_does() {
     assert!(did.contains(&true) && did.contains(&false), "{did:?}");
     assert_eq!(o.status.code(), Some(1), "a required access is denied");
 }
+
+// rivet: verifies REQ-ZW-060
+#[test]
+fn a_write_root_cannot_be_moved_or_removed_but_its_contents_can() {
+    let sc = Scene::new("write_if_present: [\"@/w2\"]\n");
+    std::fs::create_dir_all(sc.path("w2")).unwrap();
+    std::fs::create_dir_all(sc.path("o/root")).unwrap();
+    let script = |root: &Path, other: &Path| {
+        let (r, o) = (s(root), s(other));
+        format!(
+            "if mv '{r}' '{o}/moved' 2>/dev/null; then echo moved; else echo kept; fi; \
+             if rmdir '{r}' 2>/dev/null; then echo removed; else echo kept; fi; \
+             : > '{r}/f' && mv '{r}/f' '{r}/g' && mkdir '{r}/d' && mv '{r}/d' '{r}/e' \
+             && rmdir '{r}/e' && echo inside"
+        )
+    };
+    let o = sc.run(&["/bin/bash", "-c", &script(&sc.path("w"), &sc.path("w2"))]);
+    let out = String::from_utf8_lossy(&o.stdout).into_owned();
+    let why = format!("{out}{}", String::from_utf8_lossy(&o.stderr));
+    assert_eq!(
+        out.lines().collect::<Vec<_>>(),
+        ["kept", "kept", "inside"],
+        "{why}"
+    );
+    assert!(
+        sc.path("w").is_dir() && !sc.path("w2/moved").exists(),
+        "{why}"
+    );
+    // Negative control: unconfined, the same script moves the root.
+    let o = Command::new("/bin/bash")
+        .args(["-c", &script(&sc.path("o/root"), &sc.path("o"))])
+        .output()
+        .unwrap();
+    let out = String::from_utf8_lossy(&o.stdout).into_owned();
+    assert_eq!(out.lines().next(), Some("moved"), "{out}");
+    assert!(sc.path("o/moved").is_dir(), "{out}");
+}

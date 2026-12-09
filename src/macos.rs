@@ -270,6 +270,9 @@ pub fn plan(p: &Profile) -> Result<Plan, String> {
     let mut skipped = Vec::new();
     let read = grants(p.reads(), &mut skipped)?;
     let write = grants(p.writes(), &mut skipped)?;
+    // DD-ZW-037: nothing the next run grants may go through a link the session could make.
+    let trees: Vec<PathBuf> = write.iter().map(|g| g.resolved.clone()).collect();
+    crate::profile::refuse_session_links(p, &trees)?;
     let mut no_skips = Vec::new();
     let socket_dirs = grants(
         p.unix_socket_dirs.iter().map(|d| ("unix_socket_dirs", d)),
@@ -524,6 +527,16 @@ pub fn policy_with_session(
             let qa = quote_path("protect", a)?;
             s += &format!("(deny file-write* (literal {qa})) ; protect {stated}: pinned\n");
         }
+    }
+    // Write roots (DD-ZW-037): nothing on a root directory's own node. Its subpath grant covers
+    // the node, so without this the session could move the root aside and leave a symlink
+    // that the next run would resolve and grant. Files and directories inside stay writable.
+    for g in plan.write.iter().filter(|g| g.resolved.is_dir()) {
+        let q = quote_path(g.field, &g.resolved)?;
+        s += &format!(
+            "(deny file-write* (literal {q})) ; {} root pinned\n",
+            g.field
+        );
     }
     // Last, so no grant re-allows it: pushing input into the inherited terminal would run
     // commands in the caller's unconfined shell after the session exits.
@@ -1387,6 +1400,11 @@ mod tests {
             "(allow network-bind (subpath \"{}\"))",
             at(&t, "home/repo")
         ));
+        // the write root is pinned after every grant (DD-ZW-037)
+        expect.push(format!(
+            "(deny file-write* (literal \"{}\"))",
+            at(&t, "home/repo")
+        ));
         expect.push("(deny file-ioctl (ioctl-command TIOCSTI))".into());
         assert_eq!(r, expect, "{s}");
         // the comment names the field and the path as stated
@@ -1444,7 +1462,10 @@ mod tests {
         );
         assert_eq!(tiocsti, r.len() - 1);
         // only the exception is re-allowed after the denials: /home and /usr are not
-        let exceptions: Vec<_> = r[deny_w + 1..tiocsti].to_vec();
+        // then the write root's pin (DD-ZW-037), right before TIOCSTI
+        let pin = format!("(deny file-write* (literal \"{}\"))", at(&t, "home/repo"));
+        assert_eq!(r[tiocsti - 1], pin, "{s}");
+        let exceptions: Vec<_> = r[deny_w + 1..tiocsti - 1].to_vec();
         assert_eq!(exceptions, vec![key], "{s}");
         assert!(s.contains(&format!(
             "; exception: read \"{}\"\n",
@@ -1528,7 +1549,7 @@ mod tests {
         let r = rules(&s);
         let n = r.len();
         assert_eq!(
-            r[n - 4..],
+            r[n - 5..],
             [
                 format!("(deny {NOEXEC_OPS} (subpath \"{}\"))", at(&t, "home/repo")),
                 format!(
@@ -1536,6 +1557,7 @@ mod tests {
                     at(&t, "home/.ssh/k.pub")
                 ),
                 format!("(deny {NOEXEC_OPS} (subpath \"{}\"))", at(&t, "gone")),
+                format!("(deny file-write* (literal \"{}\"))", at(&t, "home/repo")),
                 "(deny file-ioctl (ioctl-command TIOCSTI))".to_string(),
             ],
             "{s}"
