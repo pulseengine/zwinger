@@ -57,6 +57,9 @@ jobs:
             # A throwaway VM: unprivileged user namespaces are allowed here, so protect:
             # (REQ-ZW-039) is enforced, and its tests must run their checks, not skip.
             userns: true
+            # Its user systemd manager delegates a cgroup to systemd-run --user --scope, so the
+            # session-cgroup tests (REQ-ZW-058) must run their checks, not skip.
+            cgroup: true
     runs-on: ${{ fromJSON(matrix.runs-on) }}
     timeout-minutes: 30
     steps:
@@ -94,6 +97,7 @@ jobs:
       - name: Tests (unit, CLI, end-to-end confinement)
         env:
           ZWINGER_REQUIRE_USERNS: ${{ matrix.userns && '1' || '' }}
+          ZWINGER_REQUIRE_CGROUP: ${{ matrix.cgroup && '1' || '' }}
         run: rm -rf target/tmp/skipped && cargo test --locked --no-fail-fast
 
       # A test that cannot run its checks on this kernel records why (tests/linux.rs skipped());
