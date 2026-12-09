@@ -37,6 +37,15 @@ exclude_re = [
     # ZWINGER_REQUIRE_USERNS=1. The plan (plan_in's egress, explain, the summary), the namespace
     # flags and the seccomp program they install are gated.
     '\bsys::(loopback_up|send_fd|recv_fd|fork_with_parent_death|wait_exit|kill|ignore_terminal_signals)\b',
+    # The session cgroup (REQ-ZW-058, DD-ZW-038): finding the delegated cgroup, creating and
+    # joining the session cgroup, fork, waitpid, and reading the counters and cgroup.kill after
+    # the session. Kernel-facing like confine, and a unit test cannot be given a delegated
+    # cgroup. What they enforce is checked end to end by tests/linux.rs (a_session_over_its_
+    # memory_..., a_session_cannot_start_more_processes_...) under systemd-run on runners with a
+    # user manager; elsewhere those tests record a skip. Their inputs are gated: cgroup_path,
+    # delegation_problem, keyed, cgroup_settings, check_session_limits, cgroup_reaching_grant,
+    # Outcome.
+    '\b(delegated_cgroup|session_cgroup|join_cgroup|end_cgroup|fork_session|wait_outcome)\b',
     '\b(fork_supervisor|receive_listener|proxy_ready|await_proxy|wait_session|kill_session|ignore_terminal_signals|confine_proxy)\b',
     # cfg'd out on the Linux mutants job: macOS's home_dir (tested on the macOS runner by
     # src/profile.rs a_leading_tilde_...) and the fallback for platforms with no backend. The

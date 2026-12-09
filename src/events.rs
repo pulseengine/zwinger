@@ -404,10 +404,12 @@ mod tests {
         // create_new: a second write does not replace the first.
         e.duration_s = 99;
         write_end(&path, &e);
+        let written = std::fs::read_to_string(&path).unwrap();
+        assert!(written.contains("duration_s: 7"), "{written}");
+        // One document, ending in exactly one newline.
         assert!(
-            std::fs::read_to_string(&path)
-                .unwrap()
-                .contains("duration_s: 7")
+            written.ends_with('\n') && !written.ends_with("\n\n"),
+            "{written:?}"
         );
         let _ = std::fs::remove_dir_all(&dir);
     }

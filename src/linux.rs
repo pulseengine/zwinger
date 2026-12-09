@@ -1627,6 +1627,20 @@ pub struct SessionStats {
     pub pids_peak: Option<u64>,
 }
 
+/// The files the session cgroup gets and their values: memory.max (bytes) and
+/// memory.swap.max 0 for `memory_mib`, pids.max for `processes`.
+pub fn cgroup_settings(p: &Profile) -> Vec<(&'static str, String)> {
+    let mut v = Vec::new();
+    if let Some(m) = p.limits.memory_mib {
+        v.push(("memory.max", (m << 20).to_string()));
+        v.push(("memory.swap.max", "0".to_string()));
+    }
+    if let Some(n) = p.limits.processes {
+        v.push(("pids.max", n.to_string()));
+    }
+    v
+}
+
 /// The delegated cgroup directory this process is in, or why there is none.
 #[cfg(target_os = "linux")]
 pub fn delegated_cgroup() -> Result<PathBuf, String> {
@@ -1710,15 +1724,14 @@ pub fn session_cgroup(p: &Profile) -> Result<Option<PathBuf>, String> {
     write(sup.join("cgroup.procs"), "0")?;
     write(dir.join("cgroup.subtree_control"), "+memory +pids")?;
     let session = mkdir(dir.join("session"))?;
-    if let Some(m) = p.limits.memory_mib {
-        write(session.join("memory.max"), &(m << 20).to_string())?;
-        let swap = session.join("memory.swap.max");
-        if swap.exists() {
-            write(swap, "0")?;
+    for (file, value) in cgroup_settings(p) {
+        let path = session.join(file);
+        // memory.swap.max exists only where swap accounting is on; without it there is no swap
+        // to bound.
+        if file == "memory.swap.max" && !path.exists() {
+            continue;
         }
-    }
-    if let Some(n) = p.limits.processes {
-        write(session.join("pids.max"), &n.to_string())?;
+        write(path, &value)?;
     }
     Ok(Some(session))
 }
@@ -2725,6 +2738,15 @@ mod tests {
             e.starts_with("limits.processes: needs a cgroup") && e.contains("systemd-run"),
             "{e}"
         );
+        assert_eq!(
+            cgroup_settings(&profile(&t, "limits: {memory_mib: 64, processes: 7}\n")),
+            vec![
+                ("memory.max", "67108864".to_string()),
+                ("memory.swap.max", "0".to_string()),
+                ("pids.max", "7".to_string()),
+            ]
+        );
+        assert!(cgroup_settings(&profile(&t, "limits: {open_files: 64}\n")).is_empty());
     }
 
     use std::sync::atomic::{AtomicU32, Ordering};
