@@ -702,6 +702,30 @@ artifacts:
       - type: satisfies
         target: REQ-ZW-056
 
+  - id: DD-ZW-036
+    type: design-decision
+    title: "Per-process limits first; process and memory limits refused until a cgroup bounds them"
+    status: proposed
+    release: v0.2.0
+    description: >
+      First part of REQ-ZW-058. A profile's limits section sets open_files (RLIMIT_NOFILE) and
+      file_size_mib (RLIMIT_FSIZE) on both platforms, and refuses processes and memory_mib.
+      Owner decision, 2026-12-08: on macOS they stay refused, and a session's launcher bounds
+      build concurrency itself; a polling supervisor and a VM tier were the other options.
+    decision: >
+      zwinger lowers RLIMIT_NOFILE and RLIMIT_FSIZE, soft and hard, before exec, keeping an
+      inherited hard limit that is already lower. processes and memory_mib are refused (exit 78)
+      on both platforms until the Linux backend creates a cgroup v2 subtree per session. On
+      macOS they stay refused: setrlimit returns EINVAL for RLIMIT_AS and RLIMIT_DATA, and
+      RLIMIT_NPROC counts every process of the user.
+    rationale: >
+      A per-process limit is exact and survives exec. A per-user or per-process stand-in for a
+      per-session bound would look enforced while a session of many processes exceeds it, so
+      it is refused rather than approximated.
+    links:
+      - type: satisfies
+        target: REQ-ZW-058
+
   - id: REQ-ZW-059
     type: requirement
     title: "check can assert the accesses a deployment needs, and names the symlink target it denies"

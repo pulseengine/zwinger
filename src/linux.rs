@@ -570,6 +570,10 @@ pub fn plan(p: &Profile) -> Result<Plan, String> {
 
 /// [`plan`] with the user's runtime directory given, so the guard can be tested anywhere.
 fn plan_in(p: &Profile, runtime_dir: &Path) -> Result<Plan, String> {
+    p.limits.refuse_session_wide(
+        "the Linux backend does not create a cgroup v2 subtree for the session yet, and \
+         RLIMIT_NPROC and RLIMIT_AS are not per-session limits",
+    )?;
     if !p.network.allow.is_empty() && p.network.unix_sockets == UnixSockets::Unfiltered {
         return Err(
             "network.allow with network.unix_sockets = \"unfiltered\": the session could reach \
@@ -1454,6 +1458,9 @@ pub fn confine(
     // No core file (REQ-ZW-052): soft and hard limit 0, so the command cannot raise it again.
     // Resource limits survive execve, unlike the dumpable flag.
     sys::core_limit_zero().map_err(|e| format!("setrlimit(RLIMIT_CORE): {e}; refusing"))?;
+    for (r, v) in profile.limits.rlimits() {
+        sys::set_limit(r, v)?;
+    }
     // signals: self (REQ-ZW-049): this PID is the command's after exec.
     let self_pid = (profile.signals == crate::profile::Signals::OwnProcess).then(std::process::id);
     let mut filter: Vec<libc::sock_filter> =
@@ -2196,6 +2203,39 @@ mod sys {
         } else {
             Err(std::io::Error::last_os_error())
         }
+    }
+
+    /// Lower `r` to `value`, soft and hard, so the command cannot raise it again (REQ-ZW-058). A
+    /// hard limit already below `value` is kept.
+    pub(super) fn set_limit(r: crate::profile::Rlimit, value: u64) -> Result<(), String> {
+        let (res, name) = match r {
+            crate::profile::Rlimit::OpenFiles => (libc::RLIMIT_NOFILE, "RLIMIT_NOFILE"),
+            crate::profile::Rlimit::FileSize => (libc::RLIMIT_FSIZE, "RLIMIT_FSIZE"),
+        };
+        let mut cur = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        // SAFETY: getrlimit writes one struct owned by this frame.
+        if unsafe { libc::getrlimit(res, &mut cur) } != 0 {
+            return Err(format!(
+                "getrlimit({name}): {}; refusing",
+                std::io::Error::last_os_error()
+            ));
+        }
+        let v = value.min(cur.rlim_max);
+        let lim = libc::rlimit {
+            rlim_cur: v,
+            rlim_max: v,
+        };
+        // SAFETY: setrlimit reads one struct owned by this frame.
+        if unsafe { libc::setrlimit(res, &lim) } != 0 {
+            return Err(format!(
+                "setrlimit({name}, {v}): {}; refusing",
+                std::io::Error::last_os_error()
+            ));
+        }
+        Ok(())
     }
 
     /// Install `filter` as the seccomp filter. no_new_privs is already set by Landlock's
