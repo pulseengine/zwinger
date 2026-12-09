@@ -1692,13 +1692,12 @@ pub fn session_cgroup(p: &Profile) -> Result<Option<PathBuf>, String> {
     };
     // The session runs as the user who owns these files: only Landlock keeps it from raising
     // its own memory.max, so no write grant may reach them.
-    let cg = Path::new(CGROUP_ROOT);
-    if let Some((field, w)) = p.writes().find(|(_, w)| within(w, cg) || within(cg, w)) {
-        return Err(format!(
-            "{field}: {} reaches {CGROUP_ROOT}, where the session could lift its own limits; \
-             refusing",
-            w.display()
-        ));
+    // Compared resolved, as Landlock will see them: a grant through a link to the mount counts.
+    let cg = Path::new(CGROUP_ROOT)
+        .canonicalize()
+        .unwrap_or_else(|_| PathBuf::from(CGROUP_ROOT));
+    if let Some(e) = cgroup_reaching_grant(p, &cg) {
+        return Err(e);
     }
     let write = |path: PathBuf, v: &str| {
         std::fs::write(&path, v).map_err(|e| format!("{}: {e}; refusing", path.display()))
@@ -1722,6 +1721,21 @@ pub fn session_cgroup(p: &Profile) -> Result<Option<PathBuf>, String> {
         write(session.join("pids.max"), &n.to_string())?;
     }
     Ok(Some(session))
+}
+
+/// A write grant that, resolved, lies in the cgroup mount `cg` or contains it. A grant that does
+/// not exist is resolved as far as it does, so a later mkdir cannot reach the mount either.
+pub fn cgroup_reaching_grant(p: &Profile, cg: &Path) -> Option<String> {
+    p.writes().find_map(|(field, w)| {
+        let resolved = resolve(w);
+        (within(&resolved, cg) || within(cg, &resolved)).then(|| {
+            format!(
+                "{field}: {} reaches {}, where the session could lift its own limits; refusing",
+                w.display(),
+                cg.display()
+            )
+        })
+    })
 }
 
 /// Session: move this process into its cgroup, before it is confined.
@@ -2638,6 +2652,28 @@ pub fn home_dir() -> Result<std::path::PathBuf, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // rivet: verifies REQ-ZW-058
+    #[test]
+    fn a_write_grant_reaching_the_cgroup_mount_is_found_through_links() {
+        let t = tree();
+        let cg = t.0.join("cgmount");
+        std::fs::create_dir_all(cg.join("user.slice")).unwrap();
+        std::os::unix::fs::symlink(&cg, t.0.join("home/cglink")).unwrap();
+        let cg = cg.canonicalize().unwrap();
+        let found = |body: &str| cgroup_reaching_grant(&profile(&t, body), &cg);
+        // Through a link, through a link to a path not made yet, directly, and from above.
+        assert!(found("write: [\"@/home/cglink\"]\n").is_some());
+        assert!(found("write_if_present: [\"@/home/cglink/user.slice/new\"]\n").is_some());
+        assert!(found("write: [\"@/cgmount/user.slice\"]\n").is_some());
+        let e = found("write: [\"@\"]\n").unwrap();
+        assert!(
+            e.starts_with("write: ") && e.contains("lift its own limits"),
+            "{e}"
+        );
+        // Control: a write grant beside the mount does not reach it.
+        assert!(found("write: [\"@/home/repo\"]\n").is_none());
+    }
 
     // rivet: verifies REQ-ZW-058
     #[test]
