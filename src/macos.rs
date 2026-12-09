@@ -536,12 +536,22 @@ pub fn policy_with_session(
     // Write roots (DD-ZW-037): nothing on a root directory's own node. Its subpath grant covers
     // the node, so without this the session could move the root aside and leave a symlink
     // that the next run would resolve and grant. Files and directories inside stay writable.
-    for g in plan.write.iter().filter(|g| g.resolved.is_dir()) {
+    // A file root: its data stays writable, but it cannot be unlinked, renamed over or
+    // re-created as a link (Seatbelt checks a rename's target as file-write-create). An atomic
+    // save onto a file write root is therefore refused. Devices are left alone.
+    for g in &plan.write {
         let q = quote_path(g.field, &g.resolved)?;
-        s += &format!(
-            "(deny file-write* (literal {q})) ; {} root pinned\n",
-            g.field
-        );
+        if g.resolved.is_dir() {
+            s += &format!(
+                "(deny file-write* (literal {q})) ; {} root pinned\n",
+                g.field
+            );
+        } else if g.resolved.is_file() {
+            s += &format!(
+                "(deny file-write-create file-write-unlink (literal {q})) ; {} file root pinned\n",
+                g.field
+            );
+        }
     }
     // Last, so no grant re-allows it: pushing input into the inherited terminal would run
     // commands in the caller's unconfined shell after the session exits.

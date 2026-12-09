@@ -805,10 +805,11 @@ artifacts:
       whose parent directory, resolved, lies in a write tree. The macOS policy ends with
       (deny file-write* (literal ROOT)) for each write root that is a directory, after protect
       and before the terminal rule, so files and directories inside stay writable. A write
-      grant to a file is not pinned, since that would stop atomic saves (a rename over the
-      file); a file write root whose stated path ends in a symlink is refused instead, so a
-      session that swaps its file for a link makes the next run refuse rather than grant the
-      link's target. Devices are exempt. After these checks every read and write grant is
+      root that is a regular file gets (deny file-write-create file-write-unlink (literal F)):
+      its data stays writable, but it cannot be removed, renamed over or re-created as a link,
+      so an atomic save onto a file write root is refused. A write grant whose stated path ends
+      in a symlink to anything but a directory (a file or a device) is refused as a second
+      line. After these checks every read and write grant is
       resolved again and refused if it now resolves elsewhere. The check fails closed: a path
       it cannot inspect is refused when its parent lies in a write tree. Two sessions running
       at once over the same write tree can still swap a link and swap it back between the

@@ -313,23 +313,23 @@ pub fn refuse_session_links(p: &Profile, write_trees: &[PathBuf]) -> Result<(), 
     Ok(())
 }
 
-/// A write grant to a file whose stated path ends in a symlink. A grant on a file covers its
-/// own node, so on macOS a session could replace the file with a link; refusing such a link
-/// turns that into a refused next run, not a redirected grant (DD-ZW-037). Devices are
-/// exempt: no grant lets the session replace a node in /dev.
+/// A write grant whose stated path ends in a symlink to anything but a directory: a file, a
+/// device or a socket. On macOS a file root is pinned so the session cannot replace it with a
+/// link, and this refusal is the second line: a link that is there anyway makes the next run
+/// refuse, not grant its target (DD-ZW-037). A linked directory is the operator's usual case
+/// (~/.cargo on another volume) and is followed; the pin on directory roots keeps the session
+/// from making one.
 pub fn refuse_linked_file_root(field: &str, stated: &Path, resolved: &Path) -> Result<(), String> {
-    use std::os::unix::fs::FileTypeExt;
     let Ok(target) = std::fs::metadata(resolved) else {
         return Ok(());
     };
-    let t = target.file_type();
-    if t.is_dir() || t.is_char_device() || t.is_block_device() {
+    if target.is_dir() {
         return Ok(());
     }
     match std::fs::symlink_metadata(stated) {
         Ok(m) if m.file_type().is_symlink() => Err(format!(
-            "{field}: {} is a symlink to the file {}; a write grant to a file must name the \
-             file itself",
+            "{field}: {} is a symlink to {}, which is not a directory; a write grant to a \
+             file or device must name it directly",
             stated.display(),
             resolved.display()
         )),
@@ -1335,15 +1335,17 @@ network:
         let rd = root.join("d").canonicalize().unwrap();
         let e = refuse_linked_file_root("write", &root.join("lf"), &rf).unwrap_err();
         assert!(
-            e.starts_with("write: ") && e.contains("must name the file itself"),
+            e.starts_with("write: ") && e.contains("must name it directly"),
             "{e}"
         );
-        // Controls: the file named directly, a linked directory, and a linked device.
+        // Controls: the file named directly and a linked directory are kept.
         assert!(refuse_linked_file_root("write", &root.join("f"), &rf).is_ok());
         assert!(refuse_linked_file_root("write", &root.join("ld"), &rd).is_ok());
+        // A link to a device is refused as well: the session could point one into /dev.
         let null = Path::new("/dev/null");
         symlink(null, root.join("ln")).unwrap();
-        assert!(refuse_linked_file_root("write", &root.join("ln"), null).is_ok());
+        assert!(refuse_linked_file_root("write", &root.join("ln"), null).is_err());
+        assert!(refuse_linked_file_root("write", null, null).is_ok());
         // A grant that resolves elsewhere on the second look is refused; the same one is not.
         let same = [("read", root.join("ld"), rd.clone())];
         fn it<'a>(
