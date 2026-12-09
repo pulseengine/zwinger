@@ -139,6 +139,10 @@ jobs:
     # the job name, which branch protection requires, is unchanged. Back to macos-15 once the
     # pool recovers.
     name: macOS confinement (seatbelt)
+    # Hosted macOS runners queue for hours org-wide (owner decision macos-queue-only,
+    # 2026-12-09), so this job runs in the merge queue and on main, not on every pull request
+    # push. It stays required: skipped on a pull request, it gates every merge in the queue.
+    if: github.event_name != 'pull_request'
     runs-on: macos-15-intel
     timeout-minutes: 30
     steps:
