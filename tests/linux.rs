@@ -2053,6 +2053,17 @@ fn a_file_write_root_can_be_written_but_not_removed_or_replaced() {
 /// `zwinger run /bin/sh -c script` under `systemd-run --user --scope -p Delegate=yes`, so its
 /// cgroup is its own (sh, not bash: bash retries a failed fork until it succeeds),
 /// with an events directory outside every grant. `None` (and a recorded skip) where this host
+/// Record why a cgroup test cannot run here. A runner set up for it (ZWINGER_REQUIRE_CGROUP=1)
+/// must run the checks, never skip them.
+fn cgroup_skip(test: &str, why: &str) -> Option<Output> {
+    assert!(
+        std::env::var("ZWINGER_REQUIRE_CGROUP").map_or(true, |v| v != "1"),
+        "ZWINGER_REQUIRE_CGROUP=1, but {why}"
+    );
+    skipped(test, why);
+    None
+}
+
 /// has no user service manager that can delegate one.
 fn delegated_run(sc: &Scene, events: &Path, script: &str, test: &str) -> Option<Output> {
     let probe = Command::new("systemd-run")
@@ -2070,15 +2081,13 @@ fn delegated_run(sc: &Scene, events: &Path, script: &str, test: &str) -> Option<
         Ok(o) if o.status.success() => {}
         Ok(o) => {
             let why = String::from_utf8_lossy(&o.stderr).trim().to_string();
-            skipped(
+            return cgroup_skip(
                 test,
                 &format!("systemd-run --user --scope cannot delegate here: {why}"),
             );
-            return None;
         }
         Err(e) => {
-            skipped(test, &format!("no systemd-run: {e}"));
-            return None;
+            return cgroup_skip(test, &format!("no systemd-run: {e}"));
         }
     }
     let o = Command::new("systemd-run")
@@ -2092,11 +2101,10 @@ fn delegated_run(sc: &Scene, events: &Path, script: &str, test: &str) -> Option<
         .unwrap();
     let err = String::from_utf8_lossy(&o.stderr).to_string();
     if o.status.code() == Some(78) && err.contains("controller is not delegated") {
-        skipped(
+        return cgroup_skip(
             test,
             &format!("the delegated scope lacks a controller: {err}"),
         );
-        return None;
     }
     Some(o)
 }
