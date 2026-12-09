@@ -10,11 +10,26 @@ zwinger init --preset agent-macos --var repo=~/git/demo --var state=~/.agent \
 
 ```sh
 zwinger check profile.yaml           # everything run checks, without running; 78 with the reason
+zwinger check profile.yaml --require read:~/.cargo --require write:~/git/demo
+                                     # and these accesses are granted (1 if one is not)
 zwinger explain profile.yaml PATH    # which grant allows PATH (or tcp:PORT), and why not
 zwinger run profile.yaml -- AGENT    # Linux, macOS: confined exec; elsewhere: refused (exit 78)
 ```
 
 A refusal exits 78 and never runs the command. The command can exit 78 itself, so a caller that must tell the two apart reads the `zwinger.event.v1` record (`confined` or `refused`, [telemetry](telemetry.md)), not the exit status.
+
+### Asserting what a session needs: `check --require`
+
+`--require read:PATH` and `--require write:PATH` (repeatable, PATH absolute or `~/...`) answer from the plan `run` would enforce: PATH is resolved as the kernel resolves it, symlinks included, and the innermost rule covering it decides. Each answer names the rule, or that no grant covers it, and the resolved path when it differs, so a cache moved behind a symlink shows up as `read /home/me/.cargo (resolves to /data/me/.cargo): denied (no read or write grant covers it)`. Paths every session gets from the backend's base policy (system libraries, `/dev/null`) are not rules here and count as denied. A deployment gates on the exit status:
+
+| exit | meaning |
+|---|---|
+| 0 | `run` would confine, and every `--require` is granted |
+| 1 | `run` would confine, and a `--require` is not granted |
+| 2 | usage error |
+| 78 | `run` would refuse; the reason is on stderr, or in `refusal` |
+
+`--format json` prints one JSON object on stdout whatever the outcome, schema `zwinger-check/1`: `schema`, `zwinger` (version), `profile` (path as given), `name`, `result` (`ok`, `unmet` or `refused`), `exit`, `refusal` (text or null), `summary` (the startup line `run` would print), `plan` (`read` and `write` grants with `field`, `stated` and `resolved`, and the `skipped` optional paths), `requires` (one object per `--require`: `access`, `path`, `resolved`, `allowed`, `reason`) and `notes` (warnings, such as sockets found in write trees). Fields are only added, never renamed, within one schema version.
 
 ## Profile
 

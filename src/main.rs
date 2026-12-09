@@ -3,20 +3,18 @@ use std::process::ExitCode;
 use zwinger::events::{self, Event};
 use zwinger::{EXIT_REFUSED, profile::Profile};
 
-const USAGE: &str = "usage: zwinger init --preset NAME [--var KEY=VALUE]... [--output FILE]\n       zwinger init --list\n       zwinger check PROFILE\n       zwinger explain PROFILE PATH|tcp:PORT|udp:PORT\n       zwinger run PROFILE -- COMMAND [ARG...]\n       zwinger proxy --listen 127.0.0.1:PORT --allow HOST [--allow HOST]... [--log FILE]";
+const USAGE: &str = "usage: zwinger init --preset NAME [--var KEY=VALUE]... [--output FILE]\n       zwinger init --list\n       zwinger check PROFILE [--require read:PATH|write:PATH]... [--format text|json]\n       zwinger explain PROFILE PATH|tcp:PORT|udp:PORT\n       zwinger run PROFILE -- COMMAND [ARG...]\n       zwinger proxy --listen 127.0.0.1:PORT --allow HOST [--allow HOST]... [--log FILE]";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.first().map(String::as_str) {
-        Some("check") if args.len() == 2 => {
-            match zwinger::inputs::open_profile(Path::new(&args[1])) {
-                Ok(o) => match zwinger::inputs::check(&o, Path::new(&args[1])) {
-                    Ok(()) => check(&o.profile),
-                    Err(e) => refuse(&e),
-                },
-                Err(e) => refuse(&e),
+        Some("check") => match CheckArgs::parse(&args[1..]) {
+            Ok(a) => check_command(&a),
+            Err(e) => {
+                eprintln!("{USAGE}\nzwinger: {e}");
+                ExitCode::from(2)
             }
-        }
+        },
         Some("explain") if args.len() == 3 => match Profile::load(Path::new(&args[1])) {
             Ok(p) => match zwinger::linux::plan(&p) {
                 Ok(plan) => {
@@ -291,47 +289,213 @@ fn run(_: &zwinger::inputs::Opened, _: &Path, _: &str, _: &[String]) -> ExitCode
     refuse("no enforcement backend on this platform yet; refusing to run unconfined")
 }
 
+/// `zwinger check`'s arguments: the profile, the accesses to assert, the output format.
+struct CheckArgs {
+    profile: String,
+    require: Vec<(zwinger::profile::Access, std::path::PathBuf)>,
+    json: bool,
+}
+
+impl CheckArgs {
+    fn parse(args: &[String]) -> Result<Self, String> {
+        let (mut profile, mut require, mut json) = (None, Vec::new(), false);
+        let mut it = args.iter();
+        while let Some(a) = it.next() {
+            match a.as_str() {
+                "--require" => {
+                    let v = it.next().ok_or("--require needs read:PATH or write:PATH")?;
+                    require.push(zwinger::profile::parse_requirement(v)?);
+                }
+                "--format" => match it.next().map(String::as_str) {
+                    Some("json") => json = true,
+                    Some("text") => json = false,
+                    _ => return Err("--format needs text or json".into()),
+                },
+                f if f.starts_with('-') => return Err(format!("check: unknown flag {f}")),
+                p if profile.is_none() => profile = Some(p.to_string()),
+                p => return Err(format!("check: unexpected argument {p}")),
+            }
+        }
+        Ok(CheckArgs {
+            profile: profile.ok_or("check needs a PROFILE")?,
+            require,
+            json,
+        })
+    }
+}
+
+/// What `check` found once the backend accepted the profile.
+struct Checked {
+    name: String,
+    /// The startup line `run` would print, as "would be confined".
+    summary: String,
+    read: Vec<zwinger::linux::Grant>,
+    write: Vec<zwinger::linux::Grant>,
+    skipped: Vec<std::path::PathBuf>,
+    notes: Vec<String>,
+    verdicts: Vec<zwinger::profile::Verdict>,
+}
+
+/// Exit status when the profile is accepted but a `--require`d access is not granted.
+const EXIT_UNMET: u8 = 1;
+
+/// `check`: everything `run` decides, without confining or exec, then each `--require`
+/// answered from that plan. Exit 0 when all is well, 1 when a required access is not granted,
+/// 78 when `run` would refuse, 2 on a usage error. With `--format json`, stdout carries one
+/// JSON object (schema `zwinger-check/1`, docs/profile.md) whatever the result.
+fn check_command(a: &CheckArgs) -> ExitCode {
+    let path = Path::new(&a.profile);
+    let result = zwinger::inputs::open_profile(path).and_then(|o| {
+        zwinger::inputs::check(&o, path)?;
+        preflight(&o.profile, &a.require)
+    });
+    let exit = match &result {
+        Err(_) => EXIT_REFUSED as u8,
+        Ok(c) if c.verdicts.iter().any(|v| !v.allowed) => EXIT_UNMET,
+        Ok(_) => 0,
+    };
+    if a.json {
+        println!("{}", check_json(&a.profile, &result, exit));
+    } else {
+        match &result {
+            Ok(c) => {
+                println!("zwinger: profile {} ok", c.name);
+                println!("{}", c.summary);
+                for n in &c.notes {
+                    println!("zwinger: {n}");
+                }
+                for v in &c.verdicts {
+                    println!("zwinger: require {}", verdict_line(v));
+                }
+            }
+            Err(e) => eprintln!("zwinger: refused: {e}"),
+        }
+        if exit == EXIT_UNMET {
+            eprintln!("zwinger: a required access is not granted by this profile");
+        }
+    }
+    ExitCode::from(exit)
+}
+
+fn verdict_line(v: &zwinger::profile::Verdict) -> String {
+    let resolved = if v.resolved == v.path {
+        String::new()
+    } else {
+        format!(" (resolves to {})", v.resolved.display())
+    };
+    format!(
+        "{} {}{resolved}: {} ({})",
+        v.access.as_str(),
+        v.path.display(),
+        if v.allowed { "allowed" } else { "denied" },
+        v.reason
+    )
+}
+
+fn check_json(profile: &str, result: &Result<Checked, String>, exit: u8) -> String {
+    use serde_json::{Value, json};
+    let grants = |gs: &[zwinger::linux::Grant]| -> Value {
+        gs.iter()
+            .map(|g| json!({"field": g.field, "stated": g.stated, "resolved": g.resolved}))
+            .collect()
+    };
+    let v = match result {
+        Ok(c) => json!({
+            "schema": "zwinger-check/1",
+            "zwinger": env!("CARGO_PKG_VERSION"),
+            "profile": profile,
+            "name": c.name,
+            "result": if exit == 0 { "ok" } else { "unmet" },
+            "exit": exit,
+            "refusal": Value::Null,
+            "summary": c.summary,
+            "plan": {"read": grants(&c.read), "write": grants(&c.write), "skipped": c.skipped},
+            "requires": c.verdicts.iter().map(|v| json!({
+                "access": v.access.as_str(),
+                "path": v.path,
+                "resolved": v.resolved,
+                "allowed": v.allowed,
+                "reason": v.reason,
+            })).collect::<Value>(),
+            "notes": c.notes,
+        }),
+        Err(e) => json!({
+            "schema": "zwinger-check/1",
+            "zwinger": env!("CARGO_PKG_VERSION"),
+            "profile": profile,
+            "name": Value::Null,
+            "result": "refused",
+            "exit": exit,
+            "refusal": e,
+            "summary": Value::Null,
+            "plan": Value::Null,
+            "requires": [],
+            "notes": [],
+        }),
+    };
+    v.to_string()
+}
+
 /// `check` on Linux is `run` without confining or exec: the same plan, the same kernel ABI
 /// test, the same refusals. A pre-flight check that passes means `run` will confine.
 #[cfg(target_os = "linux")]
-fn check(p: &Profile) -> ExitCode {
-    match zwinger::linux::preflight(p) {
-        Ok((enf, plan)) => {
-            println!("zwinger: profile {} ok", p.name);
-            println!(
-                "{}",
-                enf.summary(&p.name, &plan)
-                    .replacen(" confined:", " would be confined:", 1)
-            );
-            warn_existing_sockets(plan.write.iter().map(|g| g.resolved.clone()).collect());
-            if enf.unix_sockets && enf.resolve_unix {
-                // Evidence, not enforcement: remove when zwinger#41 runs the e2e test on ABI 9.
-                println!(
-                    "zwinger: note: unix connect restriction: enforced by Landlock ABI 9; \
-                     not CI-verified on Linux (#41)"
-                );
-            }
-            ExitCode::SUCCESS
-        }
-        Err(e) => refuse(&e),
+fn preflight(
+    p: &Profile,
+    require: &[(zwinger::profile::Access, std::path::PathBuf)],
+) -> Result<Checked, String> {
+    let (enf, plan) = zwinger::linux::preflight(p)?;
+    let mut notes = socket_notes(plan.write.iter().map(|g| g.resolved.clone()).collect());
+    if enf.unix_sockets && enf.resolve_unix {
+        // Evidence, not enforcement: remove when zwinger#41 runs the e2e test on ABI 9.
+        notes.push(
+            "note: unix connect restriction: enforced by Landlock ABI 9; not CI-verified on \
+             Linux (#41)"
+                .into(),
+        );
     }
+    Ok(Checked {
+        name: p.name.clone(),
+        summary: enf
+            .summary(&p.name, &plan)
+            .replacen(" confined:", " would be confined:", 1),
+        verdicts: require
+            .iter()
+            .map(|(a, path)| zwinger::linux::require(&plan, *a, path))
+            .collect(),
+        read: plan.read,
+        write: plan.write,
+        skipped: plan.skipped,
+        notes,
+    })
 }
 
 /// Without a backend only the profile itself can be checked; say that paths were not.
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-fn check(p: &Profile) -> ExitCode {
-    println!(
-        "zwinger: profile {} ok: {} readable, {} writable, {} read-denied, {} write-denied, \
-         {} hosts, {} mach services; paths not checked (no enforcement backend on this platform)",
-        p.name,
-        p.read.len(),
-        p.write.len(),
-        p.deny_read.len(),
-        p.deny_write.len(),
-        p.network.allow.len(),
-        p.mach_lookup.len()
-    );
-    ExitCode::SUCCESS
+fn preflight(
+    p: &Profile,
+    require: &[(zwinger::profile::Access, std::path::PathBuf)],
+) -> Result<Checked, String> {
+    if !require.is_empty() {
+        return Err("--require needs an enforcement backend, and this platform has none".into());
+    }
+    Ok(Checked {
+        name: p.name.clone(),
+        summary: format!(
+            "zwinger: {} readable, {} writable, {} read-denied, {} write-denied, {} hosts, {} \
+             mach services; paths not checked (no enforcement backend on this platform)",
+            p.read.len(),
+            p.write.len(),
+            p.deny_read.len(),
+            p.deny_write.len(),
+            p.network.allow.len(),
+            p.mach_lookup.len()
+        ),
+        read: Vec::new(),
+        write: Vec::new(),
+        skipped: Vec::new(),
+        notes: Vec::new(),
+        verdicts: Vec::new(),
+    })
 }
 
 /// macOS (Seatbelt prototype): apply the policy, then exec, as on Linux.
@@ -444,19 +608,23 @@ fn run(opened: &zwinger::inputs::Opened, path: &Path, cmd: &str, args: &[String]
 
 /// `check` on macOS is `run` without `sandbox_init` or exec: the same plan and policy.
 #[cfg(target_os = "macos")]
-fn check(p: &Profile) -> ExitCode {
-    match zwinger::macos::preflight(p) {
-        Ok((plan, _)) => {
-            println!("zwinger: profile {} ok", p.name);
-            println!(
-                "{}",
-                zwinger::macos::summary(p, &plan).replacen(" confined:", " would be confined:", 1)
-            );
-            warn_existing_sockets(plan.write.iter().map(|g| g.resolved.clone()).collect());
-            ExitCode::SUCCESS
-        }
-        Err(e) => refuse(&e),
-    }
+fn preflight(
+    p: &Profile,
+    require: &[(zwinger::profile::Access, std::path::PathBuf)],
+) -> Result<Checked, String> {
+    let (plan, _) = zwinger::macos::preflight(p)?;
+    Ok(Checked {
+        name: p.name.clone(),
+        summary: zwinger::macos::summary(p, &plan).replacen(" confined:", " would be confined:", 1),
+        notes: socket_notes(plan.write.iter().map(|g| g.resolved.clone()).collect()),
+        verdicts: require
+            .iter()
+            .map(|(a, path)| zwinger::macos::require(&plan, *a, path))
+            .collect(),
+        read: plan.read,
+        write: plan.write,
+        skipped: plan.skipped,
+    })
 }
 
 /// Remove the scrubbed variables (src/env.rs) that are set and not kept by the profile, and
@@ -480,14 +648,17 @@ fn scrub_env(command: &mut std::process::Command, keep: &[String]) -> String {
 /// `check` only: UNIX sockets already present in write trees. Once confined, the session cannot
 /// connect to them unless their directory is listed in `unix_socket_dirs` (REQ-ZW-027).
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-fn warn_existing_sockets(write_trees: Vec<std::path::PathBuf>) {
-    for s in zwinger::sockets::existing_sockets(&write_trees, 3, 10_000) {
-        println!(
-            "zwinger: warning: unix socket {} lies in a write tree; the session cannot connect to it \
-             unless its directory is in unix_socket_dirs",
-            s.display()
-        );
-    }
+fn socket_notes(write_trees: Vec<std::path::PathBuf>) -> Vec<String> {
+    zwinger::sockets::existing_sockets(&write_trees, 3, 10_000)
+        .into_iter()
+        .map(|s| {
+            format!(
+                "warning: unix socket {} lies in a write tree; the session cannot connect to it \
+                 unless its directory is in unix_socket_dirs",
+                s.display()
+            )
+        })
+        .collect()
 }
 
 /// `init`: write a profile from a built-in preset (REQ-ZW-030), to stdout or to a new file.
