@@ -94,22 +94,70 @@ impl Scene {
     }
 
     fn run_env(&self, cmd: &[&str], env: &[(&str, &str)]) -> Output {
-        let o = Command::new(ZWINGER)
-            .env("ZWINGER_EVENTS_DIR", "")
+        let o = self.command_env(cmd, env).output().unwrap();
+        assert_confined(&o);
+        o
+    }
+
+    fn command_env(&self, cmd: &[&str], env: &[(&str, &str)]) -> Command {
+        let mut c = Command::new(ZWINGER);
+        c.env("ZWINGER_EVENTS_DIR", "")
             .arg("run")
             .arg(&self.profile)
             .arg("--")
             .args(cmd)
-            .envs(env.iter().copied())
-            .output()
-            .unwrap();
-        assert_ne!(
-            o.status.code(),
-            Some(78),
-            "zwinger refused to confine: {}",
-            String::from_utf8_lossy(&o.stderr)
-        );
-        o
+            .envs(env.iter().copied());
+        c
+    }
+}
+
+/// Fail when zwinger refused to confine (exit 78), so a refusal is never read as the command's result.
+fn assert_confined(o: &Output) {
+    assert_ne!(
+        o.status.code(),
+        Some(78),
+        "zwinger refused to confine: {}",
+        String::from_utf8_lossy(&o.stderr)
+    );
+}
+
+/// Run a probe to completion, or fail after 60 s naming `side` and the stuck process's state.
+/// A probe makes one syscall, so it never needs that long; on one runner the x32 probe hung
+/// until the job's 30 min timeout with nothing in the log to say which side or where.
+fn probe_output(mut cmd: Command, side: &str) -> Output {
+    use std::process::Stdio;
+    let child = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let pid = child.id();
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(child.wait_with_output());
+    });
+    match rx.recv_timeout(std::time::Duration::from_secs(60)) {
+        Ok(o) => o.unwrap(),
+        Err(_) => {
+            let proc = |f: &str| {
+                std::fs::read_to_string(format!("/proc/{pid}/{f}"))
+                    .unwrap_or_else(|e| format!("({e})"))
+            };
+            let state = format!(
+                "{}wchan: {}\nsyscall: {}",
+                proc("status")
+                    .lines()
+                    .filter(|l| l.starts_with("State:") || l.starts_with("Sig"))
+                    .map(|l| format!("{l}\n"))
+                    .collect::<String>(),
+                proc("wchan"),
+                proc("syscall").trim(),
+            );
+            // SAFETY: kill(2) on our own child's pid; it is still unreaped, so the pid is ours.
+            unsafe { libc::kill(pid as libc::pid_t, libc::SIGKILL) };
+            panic!("the {side} probe (pid {pid}) did not finish within 60 s:\n{state}");
+        }
     }
 }
 
@@ -282,26 +330,30 @@ fn udp_egress_is_refused() {
 /// Probe syscalls from inside a confined process by re-running this test binary.
 fn probe(sc: &Scene, what: &str, arg: &str) -> Output {
     let exe = std::env::current_exe().unwrap();
-    sc.run_env(
-        &[
-            s(&exe),
-            "--exact",
-            "probe_entry",
-            "--test-threads=1",
-            "--nocapture",
-        ],
-        &[("ZWINGER_PROBE", what), ("ZWINGER_PROBE_ARG", arg)],
-    )
+    let o = probe_output(
+        sc.command_env(
+            &[
+                s(&exe),
+                "--exact",
+                "probe_entry",
+                "--test-threads=1",
+                "--nocapture",
+            ],
+            &[("ZWINGER_PROBE", what), ("ZWINGER_PROBE_ARG", arg)],
+        ),
+        "confined",
+    );
+    assert_confined(&o);
+    o
 }
 
 fn probe_unconfined(what: &str, arg: &str) -> Output {
     let exe = std::env::current_exe().unwrap();
-    Command::new(exe)
-        .args(["--exact", "probe_entry", "--test-threads=1", "--nocapture"])
+    let mut c = Command::new(exe);
+    c.args(["--exact", "probe_entry", "--test-threads=1", "--nocapture"])
         .env("ZWINGER_PROBE", what)
-        .env("ZWINGER_PROBE_ARG", arg)
-        .output()
-        .unwrap()
+        .env("ZWINGER_PROBE_ARG", arg);
+    probe_output(c, "unconfined")
 }
 
 /// Not a test of its own: when ZWINGER_PROBE is set, perform one syscall and exit with 0 on
