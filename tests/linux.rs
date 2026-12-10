@@ -94,22 +94,70 @@ impl Scene {
     }
 
     fn run_env(&self, cmd: &[&str], env: &[(&str, &str)]) -> Output {
-        let o = Command::new(ZWINGER)
-            .env("ZWINGER_EVENTS_DIR", "")
+        let o = self.command_env(cmd, env).output().unwrap();
+        assert_confined(&o);
+        o
+    }
+
+    fn command_env(&self, cmd: &[&str], env: &[(&str, &str)]) -> Command {
+        let mut c = Command::new(ZWINGER);
+        c.env("ZWINGER_EVENTS_DIR", "")
             .arg("run")
             .arg(&self.profile)
             .arg("--")
             .args(cmd)
-            .envs(env.iter().copied())
-            .output()
-            .unwrap();
-        assert_ne!(
-            o.status.code(),
-            Some(78),
-            "zwinger refused to confine: {}",
-            String::from_utf8_lossy(&o.stderr)
-        );
-        o
+            .envs(env.iter().copied());
+        c
+    }
+}
+
+/// Fail when zwinger refused to confine (exit 78), so a refusal is never read as the command's result.
+fn assert_confined(o: &Output) {
+    assert_ne!(
+        o.status.code(),
+        Some(78),
+        "zwinger refused to confine: {}",
+        String::from_utf8_lossy(&o.stderr)
+    );
+}
+
+/// Run a probe to completion, or fail after 60 s naming `side` and the stuck process's state.
+/// A probe makes one syscall, so it never needs that long; on one runner the x32 probe hung
+/// until the job's 30 min timeout with nothing in the log to say which side or where.
+fn probe_output(mut cmd: Command, side: &str) -> Output {
+    use std::process::Stdio;
+    let child = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let pid = child.id();
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(child.wait_with_output());
+    });
+    match rx.recv_timeout(std::time::Duration::from_secs(60)) {
+        Ok(o) => o.unwrap(),
+        Err(_) => {
+            let proc = |f: &str| {
+                std::fs::read_to_string(format!("/proc/{pid}/{f}"))
+                    .unwrap_or_else(|e| format!("({e})"))
+            };
+            let state = format!(
+                "{}wchan: {}\nsyscall: {}",
+                proc("status")
+                    .lines()
+                    .filter(|l| l.starts_with("State:") || l.starts_with("Sig"))
+                    .map(|l| format!("{l}\n"))
+                    .collect::<String>(),
+                proc("wchan"),
+                proc("syscall").trim(),
+            );
+            // SAFETY: kill(2) on our own child's pid; it is still unreaped, so the pid is ours.
+            unsafe { libc::kill(pid as libc::pid_t, libc::SIGKILL) };
+            panic!("the {side} probe (pid {pid}) did not finish within 60 s:\n{state}");
+        }
     }
 }
 
@@ -282,26 +330,30 @@ fn udp_egress_is_refused() {
 /// Probe syscalls from inside a confined process by re-running this test binary.
 fn probe(sc: &Scene, what: &str, arg: &str) -> Output {
     let exe = std::env::current_exe().unwrap();
-    sc.run_env(
-        &[
-            s(&exe),
-            "--exact",
-            "probe_entry",
-            "--test-threads=1",
-            "--nocapture",
-        ],
-        &[("ZWINGER_PROBE", what), ("ZWINGER_PROBE_ARG", arg)],
-    )
+    let o = probe_output(
+        sc.command_env(
+            &[
+                s(&exe),
+                "--exact",
+                "probe_entry",
+                "--test-threads=1",
+                "--nocapture",
+            ],
+            &[("ZWINGER_PROBE", what), ("ZWINGER_PROBE_ARG", arg)],
+        ),
+        "confined",
+    );
+    assert_confined(&o);
+    o
 }
 
 fn probe_unconfined(what: &str, arg: &str) -> Output {
     let exe = std::env::current_exe().unwrap();
-    Command::new(exe)
-        .args(["--exact", "probe_entry", "--test-threads=1", "--nocapture"])
+    let mut c = Command::new(exe);
+    c.args(["--exact", "probe_entry", "--test-threads=1", "--nocapture"])
         .env("ZWINGER_PROBE", what)
-        .env("ZWINGER_PROBE_ARG", arg)
-        .output()
-        .unwrap()
+        .env("ZWINGER_PROBE_ARG", arg);
+    probe_output(c, "unconfined")
 }
 
 /// Not a test of its own: when ZWINGER_PROBE is set, perform one syscall and exit with 0 on
@@ -431,7 +483,12 @@ fn probe_entry() {
             // getpid through the x32 ABI (x86_64): the filter refuses x32 with EPERM, a kernel
             // without x32 answers ENOSYS, one with it returns the PID.
             #[cfg(target_arch = "x86_64")]
-            "x32" => libc::syscall(0x4000_0000 | libc::SYS_getpid) as i32,
+            "x32" => {
+                // A service-level filter may kill the call with SIGSYS; with a piped core_pattern
+                // the dump could then block the probe, so the probe is made non-dumpable first.
+                libc::prctl(libc::PR_SET_DUMPABLE, 0);
+                libc::syscall(0x4000_0000 | libc::SYS_getpid) as i32
+            }
             // Read another process's environment, the secrets a token-holding helper carries.
             "read_environ" => {
                 let p = std::ffi::CString::new(format!("/proc/{arg}/environ")).unwrap();
@@ -1563,9 +1620,20 @@ fn terminal_injection_is_refused_by_the_filter() {
 #[test]
 fn x32_syscalls_are_refused_by_the_filter() {
     // A filter keyed on the x86_64 table alone misses x32's numbers on the same audit arch.
+    use std::os::unix::process::ExitStatusExt;
+    let unconfined = probe_unconfined("x32", "").status;
+    // A parent's filter that kills x32 (systemd's SystemCallArchitectures=native) also wins over
+    // zwinger's EPERM, so zwinger's own refusal cannot be observed under it.
+    if unconfined.signal() == Some(libc::SIGSYS) {
+        skipped(
+            "x32_syscalls_are_refused_by_the_filter",
+            "a seccomp filter above zwinger already kills x32 calls (SystemCallArchitectures=native?)",
+        );
+        return;
+    }
+    assert_ne!(unconfined.code(), Some(libc::EPERM), "{unconfined:?}");
     let sc = Scene::new("");
     assert_eq!(probe(&sc, "x32", "").status.code(), Some(libc::EPERM));
-    assert_ne!(probe_unconfined("x32", "").status.code(), Some(libc::EPERM));
 }
 
 // rivet: verifies REQ-ZW-055
@@ -2050,6 +2118,17 @@ fn a_file_write_root_can_be_written_but_not_removed_or_replaced() {
     assert_eq!(out.lines().nth(1), Some("removed"), "{out}");
 }
 
+/// Record why a cgroup test cannot run here. A runner set up for it (ZWINGER_REQUIRE_CGROUP=1)
+/// must run the checks, never skip them.
+fn cgroup_skip(test: &str, why: &str) -> Option<Output> {
+    assert!(
+        std::env::var("ZWINGER_REQUIRE_CGROUP").map_or(true, |v| v != "1"),
+        "ZWINGER_REQUIRE_CGROUP=1, but {why}"
+    );
+    skipped(test, why);
+    None
+}
+
 /// `zwinger run /bin/sh -c script` under `systemd-run --user --scope -p Delegate=yes`, so its
 /// cgroup is its own (sh, not bash: bash retries a failed fork until it succeeds),
 /// with an events directory outside every grant. `None` (and a recorded skip) where this host
@@ -2070,15 +2149,13 @@ fn delegated_run(sc: &Scene, events: &Path, script: &str, test: &str) -> Option<
         Ok(o) if o.status.success() => {}
         Ok(o) => {
             let why = String::from_utf8_lossy(&o.stderr).trim().to_string();
-            skipped(
+            return cgroup_skip(
                 test,
                 &format!("systemd-run --user --scope cannot delegate here: {why}"),
             );
-            return None;
         }
         Err(e) => {
-            skipped(test, &format!("no systemd-run: {e}"));
-            return None;
+            return cgroup_skip(test, &format!("no systemd-run: {e}"));
         }
     }
     let o = Command::new("systemd-run")
@@ -2091,12 +2168,15 @@ fn delegated_run(sc: &Scene, events: &Path, script: &str, test: &str) -> Option<
         .output()
         .unwrap();
     let err = String::from_utf8_lossy(&o.stderr).to_string();
-    if o.status.code() == Some(78) && err.contains("controller is not delegated") {
-        skipped(
+    // systemd-run can succeed and still not delegate the scope: a controller missing, or the
+    // scope not writable by this user (a job whose user differs from the user manager's).
+    if o.status.code() == Some(78)
+        && (err.contains("controller is not delegated") || err.contains("was not delegated"))
+    {
+        return cgroup_skip(
             test,
-            &format!("the delegated scope lacks a controller: {err}"),
+            &format!("systemd-run did not delegate the scope here: {err}"),
         );
-        return None;
     }
     Some(o)
 }
@@ -2186,4 +2266,87 @@ fn a_session_cannot_start_more_processes_than_its_limit() {
         String::from_utf8_lossy(&o.stdout).contains("started"),
         "{err}"
     );
+}
+
+/// Can a frozen cgroup stand in for a process SIGKILL cannot end, to test `left_running` on a
+/// runner? cgroup v2 documents that a fatal signal kills a frozen process. This checks it here:
+/// the session's cgroup is frozen, the session's shell is sent SIGKILL from outside, and the
+/// supervisor's cgroup.kill then empties the cgroup, so the end record has no `left_running`.
+/// If a frozen process outlived SIGKILL instead, the cgroup is thawed and the test fails
+/// saying the stand-in holds. `left_running` itself is tested through `still_populated`.
+// rivet: verifies REQ-ZW-058
+#[test]
+fn a_frozen_session_cgroup_still_empties_so_freezing_cannot_stand_in_for_a_stuck_process() {
+    use std::io::{BufRead, BufReader};
+    use std::process::Stdio;
+    let test =
+        "a_frozen_session_cgroup_still_empties_so_freezing_cannot_stand_in_for_a_stuck_process";
+    let sc = Scene::new("limits: {processes: 16}\n");
+    if delegated_run(&sc, &sc.path("o/probe"), "true", test).is_none() {
+        return;
+    }
+    let events = sc.path("o/events");
+    let mut child = Command::new("systemd-run")
+        .args(["--user", "--scope", "-p", "Delegate=yes", "--quiet", "--"])
+        .arg(ZWINGER)
+        .arg("run")
+        .arg(&sc.profile)
+        .args([
+            "--",
+            "/bin/sh",
+            "-c",
+            "/bin/sleep 60 & echo $$ $!; /bin/sleep 60",
+        ])
+        .env("ZWINGER_EVENTS_DIR", &events)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut line = String::new();
+    BufReader::new(child.stdout.take().unwrap())
+        .read_line(&mut line)
+        .unwrap();
+    let mut pids = line.split_whitespace();
+    let (sh, stray) = (pids.next().unwrap().to_string(), pids.next().unwrap());
+    let own = std::fs::read_to_string(format!("/proc/{stray}/cgroup")).unwrap();
+    let cg = PathBuf::from(format!(
+        "/sys/fs/cgroup{}",
+        zwinger::linux::cgroup_path(&own).expect("the stray's cgroup")
+    ));
+    std::fs::write(cg.join("cgroup.freeze"), "1").unwrap();
+    let frozen = (0..100).any(|_| {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        std::fs::read_to_string(cg.join("cgroup.events"))
+            .ok()
+            .and_then(|t| zwinger::linux::keyed(&t, "frozen"))
+            == Some(1)
+    });
+    assert!(
+        frozen,
+        "the session's cgroup did not freeze; this test proves nothing"
+    );
+    let started = std::time::Instant::now();
+    Command::new("kill").args(["-9", &sh]).status().unwrap();
+    let status = loop {
+        if let Some(s) = child.try_wait().unwrap() {
+            break s;
+        }
+        if started.elapsed() > std::time::Duration::from_secs(20) {
+            let _ = std::fs::write(cg.join("cgroup.freeze"), "0");
+            let _ = child.wait();
+            panic!("a frozen process outlived SIGKILL: freezing can stand in for a stuck process");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    };
+    let mut err = String::new();
+    let _ = std::io::Read::read_to_string(&mut child.stderr.take().unwrap(), &mut err);
+    assert_eq!(status.code(), Some(137), "{err}");
+    assert!(
+        err.contains("session ended") && !err.contains("still running"),
+        "{err}"
+    );
+    let end = end_record(&events);
+    assert!(end.contains("signal: 9"), "{end}");
+    assert!(!end.contains("left_running"), "{end}");
+    assert!(!cg.exists(), "the emptied cgroup was not removed");
 }

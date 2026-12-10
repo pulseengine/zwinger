@@ -24,5 +24,6 @@ Under a delegated cgroup (docs/profile.md, Limits), zwinger's supervisor waits f
 | `memory_peak_bytes` | memory.peak (Linux 5.19 and later) |
 | `oom_kills` | `oom_kill` from memory.events |
 | `pids_peak` | pids.peak (Linux 6.1 and later) |
+| `left_running` | `true` when a process of the session was still live as the record was written: cgroup.kill had not emptied the cgroup within one second (a process in uninterruptible sleep dies only when it wakes). The process stays confined and the cgroup is kept. Left out otherwise |
 
 A counter the kernel does not offer is left out, never written as 0. A run with a start event and no end record ended without a supervisor that could write one: unmeasured, refused, or the supervisor was killed.

@@ -313,6 +313,10 @@ pub struct SessionEnd {
     pub oom_kills: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pids_peak: Option<u64>,
+    /// A process of the session was still live when this record was written: cgroup.kill had
+    /// not emptied the cgroup after the supervisor's wait. Left out when false.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub left_running: bool,
 }
 
 impl SessionEnd {
@@ -379,6 +383,7 @@ mod tests {
             memory_peak_bytes: None,
             oom_kills: Some(1),
             pids_peak: None,
+            left_running: false,
         };
         let y = e.to_yaml();
         assert!(y.contains("signal: 9") && y.contains("oom_kills: 1"), "{y}");
@@ -386,7 +391,12 @@ mod tests {
             y.contains("start: 123-45") || y.contains("start: '123-45'"),
             "{y}"
         );
-        for absent in ["exit_code", "memory_peak_bytes", "pids_peak"] {
+        for absent in [
+            "exit_code",
+            "memory_peak_bytes",
+            "pids_peak",
+            "left_running",
+        ] {
             assert!(
                 !y.contains(absent),
                 "{absent} written though not measured: {y}"
@@ -394,6 +404,9 @@ mod tests {
         }
         e.memory_peak_bytes = Some(0);
         assert!(e.to_yaml().contains("memory_peak_bytes: 0"));
+        e.left_running = true;
+        assert!(e.to_yaml().contains("left_running: true"));
+        e.left_running = false;
         let dir = std::env::temp_dir().join(format!("zw-end-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("1-2-end.yaml");

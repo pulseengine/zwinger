@@ -66,9 +66,9 @@ Outside zwinger's code, it trusts:
 - `rowan v0.16.2 (https://github.com/pulseengine/rowan.git?branch=fix%2Fmiri-soundness-v3#9e7abd11)`
 - `rustc-hash v2.1.3`
 - `ryu v1.0.23`
-- `serde v1.0.229`
-- `serde_core v1.0.229`
-- `serde_derive v1.0.229 (proc-macro)`
+- `serde v1.0.230`
+- `serde_core v1.0.230`
+- `serde_derive v1.0.230 (proc-macro)`
 - `serde_json v1.0.157`
 - `sha2 v0.11.1`
 - `syn v2.0.119`
