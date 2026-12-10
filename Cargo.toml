@@ -21,6 +21,7 @@ vstd = { version = "=0.0.0-2026-11-22-0344", default-features = false }
 rivet-yaml = { git = "https://github.com/pulseengine/rivet", tag = "v0.43.3" }
 
 [dev-dependencies]
+stateright = "0.31.0"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 landlock = "0.4.8"

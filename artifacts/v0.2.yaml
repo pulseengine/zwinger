@@ -856,3 +856,24 @@ artifacts:
     links:
       - type: satisfies
         target: REQ-ZW-058
+  - id: VER-ZW-025
+    type: verification
+    title: "Stateright: every interleaving of a measured session keeps its end-record and confinement properties"
+    status: implemented
+    method: analysis
+    description: >
+      tests/session_model.rs models the supervisor, the session, the kernel and the world
+      (the session killed at any point, a process left behind, the supervisor killed) and
+      checks every reachable state (162) for: at most one end record; the end record after the
+      counters are read; no end record without its start record; the command runs only
+      confined and in its cgroup; nothing of the session live after its end record; a dead
+      supervisor writes no end record. Planted bugs (end before counters, a double write, exec
+      before the cgroup join, an end record from the session) are each found. The model calls
+      events::end_path, linux::keyed and Outcome::code, and
+      the_model_takes_every_step_main_rs_takes fails when main.rs calls a lifecycle function
+      that linux::SESSION_STEPS and the model do not name. Known gap kept visible by
+      a_process_slow_to_die_can_outlive_the_end_record: end_cgroup waits one second for the
+      cgroup to empty.
+    links:
+      - type: verifies
+        target: REQ-ZW-058

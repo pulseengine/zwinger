@@ -1788,8 +1788,25 @@ pub fn end_cgroup(session: &Path) -> SessionStats {
     stats
 }
 
+/// The steps of a measured session (DD-ZW-038), each named as `run` and `watch` in main.rs call
+/// it, in the order they take them. tests/session_model.rs models each step as one action and
+/// fails when this list, the model's actions and the calls in main.rs disagree, so a step added
+/// to main.rs is not silently missing from the model.
+pub const SESSION_STEPS: &[&str] = &[
+    "events::begin",                  // supervisor: create the start record's file, empty
+    "zwinger::linux::session_cgroup", // supervisor: make the session's cgroup
+    "zwinger::linux::fork_session",   // supervisor: fork; the child becomes the session
+    "zwinger::linux::join_cgroup",    // session: move into its cgroup
+    "zwinger::linux::confine",        // session: Landlock and seccomp
+    "events::end",                    // session: write the start record
+    ".exec",                          // session: run the command
+    "zwinger::linux::wait_outcome",   // supervisor: wait for the session
+    "zwinger::linux::end_cgroup",     // supervisor: read the counters, kill, remove
+    "events::write_end",              // supervisor: write the end record
+];
+
 /// What became of the session: its exit code, or the signal that ended it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Outcome {
     Exited(i32),
     Signalled(i32),
