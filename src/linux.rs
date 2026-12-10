@@ -1587,16 +1587,27 @@ pub fn cgroup_path(proc_self_cgroup: &str) -> Option<&str> {
 }
 
 /// Why the cgroup this process is in cannot hold a session cgroup, or `None` when it can. It
-/// must be writable by this user, hold no process but `me` (cgroup v2 enables controllers only
-/// below a cgroup without processes), and have the memory and pids controllers delegated.
+/// must be writable by this user (`write_error` is why opening it for writing failed), hold no
+/// process but `me` (cgroup v2 enables controllers only below a cgroup without processes), and
+/// have the memory and pids controllers delegated.
 pub fn delegation_problem(
     procs: &str,
     me: u32,
     controllers: &str,
-    writable: bool,
+    write_error: Option<std::io::ErrorKind>,
 ) -> Option<String> {
-    if !writable {
-        return Some("it is not writable by this user, so it was not delegated".into());
+    match write_error {
+        None => {}
+        Some(std::io::ErrorKind::ReadOnlyFilesystem) => {
+            return Some(
+                "the cgroup file system is mounted read-only here (a systemd service with \
+                 ProtectControlGroups=, or a container), so it was not delegated"
+                    .into(),
+            );
+        }
+        Some(_) => {
+            return Some("it is not writable by this user, so it was not delegated".into());
+        }
     }
     let me = me.to_string();
     let others = procs.split_whitespace().filter(|p| *p != me).count();
@@ -1658,15 +1669,16 @@ pub fn delegated_cgroup() -> Result<PathBuf, String> {
     let dir = Path::new(CGROUP_ROOT).join(rel.trim_start_matches('/'));
     let read = |f: &str| std::fs::read_to_string(dir.join(f)).unwrap_or_default();
     // Opening for writing writes nothing; it only asks whether this user may.
-    let writable = std::fs::OpenOptions::new()
+    let write_error = std::fs::OpenOptions::new()
         .write(true)
         .open(dir.join("cgroup.subtree_control"))
-        .is_ok();
+        .err()
+        .map(|e| e.kind());
     match delegation_problem(
         &read("cgroup.procs"),
         std::process::id(),
         &read("cgroup.controllers"),
-        writable,
+        write_error,
     ) {
         None => Ok(dir),
         Some(why) => Err(format!(
@@ -2707,17 +2719,29 @@ mod tests {
         assert_eq!(cgroup_path("1:cpu:/a\n"), None);
         assert_eq!(cgroup_path("0::relative\n"), None);
         assert_eq!(
-            delegation_problem("42\n", 42, "cpu memory pids", true),
+            delegation_problem("42\n", 42, "cpu memory pids", None),
             None
         );
-        assert_eq!(delegation_problem("", 42, "memory pids", true), None);
-        let not = |p: &str, c: &str, w: bool| delegation_problem(p, 42, c, w).unwrap();
-        assert!(not("42\n", "memory pids", false).contains("not writable"));
-        assert!(not("42\n7\n", "memory pids", true).contains("1 other process"));
-        assert!(not("42\n", "pids", true).contains("memory controller"));
-        assert!(not("42\n", "memory", true).contains("pids controller"));
+        assert_eq!(delegation_problem("", 42, "memory pids", None), None);
+        let not = |p: &str, c: &str, w| delegation_problem(p, 42, c, w).unwrap();
+        let denied = Some(std::io::ErrorKind::PermissionDenied);
+        assert!(not("42\n", "memory pids", denied).contains("not writable"));
+        let ro = not(
+            "42\n",
+            "memory pids",
+            Some(std::io::ErrorKind::ReadOnlyFilesystem),
+        );
+        assert!(
+            ro.contains("read-only") && ro.contains("ProtectControlGroups"),
+            "{ro}"
+        );
+        // Both say "was not delegated", which the cgroup tests skip on.
+        assert!(ro.contains("was not delegated"));
+        assert!(not("42\n7\n", "memory pids", None).contains("1 other process"));
+        assert!(not("42\n", "pids", None).contains("memory controller"));
+        assert!(not("42\n", "memory", None).contains("pids controller"));
         // 420 is not 42.
-        assert!(not("420\n", "memory pids", true).contains("1 other process"));
+        assert!(not("420\n", "memory pids", None).contains("1 other process"));
         let events = "low 0\nhigh 0\nmax 3\noom 1\noom_kill 2\n";
         assert_eq!(keyed(events, "oom_kill"), Some(2));
         assert_eq!(keyed(events, "oom"), Some(1));
