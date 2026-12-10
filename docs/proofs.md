@@ -18,3 +18,22 @@ Twelve planted bugs must each be rejected, so a proof that stopped looking fails
 - if the noexec checker accepts, every grant covering a path beneath a `noexec` tree has lost execute.
 
 Three planted bugs must each fail verification. Kani (CBMC) and Verus (Z3) check the same functions, so a gap in one solver is not shared by the other.
+
+## The measured session's lifecycle
+
+`tests/session_model.rs` checks a model of a measured session (DD-ZW-038) with [Stateright](https://github.com/stateright/stateright), in every interleaving of the supervisor, the session, the kernel killing the session at any point, a process the command leaves behind, and the supervisor killed with SIGKILL. In each of the 204 reachable states:
+
+- at most one end record is written;
+- the end record is written only after the counters are read;
+- no end record exists without its start record;
+- the command runs only confined and inside its cgroup;
+- nothing of the session is live once its end record is written, unless the record says `left_running`;
+- a dead supervisor writes no end record.
+
+Five planted bugs must each be found: the end record before the counters, a second write, exec before the cgroup join, an end record from the session, and `left_running` left out. Two cases must be reachable. A session killed before it writes its start record leaves that file empty, and its end record still names it. `end_cgroup` waits one second for the cgroup to empty, so a process in uninterruptible sleep can outlive the end record; the record then says `left_running: true`, and the cgroup is kept.
+
+`left_running` is tested through `linux::still_populated`, the wait `end_cgroup` uses, with a cgroup that never empties. A frozen cgroup cannot stand in for a stuck process on a runner: cgroup v2 lets a fatal signal kill a frozen process, and `a_frozen_session_cgroup_still_empties_so_freezing_cannot_stand_in_for_a_stuck_process` checks that on the CI kernels.
+
+The model is written by hand, so it can drift from the code. `linux::SESSION_STEPS` names the lifecycle steps in the order `main.rs` takes them; the model has one action per step, and `the_model_takes_every_step_main_rs_takes` fails when `main.rs` calls a lifecycle function that is neither a step nor listed as a non-step, or when the model never takes a step. Where the code decides with a pure function, the model calls it (`events::end_path`, `linux::keyed`, `linux::still_populated`, `Outcome::code`). Each step's effect on the state is still hand-written and must be reviewed with any change to that step.
+
+Cost: Stateright is a dev-dependency only. It adds 42 crates to `Cargo.lock`, 5.9 s of the 28.9 s cold debug compile of the test, and the check runs in 0.02 s.

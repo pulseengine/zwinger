@@ -277,10 +277,15 @@ fn watch(
         None => "not measured".to_string(),
     };
     eprintln!(
-        "zwinger: {name}: session ended; memory peak {}, oom kills {}, processes peak {}",
+        "zwinger: {name}: session ended; memory peak {}, oom kills {}, processes peak {}{}",
         shown(stats.memory_peak_bytes, "MiB"),
         shown(stats.oom_kills, ""),
-        shown(stats.pids_peak, "")
+        shown(stats.pids_peak, ""),
+        if stats.left_running {
+            "; a process is still running, its cgroup is kept"
+        } else {
+            ""
+        }
     );
     let outcome = match outcome {
         Ok(o) => o,
@@ -310,6 +315,7 @@ fn watch(
                 memory_peak_bytes: stats.memory_peak_bytes,
                 oom_kills: stats.oom_kills,
                 pids_peak: stats.pids_peak,
+                left_running: stats.left_running,
             },
         );
     }
