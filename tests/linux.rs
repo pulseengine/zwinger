@@ -483,7 +483,12 @@ fn probe_entry() {
             // getpid through the x32 ABI (x86_64): the filter refuses x32 with EPERM, a kernel
             // without x32 answers ENOSYS, one with it returns the PID.
             #[cfg(target_arch = "x86_64")]
-            "x32" => libc::syscall(0x4000_0000 | libc::SYS_getpid) as i32,
+            "x32" => {
+                // A service-level filter may kill the call with SIGSYS; with a piped core_pattern
+                // the dump could then block the probe, so the probe is made non-dumpable first.
+                libc::prctl(libc::PR_SET_DUMPABLE, 0);
+                libc::syscall(0x4000_0000 | libc::SYS_getpid) as i32
+            }
             // Read another process's environment, the secrets a token-holding helper carries.
             "read_environ" => {
                 let p = std::ffi::CString::new(format!("/proc/{arg}/environ")).unwrap();
@@ -1615,9 +1620,20 @@ fn terminal_injection_is_refused_by_the_filter() {
 #[test]
 fn x32_syscalls_are_refused_by_the_filter() {
     // A filter keyed on the x86_64 table alone misses x32's numbers on the same audit arch.
+    use std::os::unix::process::ExitStatusExt;
+    let unconfined = probe_unconfined("x32", "").status;
+    // A parent's filter that kills x32 (systemd's SystemCallArchitectures=native) also wins over
+    // zwinger's EPERM, so zwinger's own refusal cannot be observed under it.
+    if unconfined.signal() == Some(libc::SIGSYS) {
+        skipped(
+            "x32_syscalls_are_refused_by_the_filter",
+            "a seccomp filter above zwinger already kills x32 calls (SystemCallArchitectures=native?)",
+        );
+        return;
+    }
+    assert_ne!(unconfined.code(), Some(libc::EPERM), "{unconfined:?}");
     let sc = Scene::new("");
     assert_eq!(probe(&sc, "x32", "").status.code(), Some(libc::EPERM));
-    assert_ne!(probe_unconfined("x32", "").status.code(), Some(libc::EPERM));
 }
 
 // rivet: verifies REQ-ZW-055
