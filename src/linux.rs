@@ -67,6 +67,14 @@ pub struct Plan {
     pub egress: Vec<String>,
 }
 
+impl Plan {
+    /// Whether the session needs namespaces: a mount namespace for `protect:`, a network one for
+    /// `network.allow`. `check` then tries them in a child, so it refuses what `run` would.
+    pub fn needs_namespaces(&self) -> bool {
+        !self.protect.is_empty() || !self.egress.is_empty()
+    }
+}
+
 fn bytes<'a>(paths: &[&'a Path]) -> Vec<&'a [u8]> {
     use std::os::unix::ffi::OsStrExt;
     paths.iter().map(|p| p.as_os_str().as_bytes()).collect()
@@ -1283,7 +1291,7 @@ pub fn preflight(profile: &Profile) -> Result<(Enforcement, Plan), String> {
         // no other route.
         enf.egress_port = Some(SESSION_PROXY_PORT);
     }
-    if !plan.protect.is_empty() || !plan.egress.is_empty() {
+    if plan.needs_namespaces() {
         // check refuses what run would: try the namespaces in a child, changing nothing here.
         sys::namespace_probe(&plan.egress).map_err(|e| namespace_refusal(&plan, &e))?;
     }
@@ -2972,6 +2980,48 @@ mod tests {
         ] {
             e.yama = y;
             assert_eq!(has(&e), gap, "{y:?}");
+        }
+    }
+
+    #[test]
+    fn only_protect_or_network_allow_needs_namespaces() {
+        // preflight's namespace probe depends on this: on a host that allows the namespaces, skipping the
+        // probe changes nothing end to end, so only this test pins the condition down.
+        assert!(!empty_plan().needs_namespaces());
+        let protected = crate::protect::Protected {
+            stated: PathBuf::from("/w/.git/hooks"),
+            resolved: PathBuf::from("/w/.git/hooks"),
+            root: PathBuf::from("/w"),
+            pinned: vec![PathBuf::from("/w/.git")],
+        };
+        let protect = Plan {
+            protect: vec![protected.clone()],
+            ..empty_plan()
+        };
+        assert!(protect.needs_namespaces());
+        let egress = Plan {
+            egress: vec!["api.github.com".into()],
+            ..empty_plan()
+        };
+        assert!(egress.needs_namespaces());
+        let both = Plan {
+            protect: vec![protected],
+            egress: vec!["api.github.com".into()],
+            ..empty_plan()
+        };
+        assert!(both.needs_namespaces());
+    }
+
+    fn empty_plan() -> Plan {
+        Plan {
+            read: vec![],
+            write: vec![],
+            list: vec![],
+            skipped: vec![],
+            noexec: vec![],
+            socket_dirs: vec![],
+            protect: vec![],
+            egress: vec![],
         }
     }
 
