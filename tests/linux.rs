@@ -359,6 +359,10 @@ fn probe_unconfined(what: &str, arg: &str) -> Output {
 /// Not a test of its own: when ZWINGER_PROBE is set, perform one syscall and exit with 0 on
 /// success or the errno on failure. `socket` uses SOCK_DGRAM, which every probed family
 /// (INET, INET6, UNIX, NETLINK) supports; netlink has no SOCK_STREAM.
+/// The x32 probe's exit code when its call was killed by SIGSYS (128 + 31, as a shell reports it).
+#[cfg(target_arch = "x86_64")]
+const X32_KILLED: i32 = 159;
+
 #[test]
 fn probe_entry() {
     let Ok(what) = std::env::var("ZWINGER_PROBE") else {
@@ -484,10 +488,28 @@ fn probe_entry() {
             // without x32 answers ENOSYS, one with it returns the PID.
             #[cfg(target_arch = "x86_64")]
             "x32" => {
-                // A service-level filter may kill the call with SIGSYS; with a piped core_pattern
-                // the dump could then block the probe, so the probe is made non-dumpable first.
+                // A filter above zwinger (systemd's SystemCallArchitectures=native) may kill the
+                // calling thread with SIGSYS. Here that thread is libtest's worker, and its main
+                // thread would wait for it forever, so the call is made in a single-threaded
+                // child, whose death by SIGSYS is reported as X32_KILLED. Non-dumpable, so the
+                // kill writes no core through a piped core_pattern.
                 libc::prctl(libc::PR_SET_DUMPABLE, 0);
-                libc::syscall(0x4000_0000 | libc::SYS_getpid) as i32
+                let pid = libc::fork();
+                assert!(pid >= 0, "fork: {}", std::io::Error::last_os_error());
+                if pid == 0 {
+                    let rc = libc::syscall(0x4000_0000 | libc::SYS_getpid);
+                    libc::_exit(if rc >= 0 {
+                        0
+                    } else {
+                        *libc::__errno_location()
+                    });
+                }
+                let mut status = 0;
+                assert_eq!(libc::waitpid(pid, &mut status, 0), pid);
+                if libc::WIFSIGNALED(status) && libc::WTERMSIG(status) == libc::SIGSYS {
+                    std::process::exit(X32_KILLED);
+                }
+                std::process::exit(libc::WEXITSTATUS(status));
             }
             // Read another process's environment, the secrets a token-holding helper carries.
             "read_environ" => {
@@ -1620,11 +1642,10 @@ fn terminal_injection_is_refused_by_the_filter() {
 #[test]
 fn x32_syscalls_are_refused_by_the_filter() {
     // A filter keyed on the x86_64 table alone misses x32's numbers on the same audit arch.
-    use std::os::unix::process::ExitStatusExt;
     let unconfined = probe_unconfined("x32", "").status;
     // A parent's filter that kills x32 (systemd's SystemCallArchitectures=native) also wins over
     // zwinger's EPERM, so zwinger's own refusal cannot be observed under it.
-    if unconfined.signal() == Some(libc::SIGSYS) {
+    if unconfined.code() == Some(X32_KILLED) {
         skipped(
             "x32_syscalls_are_refused_by_the_filter",
             "a seccomp filter above zwinger already kills x32 calls (SystemCallArchitectures=native?)",
