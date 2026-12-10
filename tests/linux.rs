@@ -2195,3 +2195,86 @@ fn a_session_cannot_start_more_processes_than_its_limit() {
         "{err}"
     );
 }
+
+/// Can a frozen cgroup stand in for a process SIGKILL cannot end, to test `left_running` on a
+/// runner? cgroup v2 documents that a fatal signal kills a frozen process. This checks it here:
+/// the session's cgroup is frozen, the session's shell is sent SIGKILL from outside, and the
+/// supervisor's cgroup.kill then empties the cgroup, so the end record has no `left_running`.
+/// If a frozen process outlived SIGKILL instead, the cgroup is thawed and the test fails
+/// saying the stand-in holds. `left_running` itself is tested through `still_populated`.
+// rivet: verifies REQ-ZW-058
+#[test]
+fn a_frozen_session_cgroup_still_empties_so_freezing_cannot_stand_in_for_a_stuck_process() {
+    use std::io::{BufRead, BufReader};
+    use std::process::Stdio;
+    let test =
+        "a_frozen_session_cgroup_still_empties_so_freezing_cannot_stand_in_for_a_stuck_process";
+    let sc = Scene::new("limits: {processes: 16}\n");
+    if delegated_run(&sc, &sc.path("o/probe"), "true", test).is_none() {
+        return;
+    }
+    let events = sc.path("o/events");
+    let mut child = Command::new("systemd-run")
+        .args(["--user", "--scope", "-p", "Delegate=yes", "--quiet", "--"])
+        .arg(ZWINGER)
+        .arg("run")
+        .arg(&sc.profile)
+        .args([
+            "--",
+            "/bin/sh",
+            "-c",
+            "/bin/sleep 60 & echo $$ $!; /bin/sleep 60",
+        ])
+        .env("ZWINGER_EVENTS_DIR", &events)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut line = String::new();
+    BufReader::new(child.stdout.take().unwrap())
+        .read_line(&mut line)
+        .unwrap();
+    let mut pids = line.split_whitespace();
+    let (sh, stray) = (pids.next().unwrap().to_string(), pids.next().unwrap());
+    let own = std::fs::read_to_string(format!("/proc/{stray}/cgroup")).unwrap();
+    let cg = PathBuf::from(format!(
+        "/sys/fs/cgroup{}",
+        zwinger::linux::cgroup_path(&own).expect("the stray's cgroup")
+    ));
+    std::fs::write(cg.join("cgroup.freeze"), "1").unwrap();
+    let frozen = (0..100).any(|_| {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        std::fs::read_to_string(cg.join("cgroup.events"))
+            .ok()
+            .and_then(|t| zwinger::linux::keyed(&t, "frozen"))
+            == Some(1)
+    });
+    assert!(
+        frozen,
+        "the session's cgroup did not freeze; this test proves nothing"
+    );
+    let started = std::time::Instant::now();
+    Command::new("kill").args(["-9", &sh]).status().unwrap();
+    let status = loop {
+        if let Some(s) = child.try_wait().unwrap() {
+            break s;
+        }
+        if started.elapsed() > std::time::Duration::from_secs(20) {
+            let _ = std::fs::write(cg.join("cgroup.freeze"), "0");
+            let _ = child.wait();
+            panic!("a frozen process outlived SIGKILL: freezing can stand in for a stuck process");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    };
+    let mut err = String::new();
+    let _ = std::io::Read::read_to_string(&mut child.stderr.take().unwrap(), &mut err);
+    assert_eq!(status.code(), Some(137), "{err}");
+    assert!(
+        err.contains("session ended") && !err.contains("still running"),
+        "{err}"
+    );
+    let end = end_record(&events);
+    assert!(end.contains("signal: 9"), "{end}");
+    assert!(!end.contains("left_running"), "{end}");
+    assert!(!cg.exists(), "the emptied cgroup was not removed");
+}

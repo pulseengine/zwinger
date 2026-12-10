@@ -1633,6 +1633,26 @@ pub struct SessionStats {
     pub memory_peak_bytes: Option<u64>,
     pub oom_kills: Option<u64>,
     pub pids_peak: Option<u64>,
+    /// The cgroup still held a process after cgroup.kill and the wait for it to empty (a
+    /// process in uninterruptible sleep dies only when it wakes), or its state could not be
+    /// read. The cgroup is then kept.
+    pub left_running: bool,
+}
+
+/// Read `populated` with `read` until it is 0, at most `tries` times with `pause` between
+/// reads; whether the cgroup was still populated (or unreadable) after the last read.
+pub fn still_populated(
+    mut read: impl FnMut() -> Option<u64>,
+    tries: u32,
+    pause: std::time::Duration,
+) -> bool {
+    for _ in 0..tries {
+        if read() == Some(0) {
+            return false;
+        }
+        std::thread::sleep(pause);
+    }
+    true
 }
 
 /// The files the session cgroup gets and their values: memory.max (bytes) and
@@ -1772,19 +1792,21 @@ pub fn join_cgroup(session: &Path) -> Result<(), String> {
 pub fn end_cgroup(session: &Path) -> SessionStats {
     let read = |f: &str| std::fs::read_to_string(session.join(f)).ok();
     let num = |f: &str| read(f).and_then(|t| t.trim().parse().ok());
-    let stats = SessionStats {
+    let mut stats = SessionStats {
         memory_peak_bytes: num("memory.peak"),
         oom_kills: read("memory.events").and_then(|t| keyed(&t, "oom_kill")),
         pids_peak: num("pids.peak"),
+        left_running: false,
     };
     let _ = std::fs::write(session.join("cgroup.kill"), "1");
-    for _ in 0..50 {
-        if read("cgroup.events").and_then(|t| keyed(&t, "populated")) == Some(0) {
-            break;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(20));
+    stats.left_running = still_populated(
+        || read("cgroup.events").and_then(|t| keyed(&t, "populated")),
+        50,
+        std::time::Duration::from_millis(20),
+    );
+    if !stats.left_running {
+        let _ = std::fs::remove_dir(session);
     }
-    let _ = std::fs::remove_dir(session);
     stats
 }
 
@@ -2742,6 +2764,38 @@ mod tests {
         assert_eq!(keyed("populated 0\nfrozen 0\n", "populated"), Some(0));
         assert_eq!(Outcome::Exited(3).code(), 3);
         assert_eq!(Outcome::Signalled(9).code(), 137);
+    }
+
+    // rivet: verifies REQ-ZW-058
+    #[test]
+    fn a_cgroup_that_does_not_empty_in_time_is_reported_as_left_running() {
+        let zero = std::time::Duration::ZERO;
+        // Empties on the third read: not left running, and no read after that.
+        let mut reads = 0;
+        let left = still_populated(
+            || {
+                reads += 1;
+                Some(u64::from(reads < 3))
+            },
+            50,
+            zero,
+        );
+        assert!(!left);
+        assert_eq!(reads, 3);
+        // A process that never dies (the fault a stuck process causes): every try is used.
+        let mut reads = 0;
+        assert!(still_populated(
+            || {
+                reads += 1;
+                Some(1)
+            },
+            50,
+            zero
+        ));
+        assert_eq!(reads, 50);
+        // Unreadable is not "empty".
+        assert!(still_populated(|| None, 3, zero));
+        assert!(!still_populated(|| Some(0), 1, zero));
     }
 
     // rivet: verifies REQ-ZW-058

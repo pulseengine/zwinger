@@ -13,7 +13,7 @@
 //! lifecycle function that neither `SESSION_STEPS` nor the list of non-steps here names, or
 //! when the model never takes a listed step. And where the code decides something with a pure
 //! function, the model calls that function: `events::end_path` names the end record,
-//! `linux::keyed` reads `populated` from cgroup.events, and `Outcome::code` is the exit status.
+//! `linux::keyed` and `linux::still_populated` read `populated` from cgroup.events, and `Outcome::code` is the exit status.
 //! What remains hand-written is each step's effect on the state; review it against the code
 //! whenever a step changes.
 //!
@@ -24,7 +24,7 @@ use std::collections::{BTreeSet, HashSet, VecDeque};
 use std::path::Path;
 
 use stateright::{Checker, Model, Property};
-use zwinger::linux::{Outcome, SESSION_STEPS, keyed};
+use zwinger::linux::{Outcome, SESSION_STEPS, keyed, still_populated};
 
 /// The start record's file name; any name `Pending::create` makes has this shape.
 const START: &str = "1700000000000000000-4242.yaml";
@@ -45,13 +45,14 @@ enum Bug {
     ExecBeforeJoin,
     /// The session writes the end record itself when its supervisor dies.
     EndFromSession,
+    /// The end record leaves out `left_running` when the cgroup did not empty.
+    LeftRunningDropped,
 }
 
+/// cgroup.kill may fail to empty the cgroup within `end_cgroup`'s wait: a process in
+/// uninterruptible sleep does not die until it wakes. The model always allows that.
 struct Lifecycle {
     bug: Bug,
-    /// Whether cgroup.kill can fail to empty the cgroup within `end_cgroup`'s wait (a process
-    /// in uninterruptible sleep does not die until it wakes).
-    slow_kill: bool,
 }
 
 #[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
@@ -108,6 +109,9 @@ struct State {
     end_name: Option<String>,
     end_before_counters: bool,
     end_with_live: bool,
+    /// end_cgroup found the cgroup still populated, and the end record says so.
+    left_running: bool,
+    end_left_running: bool,
     end_without_supervisor: bool,
 }
 
@@ -194,6 +198,7 @@ impl Lifecycle {
             s.end_name = name.file_name().and_then(|n| n.to_str()).map(String::from);
             s.end_before_counters = !s.counters_read;
             s.end_with_live = alive(s.session) || s.stray;
+            s.end_left_running = s.left_running && self.bug != Bug::LeftRunningDropped;
             s.end_without_supervisor = matches!(s.supervisor, Supervisor::Dead);
         }
         s.ends += 1;
@@ -219,6 +224,8 @@ impl Model for Lifecycle {
             end_name: None,
             end_before_counters: false,
             end_with_live: false,
+            left_running: false,
+            end_left_running: false,
             end_without_supervisor: false,
         }]
     }
@@ -265,10 +272,7 @@ impl Model for Lifecycle {
                 out.push(WaitOutcome(false));
             }
             Supervisor::Waited(_) => {
-                out.push(EndCgroup { emptied: true });
-                if self.slow_kill {
-                    out.push(EndCgroup { emptied: false });
-                }
+                out.extend([EndCgroup { emptied: true }, EndCgroup { emptied: false }]);
                 if self.bug == Bug::EndBeforeCounters && s.ends == 0 {
                     out.push(WriteEnd);
                 }
@@ -370,7 +374,10 @@ impl Model for Lifecycle {
                 }
                 let populated = u8::from(s.stray || (s.in_cgroup && alive(s.session)));
                 let events = format!("populated {populated}\nfrozen 0\n");
-                if keyed(&events, "populated") == Some(0) {
+                // The model's one read stands for end_cgroup's last.
+                s.left_running =
+                    still_populated(|| keyed(&events, "populated"), 1, std::time::Duration::ZERO);
+                if !s.left_running {
                     s.cgroup = false;
                 }
                 s.supervisor = Supervisor::Measured(outcome);
@@ -410,8 +417,8 @@ impl Model for Lifecycle {
                 |_, s: &State| s.session != Session::Running || (s.confined && s.in_cgroup),
             ),
             Property::always(
-                "nothing of the session is live after its end record",
-                |_, s: &State| s.ends == 0 || !s.end_with_live,
+                "nothing of the session is live after an end record without left_running",
+                |_, s: &State| s.ends == 0 || !s.end_with_live || s.end_left_running,
             ),
             Property::always("a dead supervisor writes no end record", |_, s: &State| {
                 s.ends == 0 || !s.end_without_supervisor
@@ -421,18 +428,22 @@ impl Model for Lifecycle {
             Property::sometimes("an end record joins an empty start file", |_, s: &State| {
                 s.ends == 1 && s.start == Start::Empty
             }),
+            // Reachable: a process slow to die is reported, not hidden.
+            Property::sometimes("an end record says left_running", |_, s: &State| {
+                s.ends == 1 && s.end_left_running
+            }),
         ]
     }
 }
 
-fn check(bug: Bug, slow_kill: bool) -> impl Checker<Lifecycle> {
-    Lifecycle { bug, slow_kill }.checker().spawn_bfs().join()
+fn check(bug: Bug) -> impl Checker<Lifecycle> {
+    Lifecycle { bug }.checker().spawn_bfs().join()
 }
 
 // rivet: verifies REQ-ZW-058
 #[test]
 fn every_interleaving_of_a_measured_session_keeps_its_properties() {
-    let c = check(Bug::None, false);
+    let c = check(Bug::None);
     c.assert_properties();
     // The state count is printed so a change in the model's size shows in the test log.
     eprintln!(
@@ -445,25 +456,6 @@ fn every_interleaving_of_a_measured_session_keeps_its_properties() {
         c.unique_state_count() > 50,
         "the model explored almost nothing"
     );
-}
-
-/// cgroup.kill does not end a process in uninterruptible sleep until it wakes, and end_cgroup
-/// waits one second for `populated 0`. Past that, the end record is written while a process of
-/// the session is still live; it is still confined and in its cgroup, which stays. This test
-/// keeps that known gap visible: it fails once the gap is closed, and then becomes a property.
-#[test]
-fn a_process_slow_to_die_can_outlive_the_end_record() {
-    let c = check(Bug::None, true);
-    c.assert_any_discovery("nothing of the session is live after its end record");
-    for p in [
-        "at most one end record",
-        "the end record comes after the counters are read",
-        "no end record without its start record",
-        "the command runs only confined and in its cgroup",
-        "a dead supervisor writes no end record",
-    ] {
-        c.assert_no_discovery(p);
-    }
 }
 
 #[test]
@@ -482,8 +474,12 @@ fn each_planted_bug_is_found() {
             Bug::EndFromSession,
             "a dead supervisor writes no end record",
         ),
+        (
+            Bug::LeftRunningDropped,
+            "nothing of the session is live after an end record without left_running",
+        ),
     ] {
-        let c = check(bug, false);
+        let c = check(bug);
         let path = c.assert_any_discovery(property);
         eprintln!("{bug:?}: {property}: {:?}", path.into_actions());
     }
@@ -585,10 +581,7 @@ fn the_model_takes_every_step_main_rs_takes() {
 
     // Every step is an action the model takes from a reachable state, and every step action is
     // a listed step.
-    let model = Lifecycle {
-        bug: Bug::None,
-        slow_kill: true,
-    };
+    let model = Lifecycle { bug: Bug::None };
     let mut seen = HashSet::new();
     let mut taken = BTreeSet::new();
     let mut queue: VecDeque<State> = model.init_states().into();
