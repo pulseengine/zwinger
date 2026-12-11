@@ -36,8 +36,8 @@ Outside zwinger's code, it trusts:
 | File | `unsafe` | `extern "C"` | `allow(unsafe_code)` | Verus `external_body` | Verus `assume_specification` | Verus `assume` | `kani::assume` | `kani::unwind` |
 |---|---|---|---|---|---|---|---|---|
 | `src/linux.rs` | 36 | 0 | 2 | 0 | 0 | 0 | 5 | 26 |
-| `src/macos.rs` | 12 | 1 | 2 | 0 | 0 | 0 | 0 | 0 |
-| **total** | 48 | 1 | 4 | 0 | 0 | 0 | 5 | 26 |
+| `src/macos.rs` | 15 | 1 | 2 | 0 | 0 | 0 | 0 | 0 |
+| **total** | 51 | 1 | 4 | 0 | 0 | 0 | 5 | 26 |
 
 45 crates are compiled into zwinger or run while it is compiled (`cargo tree -e normal --target all`):
 
