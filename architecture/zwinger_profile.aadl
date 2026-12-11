@@ -18,4 +18,9 @@ property set Zwinger_Profile is
   -- through the session's egress feature, each taken from the destination or its nearest
   -- ancestor that carries one.
   Host : aadlstring applies to (system, process, device, abstract);
+  -- A loopback port a peer is reached at, on the session's own host. network.allow_loopback_ports
+  -- is the sorted set of Loopback_Ports reached through the session's egress feature, taken like
+  -- Host from the destination or its nearest ancestor. A peer carries a Host or a Loopback_Port,
+  -- not both. The Linux backend refuses allow_loopback_ports with mode none until zwinger#14.
+  Loopback_Port : aadlinteger 1 .. 65535 applies to (system, process, device, abstract);
 end Zwinger_Profile;

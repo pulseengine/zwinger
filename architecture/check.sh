@@ -9,7 +9,8 @@
 #   4. timing (DD-ZW-014): the Pi's event stream has a WCTT bound, at most WCTT_BUDGET_PS.
 #   5. lifecycle (REQ-ZW-018): spar modes finds no dead transition, refused and exited are
 #      terminal, and confined is entered only from preflight;
-#   6. both roots instantiate with the expected number of components.
+#   6. both roots instantiate with the expected number of components;
+#   7. EMV2 analyses the expected number of local flows and chains, so lost annexes fail.
 #
 # Usage: architecture/check.sh [DIR]   (DIR holds zwinger.aadl, zwinger_profile.aadl and
 #        reference_mesh.aadl)
@@ -52,6 +53,17 @@ for pair in "node:$node" "mesh:$mesh"; do
     fail=1
   else
     echo "ok   $name: 0 errors in $n diagnostics"
+  fi
+  # The fail-closed claim rests on the EMV2 annexes. A model that lost them (spar drops annexes
+  # through `extends`, pulseengine/spar#742) still analyses with 0 errors and no ItemCommission,
+  # so the number of flows and chains spar analysed is pinned too.
+  want_flows=8; want_chains=4; [ "$name" = mesh ] && { want_flows=20; want_chains=12; }
+  summary="$(jq -r '[.diagnostics[] | .message | capture("^EMV2 propagation: (?<c>[0-9]+) chain\\(s\\), (?<f>[0-9]+) local flow\\(s\\)") | "\(.c) \(.f)"] | first // empty' <<<"$json")"
+  chains="${summary%% *}"; flows="${summary##* }"
+  if [ -z "$summary" ] || [ "$flows" -ne "$want_flows" ] || [ "$chains" -ne "$want_chains" ]; then
+    echo "FAIL $name: EMV2 analysed ${flows:-no} flow(s) and ${chains:-no} chain(s), expected $want_flows and $want_chains"; fail=1
+  else
+    echo "ok   $name: EMV2 analysed $flows flows and $chains chains"
   fi
   commission="$(jq '[.diagnostics[] | select(.message | test("error type .ItemCommission."))] | length' <<<"$json")"
   if [ "$commission" -ne 0 ]; then
