@@ -417,3 +417,128 @@ fn a_profile_too_deep_or_too_large_is_refused_before_parsing() {
         }
     }
 }
+
+// Planted controls for --var (REQ-ZW-061): each tries to widen a template, and run must refuse
+// it (78) before the command starts.
+// rivet: verifies REQ-ZW-061
+#[test]
+fn a_var_that_widens_a_template_never_runs() {
+    let marker = std::env::temp_dir().join(format!("zwinger-var-ran-{}", std::process::id()));
+    let t = profile(
+        "name: \"t\"\nread: [\"/usr\"]\nwrite: [\"{{repo}}\"]\ndeny_read: [\"~/.ssh\"]\n\
+         network:\n  allow_loopback_ports: [{{port}}]\n",
+    );
+    let mode = profile("name: \"t\"\nwrite: [\"{{repo}}\"]\nnetwork:\n  mode: \"{{m}}\"\n");
+    let host = profile("name: \"t\"\nnetwork:\n  allow: [\"{{h}}\"]\n");
+    let home = std::env::var("HOME").unwrap_or_else(|_| "/root".into());
+    let parent = std::path::Path::new(&home)
+        .parent()
+        .unwrap()
+        .display()
+        .to_string();
+    let cases: Vec<(&tempfile_path::Path, Vec<String>, &str)> = vec![
+        (
+            &t,
+            vec!["repo=/".into(), "port=3128".into()],
+            "whole file system",
+        ),
+        (
+            &t,
+            vec![format!("repo={home}"), "port=3128".into()],
+            "home directory",
+        ),
+        (
+            &t,
+            vec![format!("repo={parent}"), "port=3128".into()],
+            "denies or protects",
+        ),
+        (
+            &t,
+            vec!["repo=/w\", \"/".into(), "port=3128".into()],
+            "is not allowed",
+        ),
+        (
+            &t,
+            vec!["repo=/w\n- /".into(), "port=3128".into()],
+            "is not allowed",
+        ),
+        (
+            &t,
+            vec!["repo=/w/../..".into(), "port=3128".into()],
+            "path slot",
+        ),
+        (
+            &t,
+            vec!["repo=/w".into(), "port=1, 2".into()],
+            "is not allowed",
+        ),
+        (
+            &mode,
+            vec!["repo=/w".into(), "m=unfiltered".into()],
+            "is not a slot",
+        ),
+        (&host, vec!["h=*.example.com".into()], "is not allowed"),
+        (&t, vec!["repo=/w".into()], "needs --var port"),
+        (
+            &t,
+            vec!["repo=/w".into(), "port=3128".into(), "x=/y".into()],
+            "no variable",
+        ),
+    ];
+    for (file, vars, why) in cases {
+        let mut args = vec!["run".to_string(), file.0.display().to_string()];
+        for v in &vars {
+            args.push("--var".into());
+            args.push(v.clone());
+        }
+        args.extend(["--".into(), "touch".into(), marker.display().to_string()]);
+        let a: Vec<&str> = args.iter().map(String::as_str).collect();
+        let o = zwinger(&a);
+        let err = String::from_utf8_lossy(&o.stderr);
+        assert_eq!(o.status.code(), Some(78), "{vars:?}: {err}");
+        assert!(why.split('|').any(|w| err.contains(w)), "{vars:?}: {err}");
+        assert!(!marker.exists(), "{vars:?}: the command ran");
+    }
+}
+
+// rivet: verifies REQ-ZW-061
+#[test]
+fn check_fills_a_preset_or_a_file_and_takes_one_of_them() {
+    let dir = std::env::temp_dir().join(format!("zwinger-cli-var-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let d = dir.to_str().unwrap();
+    let t = profile("name: \"t\"\nread: [\"/usr\"]\nwrite: [\"{{repo}}\"]\n");
+    let file = zwinger(&[
+        "check",
+        t.0.to_str().unwrap(),
+        "--var",
+        &format!("repo={d}"),
+        "--format",
+        "json",
+    ]);
+    let preset = zwinger(&[
+        "check",
+        "--preset",
+        "tenant",
+        "--var",
+        "binary=/usr/bin/true",
+    ]);
+    let both = zwinger(&["check", t.0.to_str().unwrap(), "--preset", "tenant"]);
+    let unfilled = zwinger(&["check", t.0.to_str().unwrap()]);
+    let _ = std::fs::remove_dir(&dir);
+    assert_eq!(
+        file.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&file.stderr)
+    );
+    assert!(String::from_utf8_lossy(&file.stdout).contains(d));
+    assert_eq!(
+        preset.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&preset.stderr)
+    );
+    assert_eq!(both.status.code(), Some(2));
+    assert_eq!(unfilled.status.code(), Some(78));
+}
