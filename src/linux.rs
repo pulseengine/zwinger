@@ -1917,23 +1917,26 @@ pub fn reap_orphans() -> bool {
     let deadline = std::time::Instant::now() + REAP_WAIT;
     reap_with(
         &mut sys::children_of_self,
-        &mut sys::kill,
+        &mut sys::kill_child,
         &mut |pid| sys::reap_until(pid, deadline),
         &mut || std::time::Instant::now() >= deadline,
     )
 }
 
 /// The loop of `reap_orphans`, over what it is given: `children` lists this process's children,
-/// `kill` sends SIGKILL, `reap` waits for one and says whether it was reaped, and `expired`
-/// says the time is up. Returns whether children are left.
+/// or `None` when it cannot, `kill` sends SIGKILL, `reap` waits for one and says whether it was
+/// reaped, and `expired` says the time is up. Returns whether children are, or may be, left.
 pub fn reap_with(
-    children: &mut dyn FnMut() -> Vec<i32>,
+    children: &mut dyn FnMut() -> Option<Vec<i32>>,
     kill: &mut dyn FnMut(i32),
     reap: &mut dyn FnMut(i32) -> bool,
     expired: &mut dyn FnMut() -> bool,
 ) -> bool {
     loop {
-        let kids = children();
+        // A list that cannot be read is not an empty one.
+        let Some(kids) = children() else {
+            return true;
+        };
         if kids.is_empty() {
             return false;
         }
@@ -2524,22 +2527,32 @@ mod sys {
         Ok(())
     }
 
-    /// The PIDs whose parent is this process, read from /proc. A process that cannot be read
-    /// has exited.
-    pub(super) fn children_of_self() -> Vec<libc::pid_t> {
+    /// This process's children, as the kernel lists them in /proc/self/task/*/children, which
+    /// can hold nothing but its children. `None` when a list cannot be read (a kernel without
+    /// CONFIG_PROC_CHILDREN): the caller must not take that for "no children".
+    pub(super) fn children_of_self() -> Option<Vec<libc::pid_t>> {
+        let mut kids = Vec::new();
+        for task in std::fs::read_dir("/proc/self/task").ok()? {
+            let list = std::fs::read_to_string(task.ok()?.path().join("children")).ok()?;
+            for pid in list.split_ascii_whitespace() {
+                kids.push(pid.parse().ok()?);
+            }
+        }
+        Some(kids)
+    }
+
+    /// SIGKILL to `pid`, only if its parent is this process, read again from /proc/<pid>/stat
+    /// just before: a second check, independent of how the PID was found, so that no fault in
+    /// listing children can turn the reaper on a process that is not one.
+    pub(super) fn kill_child(pid: libc::pid_t) {
         // SAFETY: getpid takes no arguments.
         let me = unsafe { libc::getpid() };
-        let Ok(dir) = std::fs::read_dir("/proc") else {
-            return Vec::new();
-        };
-        dir.filter_map(|e| e.ok()?.file_name().to_str()?.parse::<libc::pid_t>().ok())
-            .filter(|&pid| {
-                std::fs::read_to_string(format!("/proc/{pid}/stat"))
-                    .ok()
-                    .and_then(|t| super::stat_ppid(&t))
-                    == Some(me)
-            })
-            .collect()
+        let parent = std::fs::read_to_string(format!("/proc/{pid}/stat"))
+            .ok()
+            .and_then(|t| super::stat_ppid(&t));
+        if pid > 1 && parent == Some(me) {
+            kill(pid);
+        }
     }
 
     /// Reap `pid` without blocking past `deadline`. True when it is reaped or is no longer a
@@ -2940,7 +2953,7 @@ mod tests {
         let t = std::cell::RefCell::new(t);
         let mut left = rounds;
         reap_with(
-            &mut || t.borrow().children(),
+            &mut || Some(t.borrow().children()),
             &mut |pid| t.borrow_mut().kill(pid),
             &mut |pid| t.borrow_mut().reap(pid),
             &mut || {
@@ -2978,6 +2991,20 @@ mod tests {
             next: 0,
         };
         assert!(!reap_table(&mut empty, 1));
+    }
+
+    // rivet: verifies REQ-ZW-062
+    #[test]
+    fn children_that_cannot_be_listed_are_reported_not_taken_for_none() {
+        let mut killed = 0;
+        let left = reap_with(
+            &mut || None,
+            &mut |_| killed += 1,
+            &mut |_| true,
+            &mut || false,
+        );
+        assert!(left);
+        assert_eq!(killed, 0);
     }
 
     // rivet: verifies REQ-ZW-062
