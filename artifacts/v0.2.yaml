@@ -927,6 +927,10 @@ artifacts:
       with a cgroup it first uses cgroup.kill. A process still running five seconds later is
       reported on stderr and as left_running in the end record, and run exits 75 instead of the
       command's status. SIGTERM sent to the supervisor is passed on to the session. The
+      guarantee holds while the session cannot signal the supervisor: Landlock signal scoping
+      (ABI 6) or signals: self. Below ABI 6 with signals: sandbox, the gap is already reported
+      as "signal scoping (abi 6)", and a supervisor the session killed ends run by a signal,
+      which the caller sees as such. The
       network.allow path on Linux and the macOS backend are still open in zwinger#120.
     links:
       - type: constraint-satisfies
