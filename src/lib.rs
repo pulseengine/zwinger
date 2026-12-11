@@ -24,6 +24,7 @@ pub mod profile;
 pub mod protect;
 pub mod proxy;
 pub mod sockets;
+pub mod template;
 
 /// Exit status when zwinger refuses to start a session (EX_CONFIG).
 pub const EXIT_REFUSED: i32 = 78;

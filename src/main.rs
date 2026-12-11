@@ -3,7 +3,7 @@ use std::process::ExitCode;
 use zwinger::events::{self, Event};
 use zwinger::{EXIT_REFUSED, profile::Profile};
 
-const USAGE: &str = "usage: zwinger init --preset NAME [--var KEY=VALUE]... [--output FILE]\n       zwinger init --list\n       zwinger check PROFILE [--require read:PATH|write:PATH]... [--format text|json]\n       zwinger explain PROFILE PATH|tcp:PORT|udp:PORT\n       zwinger run PROFILE -- COMMAND [ARG...]\n       zwinger proxy --listen 127.0.0.1:PORT --allow HOST [--allow HOST]... [--log FILE]";
+const USAGE: &str = "usage: zwinger init --preset NAME [--var KEY=VALUE]... [--output FILE]\n       zwinger init --list\n       zwinger check (PROFILE | --preset NAME) [--var KEY=VALUE]... [--require read:PATH|write:PATH]... [--format text|json]\n       zwinger explain PROFILE PATH|tcp:PORT|udp:PORT\n       zwinger run (PROFILE | --preset NAME) [--var KEY=VALUE]... -- COMMAND [ARG...]\n       zwinger proxy --listen 127.0.0.1:PORT --allow HOST [--allow HOST]... [--log FILE]";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -27,17 +27,23 @@ fn main() -> ExitCode {
             },
             Err(e) => refuse(&e.to_string()),
         },
-        Some("run") if args.len() >= 4 && args[2] == "--" => {
-            let path = Path::new(&args[1]);
-            match zwinger::inputs::open_profile(path) {
-                Ok(o) => run(&o, path, &args[3], &args[4..]),
-                Err(e) => {
-                    let sha = events::sha256_file(path);
-                    events::end(events::begin(&[]), &Event::refused(None, sha, "profile"));
-                    refuse(&e)
+        Some("run") => match RunArgs::parse(&args[1..]) {
+            Ok(a) => {
+                let path = a.source.path();
+                match zwinger::inputs::open(&a.source.0, &a.vars) {
+                    Ok(o) => run(&o, path, &a.command[0], &a.command[1..]),
+                    Err(e) => {
+                        let sha = events::sha256_file(path);
+                        events::end(events::begin(&[]), &Event::refused(None, sha, "profile"));
+                        refuse(&e)
+                    }
                 }
             }
-        }
+            Err(e) => {
+                eprintln!("{USAGE}\nzwinger: {e}");
+                ExitCode::from(2)
+            }
+        },
         Some("init") => init(&args[1..]),
         Some("proxy") => proxy(&args[1..]),
         Some("--version" | "-V") => {
@@ -393,16 +399,106 @@ fn run(_: &zwinger::inputs::Opened, _: &Path, _: &str, _: &[String]) -> ExitCode
     refuse("no enforcement backend on this platform yet; refusing to run unconfined")
 }
 
+/// The profile `run` and `check` confine with: a file, or a built-in preset.
+struct ProfileSource(zwinger::inputs::Source);
+
+impl ProfileSource {
+    /// The file's path, or an empty path for a preset (it names no file).
+    fn path(&self) -> &Path {
+        match &self.0 {
+            zwinger::inputs::Source::File(p) => p,
+            zwinger::inputs::Source::Preset(_) => Path::new(""),
+        }
+    }
+}
+
+/// Collects `PROFILE`, `--preset NAME` and `--var KEY=VALUE` from the arguments of `run` and
+/// `check`; one of PROFILE and --preset, once.
+#[derive(Default)]
+struct SourceArgs {
+    file: Option<String>,
+    preset: Option<String>,
+    vars: Vec<(String, String)>,
+}
+
+impl SourceArgs {
+    /// Take `a` (and its value from `it`) if it is one of ours; Ok(false) if it is not.
+    fn take(&mut self, a: &str, it: &mut std::slice::Iter<String>) -> Result<bool, String> {
+        match a {
+            "--preset" => {
+                let n = it.next().ok_or("--preset needs a NAME")?;
+                if self.preset.replace(n.clone()).is_some() {
+                    return Err("--preset is given twice".into());
+                }
+            }
+            "--var" => {
+                let v = it.next().ok_or("--var needs KEY=VALUE")?;
+                self.vars.push(zwinger::template::parse_var(v)?);
+            }
+            f if f.starts_with('-') => return Ok(false),
+            p if self.file.is_none() => self.file = Some(p.to_string()),
+            p => return Err(format!("unexpected argument {p}")),
+        }
+        Ok(true)
+    }
+
+    fn finish(self, cmd: &str) -> Result<(ProfileSource, Vec<(String, String)>), String> {
+        let source = match (self.file, self.preset) {
+            (Some(f), None) => zwinger::inputs::Source::File(f.into()),
+            (None, Some(n)) => zwinger::inputs::Source::Preset(n),
+            (Some(_), Some(_)) => {
+                return Err(format!("{cmd} takes a PROFILE or --preset NAME, not both"));
+            }
+            (None, None) => return Err(format!("{cmd} needs a PROFILE or --preset NAME")),
+        };
+        Ok((ProfileSource(source), self.vars))
+    }
+}
+
+/// `zwinger run`'s arguments: the profile and its variables, then `--` and the command.
+struct RunArgs {
+    source: ProfileSource,
+    vars: Vec<(String, String)>,
+    command: Vec<String>,
+}
+
+impl RunArgs {
+    fn parse(args: &[String]) -> Result<Self, String> {
+        let split = args
+            .iter()
+            .position(|a| a == "--")
+            .ok_or("run needs -- COMMAND after the profile")?;
+        let (head, command) = (&args[..split], &args[split + 1..]);
+        if command.is_empty() {
+            return Err("run needs a COMMAND after --".into());
+        }
+        let mut src = SourceArgs::default();
+        let mut it = head.iter();
+        while let Some(a) = it.next() {
+            if !src.take(a, &mut it)? {
+                return Err(format!("run: unknown flag {a}"));
+            }
+        }
+        let (source, vars) = src.finish("run")?;
+        Ok(RunArgs {
+            source,
+            vars,
+            command: command.to_vec(),
+        })
+    }
+}
+
 /// `zwinger check`'s arguments: the profile, the accesses to assert, the output format.
 struct CheckArgs {
-    profile: String,
+    source: ProfileSource,
+    vars: Vec<(String, String)>,
     require: Vec<(zwinger::profile::Access, std::path::PathBuf)>,
     json: bool,
 }
 
 impl CheckArgs {
     fn parse(args: &[String]) -> Result<Self, String> {
-        let (mut profile, mut require, mut json) = (None, Vec::new(), false);
+        let (mut src, mut require, mut json) = (SourceArgs::default(), Vec::new(), false);
         let mut it = args.iter();
         while let Some(a) = it.next() {
             match a.as_str() {
@@ -415,13 +511,20 @@ impl CheckArgs {
                     Some("text") => json = false,
                     _ => return Err("--format needs text or json".into()),
                 },
-                f if f.starts_with('-') => return Err(format!("check: unknown flag {f}")),
-                p if profile.is_none() => profile = Some(p.to_string()),
-                p => return Err(format!("check: unexpected argument {p}")),
+                other => {
+                    if !src
+                        .take(other, &mut it)
+                        .map_err(|e| format!("check: {e}"))?
+                    {
+                        return Err(format!("check: unknown flag {other}"));
+                    }
+                }
             }
         }
+        let (source, vars) = src.finish("check")?;
         Ok(CheckArgs {
-            profile: profile.ok_or("check needs a PROFILE")?,
+            source,
+            vars,
             require,
             json,
         })
@@ -448,8 +551,8 @@ const EXIT_UNMET: u8 = 1;
 /// 78 when `run` would refuse, 2 on a usage error. With `--format json`, stdout carries one
 /// JSON object (schema `zwinger-check/1`, docs/profile.md) whatever the result.
 fn check_command(a: &CheckArgs) -> ExitCode {
-    let path = Path::new(&a.profile);
-    let result = zwinger::inputs::open_profile(path).and_then(|o| {
+    let path = a.source.path();
+    let result = zwinger::inputs::open(&a.source.0, &a.vars).and_then(|o| {
         zwinger::inputs::check(&o, path)?;
         preflight(&o.profile, &a.require)
     });
@@ -459,7 +562,7 @@ fn check_command(a: &CheckArgs) -> ExitCode {
         Ok(_) => 0,
     };
     if a.json {
-        println!("{}", check_json(&a.profile, &result, exit));
+        println!("{}", check_json(&a.source.0.describe(), &result, exit));
     } else {
         match &result {
             Ok(c) => {

@@ -16,6 +16,12 @@ zwinger explain profile.yaml PATH    # which grant allows PATH (or tcp:PORT), an
 zwinger run profile.yaml -- AGENT    # Linux, macOS: confined exec; elsewhere: refused (exit 78)
 ```
 
+```sh
+zwinger run --preset tenant --var binary=/opt/t/bin/t -- /opt/t/bin/t   # a preset, no file
+zwinger run diagnose.yaml --var workspace=~/git/demo -- AGENT          # a template file
+zwinger check --preset agent-macos --var repo=~/git/demo --var state=~/.agent --var proxy_port=3128
+```
+
 A refusal exits 78 and never runs the command. The command can exit 78 itself, so a caller that must tell the two apart reads the `zwinger.event.v1` record (`confined` or `refused`, [telemetry](telemetry.md)), not the exit status.
 
 ### Asserting what a session needs: `check --require`
@@ -30,6 +36,20 @@ A refusal exits 78 and never runs the command. The command can exit 78 itself, s
 | 78 | `run` would refuse; the reason is on stderr, or in `refusal` |
 
 `--format json` prints one JSON object on stdout whatever the outcome, schema `zwinger-check/1`: `schema`, `zwinger` (version), `profile` (path as given), `name`, `result` (`ok`, `unmet` or `refused`), `exit`, `refusal` (text or null), `summary` (the startup line `run` would print), `plan` (`read` and `write` grants with `field`, `stated` and `resolved`, and the `skipped` optional paths), `requires` (one object per `--require`: `access`, `path`, `resolved`, `allowed`, `reason`) and `notes` (warnings, such as sockets found in write trees). Fields are only added, never renamed, within one schema version.
+
+### Variables: `--var`
+
+A profile file or a preset may name `{{key}}` placeholders, and `run`, `check` and `init` fill them from `--var key=value`. A tool that embeds zwinger keeps one template and passes the workspace of each call. Every placeholder must be given, once, and a `--var` the profile does not name is refused. A placeholder may stand only:
+
+- at the start of a path entry in `read`, `write`, `list`, `read_if_present`, `write_if_present`, `unix_socket_dirs`, `deny_read`, `deny_write`, `noexec` or `protect` (`"{{repo}}"`, `"{{repo}}/.cache"`);
+- as a whole `network.allow` host (`"{{host}}"`);
+- as a whole `network.allow_loopback_ports` port (`[{{port}}]`).
+
+Anywhere else, keys included, the profile is refused. Placeholders in comments are ignored. The profile is parsed before the values go in, and each value becomes one string or number, so a value cannot add an entry or a key; values are also limited to letters, digits, space and `. _ - / ~ + @ :`. A path value is absolute or `~/...` with no `.` or `..` segment, a host is an exact name, and a port is 1 to 65535.
+
+A variable fills a slot; it does not widen the profile. A granting entry that becomes `/` is refused. So is a `write`, `write_if_present`, `list` or `unix_socket_dirs` entry that is or holds the home directory, or holds a path the profile denies or protects without a placeholder (`~/.ssh`, say). Each entry is judged as written and as resolved through the symlinks that exist, so a link to `/` or to the home directory does not pass. Every refusal exits 78 before anything is confined. The event record carries the sha256 of the filled profile, so the record names what ran.
+
+A preset given with `--preset NAME` is compiled into zwinger, so it is not checked as a file; the zwinger executable is checked as before.
 
 ## Profile
 
@@ -88,7 +108,7 @@ On Linux a profile with `allow_loopback_ports` is refused (exit 78): Landlock fi
 
 ## Presets
 
-`zwinger init` writes a profile from a preset compiled into zwinger: `agent-macos`, `agent-linux`, `github-runner` and `tenant`. It fills each `{{name}}` from `--var name=value`. A missing, unknown or repeated variable is refused, and so is a value with a character outside letters, digits, space and `. _ - / ~ + @ :`, so a value cannot add a grant. The result must parse as a profile before anything is written, and `--output` never overwrites a file. Each preset's header says what it confines and what it does not.
+`zwinger init` writes a profile from a preset compiled into zwinger: `agent-macos`, `agent-linux`, `github-runner` and `tenant`. It fills each `{{name}}` from `--var name=value` under the rules of "Variables" above, so a value cannot add a grant or widen one. The written text keeps the preset's comments, and it must parse to the same profile as the checked rendering. The result must parse as a profile before anything is written, and `--output` never overwrites a file. Each preset's header says what it confines and what it does not.
 
 ## Signals
 

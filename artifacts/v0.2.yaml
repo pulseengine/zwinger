@@ -69,8 +69,9 @@ artifacts:
       A path may start with ~/ for the home directory of the user running zwinger, taken from the
       password database (getpwuid_r), not from $HOME. Nothing else is expanded: $HOME, ~user and a
       bare ~ (YAML's null) are refused as not absolute, so the caller's environment cannot widen
-      a grant. {{name}} variables are filled only by zwinger init when it writes a profile
-      (REQ-ZW-030), so the file checked and hashed is the file that runs.
+      a grant. {{name}} variables are filled only from --var arguments: by zwinger init when it
+      writes a profile (REQ-ZW-030), or by run and check into a template's existing slots, and
+      the event records the sha256 of the filled text, so what is hashed is what runs.
 
   - id: VER-ZW-018
     type: verification
@@ -886,3 +887,50 @@ artifacts:
     links:
       - type: verifies
         target: REQ-ZW-058
+
+  - id: REQ-ZW-061
+    type: requirement
+    title: "run and check fill a profile's variables into its existing slots, and a variable never widens it"
+    status: implemented
+    release: v0.2.0
+    description: >
+      Owner decision zwinger-embed (2026-12-11), for tools that embed zwinger and vary the
+      workspace per call. `zwinger run|check (PROFILE | --preset NAME) [--var KEY=VALUE]...`
+      fills the {{KEY}} placeholders of a profile file or a built-in preset. A placeholder may
+      only start a path entry (read, write, list, the *_if_present lists, unix_socket_dirs,
+      deny_read, deny_write, noexec, protect), or be a whole network.allow host or
+      allow_loopback_ports port; anywhere else, a key included, the template is refused. Values
+      are put into the parsed template as single scalars, so a value cannot add an entry or a
+      key. A path value is absolute or ~/..., with no . or .. segment; a host is an exact name;
+      a port is 1 to 65535. A granting entry that becomes /, and a write, list or socket
+      directory entry that is or holds the home directory, or holds a path the template denies
+      or protects, is refused, judged as written and as resolved through existing symlinks. A missing, unknown or repeated variable is refused. Every refusal
+      exits 78 before anything is confined.
+    links:
+      - type: constraint-satisfies
+        target: SC-ZW-13
+      - type: constraint-satisfies
+        target: SC-ZW-3
+
+  - id: DD-ZW-039
+    type: design-decision
+    title: "Fill variables into the parsed template, not into its text"
+    status: implemented
+    release: v0.2.0
+    description: >
+      Taken 2026-12-11 while building REQ-ZW-061.
+    decision: >
+      src/template.rs replaces each placeholder with an inert token, parses the template into a
+      YAML tree, walks it to find every token, refuses a token outside a slot, and replaces each
+      slot's token with the checked value as one scalar (a port as a number). The tree is
+      emitted and parsed by Profile::parse, so a filled template meets every rule a written
+      profile meets. init keeps writing text (comments included) but refuses unless that text
+      parses to the same profile as the tree rendering.
+    rationale: >
+      Substituting text relies on a character list to keep a value inside its quotes; one
+      missed character adds a grant. In the tree a value has no syntax, and the character list
+      stays as a second line. Placeholders in comments vanish with the comments, so a preset's
+      documentation can name its variables.
+    links:
+      - type: satisfies
+        target: REQ-ZW-061

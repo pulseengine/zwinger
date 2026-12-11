@@ -54,16 +54,80 @@ pub fn outside_write_grants(
 /// identity of the file they came from.
 pub struct Opened {
     pub profile: crate::profile::Profile,
+    /// The sha256 of the profile text confined with: the file's bytes, or, for a template or a
+    /// preset, the text after its variables are filled.
     pub sha256: String,
+    /// The file read, when the profile came from one (not a built-in preset).
+    file: Option<FileId>,
+}
+
+struct FileId {
     dev: u64,
     ino: u64,
     nlink: u64,
 }
 
-/// Open the profile once and parse, hash and identify that one file, so the file checked is the
-/// file parsed even if the path is swapped meanwhile.
-pub fn open_profile(path: &Path) -> Result<Opened, String> {
+/// Where a profile comes from: a file, or a built-in preset (REQ-ZW-030), each with the
+/// `--var` values for its placeholders (crate::template).
+pub enum Source {
+    File(PathBuf),
+    Preset(String),
+}
+
+impl Source {
+    /// How messages and the event name it.
+    pub fn describe(&self) -> String {
+        match self {
+            Source::File(p) => p.display().to_string(),
+            Source::Preset(n) => format!("preset {n}"),
+        }
+    }
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
     use sha2::{Digest, Sha256};
+    Sha256::digest(bytes)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+/// Open the profile `source` names and fill its placeholders from `vars`. A file without
+/// placeholders and no `--var` is read exactly as `open_profile` reads it.
+pub fn open(source: &Source, vars: &[(String, String)]) -> Result<Opened, String> {
+    match source {
+        Source::Preset(name) => {
+            let text = crate::presets::rendered(name, vars)?;
+            let profile = crate::profile::Profile::parse(Path::new(&source.describe()), &text)
+                .map_err(|e| e.to_string())?;
+            Ok(Opened {
+                profile,
+                sha256: sha256_hex(text.as_bytes()),
+                file: None,
+            })
+        }
+        Source::File(path) => {
+            let (text, file) = read_once(path)?;
+            if vars.is_empty() && !crate::template::is_template(&text) {
+                return parse_opened(path, &text, file);
+            }
+            let rendered = crate::template::render(&path.display().to_string(), &text, vars)?;
+            parse_opened(path, &rendered, file)
+        }
+    }
+}
+
+fn parse_opened(path: &Path, text: &str, file: FileId) -> Result<Opened, String> {
+    let profile = crate::profile::Profile::parse(path, text).map_err(|e| e.to_string())?;
+    Ok(Opened {
+        profile,
+        sha256: sha256_hex(text.as_bytes()),
+        file: Some(file),
+    })
+}
+
+/// Read the profile file once, bounded, with the identity of the file read.
+fn read_once(path: &Path) -> Result<(String, FileId), String> {
     use std::os::unix::fs::MetadataExt;
     let mut f = std::fs::File::open(path)
         .map_err(|e| crate::profile::ProfileError::Read(path.into(), e).to_string())?;
@@ -73,20 +137,22 @@ pub fn open_profile(path: &Path) -> Result<Opened, String> {
     // At most one byte over the limit, so a huge file is refused unread (REQ-ZW-057).
     let bytes = crate::profile::read_bounded(&mut f)
         .map_err(|e| crate::profile::ProfileError::Read(path.into(), e).to_string())?;
-    let text = String::from_utf8(bytes.clone())
+    let text = String::from_utf8(bytes)
         .map_err(|_| format!("profile {} is not UTF-8; refusing", path.display()))?;
-    let profile = crate::profile::Profile::parse(path, &text).map_err(|e| e.to_string())?;
-    let sha256 = Sha256::digest(&bytes)
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect();
-    Ok(Opened {
-        profile,
-        sha256,
-        dev: meta.dev(),
-        ino: meta.ino(),
-        nlink: meta.nlink(),
-    })
+    Ok((
+        text,
+        FileId {
+            dev: meta.dev(),
+            ino: meta.ino(),
+            nlink: meta.nlink(),
+        },
+    ))
+}
+
+/// Open the profile once and parse, hash and identify that one file, so the file checked is the
+/// file parsed even if the path is swapped meanwhile.
+pub fn open_profile(path: &Path) -> Result<Opened, String> {
+    open(&Source::File(path.to_path_buf()), &[])
 }
 
 /// `p` with every symlink along it resolved as far as the path exists, and the rest kept
@@ -202,22 +268,25 @@ pub fn write_grants(profile: &crate::profile::Profile) -> Vec<PathBuf> {
 pub fn check(opened: &Opened, profile_path: &Path) -> Result<(), String> {
     use std::os::unix::fs::MetadataExt;
     let grants = write_grants(&opened.profile);
-    let resolved = outside_write_grants("profile", profile_path, &grants)?;
-    let now = std::fs::metadata(&resolved)
-        .map_err(|e| format!("profile {}: {e}; refusing", resolved.display()))?;
-    if (now.dev(), now.ino()) != (opened.dev, opened.ino) {
-        return Err(format!(
-            "profile {} changed while zwinger read it; refusing",
-            resolved.display()
-        ));
-    }
-    if opened.nlink > 1 {
-        return Err(format!(
-            "profile {} has {} hard links, and another link could lie inside a write grant; \
-             give it a single link; refusing",
-            resolved.display(),
-            opened.nlink
-        ));
+    // A built-in preset is compiled into the executable, which is checked below.
+    if let Some(file) = &opened.file {
+        let resolved = outside_write_grants("profile", profile_path, &grants)?;
+        let now = std::fs::metadata(&resolved)
+            .map_err(|e| format!("profile {}: {e}; refusing", resolved.display()))?;
+        if (now.dev(), now.ino()) != (file.dev, file.ino) {
+            return Err(format!(
+                "profile {} changed while zwinger read it; refusing",
+                resolved.display()
+            ));
+        }
+        if file.nlink > 1 {
+            return Err(format!(
+                "profile {} has {} hard links, and another link could lie inside a write grant; \
+                 give it a single link; refusing",
+                resolved.display(),
+                file.nlink
+            ));
+        }
     }
     let exe = std::env::current_exe()
         .map_err(|e| format!("cannot locate the zwinger executable: {e}; refusing"))?;

@@ -361,7 +361,7 @@ pub fn refuse_moved<'a>(
 
 /// `~/rest` becomes the invoking user's home joined with `rest`. A bare `~` is YAML's null and
 /// stays as written, so it is refused as not absolute. Nothing else is expanded.
-fn expand_home(p: &Path) -> Result<PathBuf, String> {
+pub(crate) fn expand_home(p: &Path) -> Result<PathBuf, String> {
     match p.strip_prefix("~") {
         Ok(rest) if p.as_os_str().len() > 1 => Ok(home_dir()?.join(rest)),
         _ => Ok(p.to_path_buf()),
