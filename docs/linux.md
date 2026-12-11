@@ -1,6 +1,6 @@
 # Linux
 
-`zwinger run` restricts itself with Landlock and seccomp, marks inherited descriptors close-on-exec, then execs the command, so every descendant inherits the confinement. It refuses (exit 78) when:
+`zwinger run` restricts itself with Landlock and seccomp, marks inherited descriptors close-on-exec, then execs the command, so every descendant inherits the confinement. Without `network.allow`, it forks first and stays outside the session as its supervisor. The supervisor adopts every process the session orphans (`PR_SET_CHILD_SUBREAPER`, which `setsid` and `setpgid` do not escape). When the session exits, it kills and reaps them all before `run` returns, and exits 75 when one does not die within five seconds (zwinger#120). It refuses (exit 78) when:
 
 - the kernel's Landlock ABI is below 3 (Linux 6.2), which cannot restrict `truncate(2)`;
 - a granted path does not exist, or resolves through a symlink into a denied tree, or no longer names the object the plan checked when its rule is installed;

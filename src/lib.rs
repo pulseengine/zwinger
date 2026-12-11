@@ -28,3 +28,7 @@ pub mod template;
 
 /// Exit status when zwinger refuses to start a session (EX_CONFIG).
 pub const EXIT_REFUSED: i32 = 78;
+
+/// Exit status when a process of the session was still running after zwinger tried to end it
+/// (EX_TEMPFAIL): the caller cannot trust that the session is over (zwinger#120).
+pub const EXIT_LEFT_RUNNING: i32 = 75;

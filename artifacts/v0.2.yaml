@@ -912,6 +912,26 @@ artifacts:
       - type: constraint-satisfies
         target: SC-ZW-3
 
+  - id: REQ-ZW-062
+    type: requirement
+    title: "When run returns, no process the session started is still running"
+    status: implemented
+    release: v0.2.0
+    description: >
+      zwinger#120, asked by an embedding tool that runs git on the session's worktree once run
+      returns. On Linux without network.allow, run forks and stays outside the session as its
+      supervisor, set as a child subreaper (PR_SET_CHILD_SUBREAPER) before the fork, so a
+      process that leaves the session's process group or session with setsid or setpgid is
+      still adopted by the supervisor when its parent exits. After the session exits, the
+      supervisor kills (SIGKILL) and reaps every child, round after round, until none is left;
+      with a cgroup it first uses cgroup.kill. A process still running five seconds later is
+      reported on stderr and as left_running in the end record, and run exits 75 instead of the
+      command's status. SIGTERM sent to the supervisor is passed on to the session. The
+      network.allow path on Linux and the macOS backend are still open in zwinger#120.
+    links:
+      - type: constraint-satisfies
+        target: SC-ZW-14
+
   - id: DD-ZW-039
     type: design-decision
     title: "Fill variables into the parsed template, not into its text"
@@ -934,3 +954,27 @@ artifacts:
     links:
       - type: satisfies
         target: REQ-ZW-061
+
+  - id: DD-ZW-040
+    type: design-decision
+    title: "End a session's leftover processes from a subreaper supervisor, not a PID namespace"
+    status: implemented
+    release: v0.2.0
+    description: >
+      Owner decision 2026-12-11 for zwinger#120 on Linux.
+    decision: >
+      run keeps an unconfined supervisor that is a child subreaper and, after the session
+      exits, kills and reaps every child until none is left. With network.allow, the proxy
+      moves into a confined process of its own, so the supervisor stays able to signal the
+      session.
+    rationale: >
+      Chosen over a PID namespace, which needs unprivileged user namespaces that some hosts
+      restrict, so run would refuse there, and over requiring a delegated cgroup, which every
+      caller would have to set up. A subreaper works on every kernel zwinger supports and adds
+      one unconfined process that only waits, kills and reaps, as the cgroup supervisor already
+      does. Its loop is checked against a model process table in unit tests and as a step of
+      tests/session_model.rs, where forking without the subreaper and leaving without reaping
+      are planted bugs.
+    links:
+      - type: satisfies
+        target: REQ-ZW-062

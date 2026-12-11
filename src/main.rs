@@ -152,9 +152,11 @@ fn run(opened: &zwinger::inputs::Opened, path: &Path, cmd: &str, args: &[String]
             Ok((_, zwinger::linux::Forked::Session(b))) => bridge = Some(b),
         }
     }
-    // A measured session (REQ-ZW-058, DD-ZW-038): where this process's cgroup is delegated, or
-    // the profile limits processes or memory, the session runs in a cgroup of its own and this
-    // process stays outside it as the supervisor that reports how it ended.
+    // A supervised session (zwinger#120, REQ-ZW-058, DD-ZW-038): this process stays outside the
+    // session as its supervisor, adopts every process the session leaves behind, and ends them
+    // all before it returns. Where this process's cgroup is delegated, or the profile limits
+    // processes or memory, the session also runs in a cgroup of its own, and the supervisor
+    // reports what the kernel measured.
     if bridge.is_none() {
         let cgroup = match zwinger::linux::session_cgroup(p) {
             Ok(c) => c,
@@ -166,28 +168,32 @@ fn run(opened: &zwinger::inputs::Opened, path: &Path, cmd: &str, args: &[String]
                 return refuse(&e);
             }
         };
-        if let Some(cg) = cgroup {
-            let end = pending.as_ref().and_then(|pe| events::end_path(pe.path()));
-            let started = std::time::Instant::now();
-            match zwinger::linux::fork_session() {
-                Err(e) => {
-                    let _ = std::fs::remove_dir(&cg);
+        let end = pending.as_ref().and_then(|pe| events::end_path(pe.path()));
+        let started = std::time::Instant::now();
+        let forked =
+            zwinger::linux::become_subreaper().and_then(|()| zwinger::linux::fork_session());
+        match forked {
+            Err(e) => {
+                if let Some(cg) = &cgroup {
+                    let _ = std::fs::remove_dir(cg);
+                }
+                events::end(
+                    pending,
+                    &Event::refused(Some(p.name.clone()), sha, "kernel"),
+                );
+                return refuse(&e);
+            }
+            // The session writes the start record; this process writes the end record.
+            Ok(Some(child)) => return watch(&p.name, child, cgroup.as_deref(), end, started),
+            Ok(None) => {
+                if let Some(cg) = &cgroup
+                    && let Err(e) = zwinger::linux::join_cgroup(cg)
+                {
                     events::end(
                         pending,
                         &Event::refused(Some(p.name.clone()), sha, "kernel"),
                     );
                     return refuse(&e);
-                }
-                // The session writes the start record; this process writes the end record.
-                Ok(Some(child)) => return watch(&p.name, child, &cg, end, started),
-                Ok(None) => {
-                    if let Err(e) = zwinger::linux::join_cgroup(&cg) {
-                        events::end(
-                            pending,
-                            &Event::refused(Some(p.name.clone()), sha, "kernel"),
-                        );
-                        return refuse(&e);
-                    }
                 }
             }
         }
@@ -264,37 +270,52 @@ fn run(opened: &zwinger::inputs::Opened, path: &Path, cmd: &str, args: &[String]
     })
 }
 
-/// The supervisor of a measured session: wait for it, read what the kernel measured, end what
-/// it left behind, report on stderr and in the end record, and leave with its exit status.
+/// The supervisor of a session: wait for it, read what the kernel measured when it has a cgroup,
+/// end every process it left behind, report on stderr and in the end record, and leave with its
+/// exit status, or `EXIT_LEFT_RUNNING` when a process of the session could not be ended.
 #[cfg(target_os = "linux")]
 fn watch(
     name: &str,
     child: i32,
-    cgroup: &Path,
+    cgroup: Option<&Path>,
     end: Option<std::path::PathBuf>,
     started: std::time::Instant,
 ) -> ExitCode {
     zwinger::linux::ignore_terminal_signals();
+    zwinger::linux::forward_termination(child);
     let outcome = zwinger::linux::wait_outcome(child);
-    let stats = zwinger::linux::end_cgroup(cgroup);
+    let mut stats = cgroup.map(zwinger::linux::end_cgroup).unwrap_or_default();
     let shown = |v: Option<u64>, unit: &str| match v {
         Some(n) if unit == "MiB" => format!("{} MiB", n >> 20),
         Some(n) => n.to_string(),
         None => "not measured".to_string(),
     };
-    eprintln!(
-        "zwinger: {name}: session ended; memory peak {}, oom kills {}, processes peak {}{}",
-        shown(stats.memory_peak_bytes, "MiB"),
-        shown(stats.oom_kills, ""),
-        shown(stats.pids_peak, ""),
-        if stats.left_running {
-            "; a process is still running, its cgroup is kept"
-        } else {
-            ""
-        }
-    );
+    if cgroup.is_some() {
+        eprintln!(
+            "zwinger: {name}: session ended; memory peak {}, oom kills {}, processes peak {}{}",
+            shown(stats.memory_peak_bytes, "MiB"),
+            shown(stats.oom_kills, ""),
+            shown(stats.pids_peak, ""),
+            if stats.left_running {
+                "; a process is still running, its cgroup is kept"
+            } else {
+                ""
+            }
+        );
+    }
+    // Every process the session started that is still running is now a child of this process.
+    if zwinger::linux::reap_orphans() {
+        stats.left_running = true;
+    }
+    if stats.left_running {
+        eprintln!("zwinger: {name}: a process of the session could not be ended");
+    }
     let outcome = match outcome {
         Ok(o) => o,
+        Err(e) if stats.left_running => {
+            eprintln!("zwinger: {e}");
+            return ExitCode::from(zwinger::EXIT_LEFT_RUNNING as u8);
+        }
         Err(e) => return refuse(&e),
     };
     if let Some(path) = end
@@ -324,6 +345,9 @@ fn watch(
                 left_running: stats.left_running,
             },
         );
+    }
+    if stats.left_running {
+        return ExitCode::from(zwinger::EXIT_LEFT_RUNNING as u8);
     }
     ExitCode::from(u8::try_from(outcome.code()).unwrap_or(1))
 }
