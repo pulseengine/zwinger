@@ -10,6 +10,8 @@ on:
   push:
     branches: [main]
   pull_request:
+  # it hosts a required check, so the merge queue must run it too
+  merge_group:
   workflow_dispatch:
 
 permissions:

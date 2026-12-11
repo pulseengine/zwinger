@@ -1,6 +1,5 @@
 Linux confinement (self-hosted x64)
 Linux confinement (hosted aarch64)
-macOS confinement (seatbelt)
 Rivet traceability
 Architecture model (spar)
 cargo mutants (parser + planner)
