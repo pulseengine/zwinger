@@ -47,16 +47,21 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          # Fork PRs go to a hosted runner. Routing is not a security boundary; the org's
-          # runner-group policy and fork-PR approval are.
+          # Self-hosted only for pushes and same-repository pull requests, an allowlist: the
+          # merge queue and every other event go to a hosted runner, since a queued pull request
+          # may come from a fork. Routing is not a security boundary; the org's runner-group
+          # policy and fork-PR approval are.
           - name: self-hosted x64
-            runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && '["self-hosted","linux","x64","rust-cpu"]' || '"ubuntu-24.04"' }}
+            runs-on: ${{ (github.event_name == 'push' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository)) && '["self-hosted","linux","x64","rust-cpu"]' || '"ubuntu-24.04"' }}
           # aarch64: the seccomp syscall table zwinger ships for the Raspberry Pi target.
           - name: hosted aarch64
             runs-on: '"ubuntu-24.04-arm"'
             # A throwaway VM: unprivileged user namespaces are allowed here, so protect:
             # (REQ-ZW-039) is enforced, and its tests must run their checks, not skip.
             userns: true
+            # Its user systemd manager delegates a cgroup to systemd-run --user --scope, so the
+            # session-cgroup tests (REQ-ZW-058) must run their checks, not skip.
+            cgroup: true
     runs-on: ${{ fromJSON(matrix.runs-on) }}
     timeout-minutes: 30
     steps:
@@ -94,6 +99,7 @@ jobs:
       - name: Tests (unit, CLI, end-to-end confinement)
         env:
           ZWINGER_REQUIRE_USERNS: ${{ matrix.userns && '1' || '' }}
+          ZWINGER_REQUIRE_CGROUP: ${{ matrix.cgroup && '1' || '' }}
         run: rm -rf target/tmp/skipped && cargo test --locked --no-fail-fast
 
       # A test that cannot run its checks on this kernel records why (tests/linux.rs skipped());
@@ -135,6 +141,10 @@ jobs:
     # the job name, which branch protection requires, is unchanged. Back to macos-15 once the
     # pool recovers.
     name: macOS confinement (seatbelt)
+    # Hosted macOS runners queue for hours org-wide (owner decision macos-queue-only,
+    # 2026-12-09), so this job runs in the merge queue and on main, not on every pull request
+    # push. It stays required: skipped on a pull request, it gates every merge in the queue.
+    if: github.event_name != 'pull_request'
     runs-on: macos-15-intel
     timeout-minutes: 30
     steps:
@@ -203,7 +213,7 @@ jobs:
 
   rivet:
     name: Rivet traceability
-    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted","linux","x64","rust-cpu"]') || 'ubuntu-24.04' }}
+    runs-on: ${{ (github.event_name == 'push' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository)) && fromJSON('["self-hosted","linux","x64","rust-cpu"]') || 'ubuntu-24.04' }}
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -258,7 +268,7 @@ jobs:
 
   architecture:
     name: Architecture model (spar)
-    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted","linux","x64","rust-cpu"]') || 'ubuntu-24.04' }}
+    runs-on: ${{ (github.event_name == 'push' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository)) && fromJSON('["self-hosted","linux","x64","rust-cpu"]') || 'ubuntu-24.04' }}
     timeout-minutes: 40
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -335,7 +345,7 @@ jobs:
     # macOS planner and Seatbelt policy generator with zero missed mutants.
     # Exclusions and their reasons are in .cargo/mutants.toml.
     name: cargo mutants (parser + planner)
-    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted","linux","x64","rust-cpu"]') || 'ubuntu-24.04' }}
+    runs-on: ${{ (github.event_name == 'push' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository)) && fromJSON('["self-hosted","linux","x64","rust-cpu"]') || 'ubuntu-24.04' }}
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
