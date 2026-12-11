@@ -430,12 +430,9 @@ fn a_var_that_widens_a_template_never_runs() {
     );
     let mode = profile("name: \"t\"\nwrite: [\"{{repo}}\"]\nnetwork:\n  mode: \"{{m}}\"\n");
     let host = profile("name: \"t\"\nnetwork:\n  allow: [\"{{h}}\"]\n");
-    let home = std::env::var("HOME").unwrap_or_else(|_| "/root".into());
-    let parent = std::path::Path::new(&home)
-        .parent()
-        .unwrap()
-        .display()
-        .to_string();
+    // The home directory is the password database's, not $HOME (the self-hosted runners set
+    // HOME to a subdirectory), so it is named as ~/ here; the home's parent and paths through
+    // symlinks are covered in src/template.rs.
     let cases: Vec<(&tempfile_path::Path, Vec<String>, &str)> = vec![
         (
             &t,
@@ -444,13 +441,13 @@ fn a_var_that_widens_a_template_never_runs() {
         ),
         (
             &t,
-            vec![format!("repo={home}"), "port=3128".into()],
-            "home directory",
+            vec!["repo=~/".into(), "port=3128".into()],
+            "is the home directory",
         ),
         (
             &t,
-            vec![format!("repo={parent}"), "port=3128".into()],
-            "denies or protects|whole file system|holds the home directory",
+            vec!["repo=~/.ssh/..".into(), "port=3128".into()],
+            "path slot",
         ),
         (
             &t,
