@@ -6,11 +6,12 @@
 
 - spar reports an error;
 - any fault propagates as access the profile did not grant (`ItemCommission`);
+- EMV2 analyses a different number of local flows or chains than pinned (8 and 4 for a node, 20 and 12 for the mesh). A model whose error annexes were lost still reports 0 errors and no `ItemCommission`; spar drops annexes through `extends` (pulseengine/spar#742), so a model that refines `Zwinger::Session` should pin its own counts;
 - the known telemetry gap changes: a run that wrote no event still reaches warte as a silent omission;
 - the Pi's event stream to warte has no worst-case traversal time bound, or one above 1 ms.
 - the session lifecycle (modes `loading`, `preflight`, `confined`, `refused`, `exited`) has a dead transition, leaves `refused` or `exited`, or enters `confined` from anything but `preflight`.
 
-Five planted models must each fail the gate. `architecture/zwinger_profile.aadl` is the property set spar reads to generate a session's network section (`spar emit --format zwinger-profile`, seam #17); `architecture/expected/` holds the fragments the reference mesh must produce. The WCTT bound, 34.144 µs over one switch hop, rests on the rates and latencies written in the model as assumptions. It is not a delivery guarantee. The plan is for profiles to take their network peers from a fragment generated from the model (REQ-ZW-017), once the egress design (#14) is decided; zwinger itself will not parse AADL.
+Five planted models must each fail the gate. `architecture/zwinger_profile.aadl` is the property set spar reads to generate a session's network section (`spar emit --format zwinger-profile`, seam #17). `Host` gives a peer's name for `network.allow`, and `Loopback_Port` a loopback peer's port for `network.allow_loopback_ports`; spar emits `Loopback_Port` once its emitter reads it; `architecture/expected/` holds the fragments the reference mesh must produce. The WCTT bound, 34.144 µs over one switch hop, rests on the rates and latencies written in the model as assumptions. It is not a delivery guarantee. The plan is for profiles to take their network peers from a fragment generated from the model (REQ-ZW-017), once the egress design (#14) is decided; zwinger itself will not parse AADL.
 
 ## The binary follows the model
 
