@@ -105,7 +105,9 @@ jobs:
   report:
     name: Report a red or missing macOS run
     needs: macos
-    if: always() && needs.macos.result != 'success' && needs.macos.result != 'skipped'
+    # Only main's runs speak for main. A run dispatched on a branch (a pull request's macOS
+    # check, which no longer runs on pull requests) reports in its own run, not in the issue.
+    if: always() && github.ref == 'refs/heads/main' && needs.macos.result != 'success' && needs.macos.result != 'skipped'
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:
