@@ -47,6 +47,15 @@ exclude_re = [
     # Outcome.
     '\b(delegated_cgroup|session_cgroup|join_cgroup|end_cgroup|fork_session|wait_outcome)\b',
     '\b(fork_supervisor|receive_listener|proxy_ready|await_proxy|wait_session|kill_session|ignore_terminal_signals|confine_proxy)\b',
+    # Code that sends signals (zwinger#120): the reaper's kill, child listing and parent
+    # check, the subreaper prctl, waitpid polling and the SIGTERM handler. A mutant here can
+    # turn SIGKILL on processes that are not the session's, and the mutants job runs as the
+    # runner's user on a shared host, so these are never mutated. Their logic is gated where it
+    # is pure: reap_with is driven against a fake process table and stat_ppid on crafted
+    # lines (unit tests), and the lifecycle is checked by tests/session_model.rs. What they
+    # enforce is checked end to end by tests/linux.rs (no_process_of_the_session_outlives_run).
+    '\bsys::(set_child_subreaper|children_of_self|kill_child|reap_until|forward_termination|pass_on)\b',
+    '\b(become_subreaper|reap_orphans|forward_termination)\b',
     # cfg'd out on the Linux mutants job: macOS's home_dir (tested on the macOS runner by
     # src/profile.rs a_leading_tilde_...) and the fallback for platforms with no backend. The
     # decision both backends share, passwd_found, is gated.
