@@ -6,7 +6,7 @@
 zwinger proxy --listen 127.0.0.1:8443 --allow api.github.com --allow crates.io --log proxy.jsonl
 ```
 
-On Linux, `zwinger run` with `network.allow` in the profile starts the proxy itself, outside the session, and the session has no other route to the network (docs/linux.md, "Host names"). On macOS a session reaches a separately started `zwinger proxy` through the profile's loopback grant (`network.allow_loopback_ports: [8443]`) and an `HTTPS_PROXY=http://127.0.0.1:8443` setting for the agent.
+On Linux, `zwinger run` with `network.allow` in the profile starts the proxy itself, outside the session, and the session has no other route to the network (docs/linux.md, "Host names"). On macOS, `zwinger run` with `network.allow` starts it as well: before the session starts, zwinger binds the proxy to an unused 127.0.0.1 port and forks. The parent stays outside the session and serves the proxy. The child becomes the session, and Seatbelt lets it connect to that one port and no other address. The child execs only after the parent says the proxy serves; otherwise it exits 78 without running the command. The session gets `HTTPS_PROXY` and `HTTP_PROXY` naming that port, and `NO_PROXY=localhost,127.0.0.1,::1`. A program that ignores them gets no network. The proxy ends with the session. `zwinger proxy` can still be started separately and reached through `network.allow_loopback_ports`.
 
 ## What it refuses
 
@@ -57,6 +57,6 @@ Lines go to one writer thread through a queue of 1024, so a slow log never stall
 - It reads only the server name in the ClientHello, not the encrypted stream after it. A CDN that routes by the HTTP `Host` header inside TLS can still be used to reach another of its customers; an allowed host on a shared CDN is trusted that far.
 - Encrypted server names are refused by extension number: ECH (0xfe0d, and the 0xfe00 to 0xfe0f block its drafts used) and ESNI (0xffce). An encrypted-name extension under a new number would pass. The proxy does not refuse unknown extensions, because clients add new ones and random GREASE values routinely, and an allow-list would refuse ordinary clients.
 - It checks the first ClientHello only. After a HelloRetryRequest, TLS 1.3 requires the second ClientHello to carry the same server name, but the proxy relies on the server to enforce that rather than checking it.
-- It does not stop a session that connects to the network directly. That is the profile's `network` section on macOS, and the session's network namespace on Linux.
+- It does not stop a session that connects to the network directly. That is Seatbelt's network rules on macOS, which allow only the proxy's port, and the session's network namespace on Linux.
 - It does not cap bandwidth. All sessions that share one `zwinger proxy` share its 64 connections, and a session can hold all of them, so run one proxy per session where sessions must not starve each other. `zwinger run` on Linux starts one per session.
 - An allowed line is flushed to the file before its tunnel opens, but not synced to disk: a host crash can still lose it.

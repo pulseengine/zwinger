@@ -515,7 +515,12 @@ artifacts:
       - a direct connection that bypasses the proxy is refused;
       - DNS to an arbitrary resolver is refused.
       The mechanism on Linux is decided in #14: Landlock filters ports, not addresses. A newer
-      kernel, or one built by the org, is acceptable if it is needed (owner, 2026-12-03).
+      kernel, or one built by the org, is acceptable if it is needed (owner, 2026-12-03). On
+      macOS (owner decision zwinger-embed, 2026-12-11) run serves the same proxy outside the
+      session on an unused loopback port, Seatbelt allows that port alone, and a proxy that
+      does not start means exit 78 before the command runs. Tests on macOS also cover the
+      allowed name on a port other than 443 (refused) and a run without network.allow
+      (no proxy started).
 
   - id: REQ-ZW-055
     type: requirement

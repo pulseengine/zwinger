@@ -252,13 +252,14 @@ pub fn plan(p: &Profile) -> Result<Plan, String> {
         "macOS has no per-session process or memory limit: RLIMIT_NPROC counts every process of \
          the user, and setrlimit refuses RLIMIT_AS and RLIMIT_DATA (EINVAL)",
     )?;
-    if !p.network.allow.is_empty() {
-        return Err(format!(
-            "network.allow lists {} host(s); Seatbelt filters by address and port, not host \
-             name, and the macOS backend has no filtering proxy; refusing rather than allowing \
-             all egress (mode = \"unfiltered\" says so explicitly)",
-            p.network.allow.len()
-        ));
+    // network.allow (REQ-ZW-054, owner decision zwinger-embed): run serves the proxy outside
+    // the session, and Seatbelt lets the session reach only that proxy's loopback port.
+    if !p.network.allow.is_empty() && p.network.unix_sockets == UnixSockets::Unfiltered {
+        return Err(
+            "network.allow with unix_sockets = unfiltered: a UNIX socket to a service outside \
+             the session could reach the network around the proxy; refusing"
+                .into(),
+        );
     }
     if p.network.allow_local_binding {
         return Err(
@@ -375,14 +376,18 @@ fn quote_path(field: &str, p: &Path) -> Result<String, String> {
 /// then the carve-outs (Seatbelt applies the last matching rule). Without a per-session socket
 /// directory: what `check` shows.
 pub fn policy(p: &Profile, plan: &Plan) -> Result<String, String> {
-    policy_with_session(p, plan, None)
+    policy_with_session(p, plan, None, None)
 }
 
-/// `policy`, plus the per-session socket directory `run` creates (ZWINGER_SOCKET_DIR).
+/// `policy`, plus the per-session socket directory `run` creates (ZWINGER_SOCKET_DIR) and the
+/// loopback port of the proxy `run` serves for `network.allow` (`egress`). Without `egress`,
+/// a profile with `network.allow` gets no route at all: that is what `check` shows, and
+/// `confine` refuses it.
 pub fn policy_with_session(
     p: &Profile,
     plan: &Plan,
     session_sockets: Option<&Path>,
+    egress: Option<u16>,
 ) -> Result<String, String> {
     let mut s = String::from("(version 1)\n(deny default)\n");
     s += BASE;
@@ -423,7 +428,11 @@ pub fn policy_with_session(
     match p.network.mode {
         NetworkMode::None => {
             s += "(allow system-socket (socket-domain AF_UNIX))\n";
-            s += &loopback_rules(&p.network.allow_loopback_ports);
+            let mut ports = p.network.allow_loopback_ports.clone();
+            if let Some(port) = egress.filter(|_| !p.network.allow.is_empty()) {
+                ports.push(port);
+            }
+            s += &loopback_rules(&ports);
         }
         NetworkMode::Unfiltered => {
             // IP only: a UNIX socket's connect and bind stay governed by unix_sockets below.
@@ -672,7 +681,29 @@ pub fn require(
 
 /// The single startup line written to stderr.
 pub fn summary(p: &Profile, plan: &Plan) -> String {
+    summary_with(p, plan, None)
+}
+
+/// `summary`, naming the proxy's port when `run` serves one (`egress`).
+pub fn summary_with(p: &Profile, plan: &Plan, egress: Option<u16>) -> String {
     let network = match p.network.mode {
+        NetworkMode::None if !p.network.allow.is_empty() => {
+            let via = match egress {
+                Some(port) => format!("through the proxy on 127.0.0.1:{port}"),
+                None => "through a proxy run serves".to_string(),
+            };
+            let mut n = format!("{} host(s) {via}", p.network.allow.len());
+            if !p.network.allow_loopback_ports.is_empty() {
+                let ports: Vec<String> = p
+                    .network
+                    .allow_loopback_ports
+                    .iter()
+                    .map(u16::to_string)
+                    .collect();
+                n += &format!(", loopback ports {}", ports.join(", "));
+            }
+            n
+        }
         NetworkMode::None => {
             if p.network.allow_loopback_ports.is_empty() {
                 "none".to_string()
@@ -727,9 +758,12 @@ pub fn summary(p: &Profile, plan: &Plan) -> String {
 
 /// Confine the calling process to `p`. On success every later `exec` runs confined.
 #[cfg(target_os = "macos")]
-pub fn confine(p: &Profile, session_sockets: &Path) -> Result<Plan, String> {
+pub fn confine(p: &Profile, session_sockets: &Path, egress: Option<u16>) -> Result<Plan, String> {
+    if !p.network.allow.is_empty() && egress.is_none() {
+        return Err("network.allow: no proxy is serving the session; refusing".into());
+    }
     let (plan, _) = preflight(p)?;
-    let policy = policy_with_session(p, &plan, Some(session_sockets))?;
+    let policy = policy_with_session(p, &plan, Some(session_sockets), egress)?;
     enforce::close_inherited_on_exec()?;
     // No core file (REQ-ZW-052): soft and hard limit 0, kept across exec.
     enforce::core_limit_zero()?;
@@ -827,6 +861,52 @@ mod enforce {
         Ok(())
     }
 
+    /// fork(2). Called while the process has one thread, before the proxy's threads start.
+    pub fn fork() -> Result<Option<i32>, String> {
+        // SAFETY: fork takes no arguments; the caller is single-threaded, so the child holds no
+        // lock another thread owned.
+        match unsafe { libc::fork() } {
+            -1 => Err(format!(
+                "fork: {}; refusing",
+                std::io::Error::last_os_error()
+            )),
+            0 => Ok(None),
+            pid => Ok(Some(pid)),
+        }
+    }
+
+    /// Wait for `pid` and return its exit status as a shell reports it (128 + signal).
+    pub fn wait(pid: i32) -> i32 {
+        let mut status = 0;
+        loop {
+            // SAFETY: waitpid writes one int owned by this frame.
+            let rc = unsafe { libc::waitpid(pid, &mut status, 0) };
+            if rc == pid {
+                break;
+            }
+            if rc == -1 && std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted
+            {
+                return 1;
+            }
+        }
+        if libc::WIFEXITED(status) {
+            libc::WEXITSTATUS(status)
+        } else if libc::WIFSIGNALED(status) {
+            128 + libc::WTERMSIG(status)
+        } else {
+            1
+        }
+    }
+
+    /// Ignore the signals a terminal sends its foreground group, so the process serving the
+    /// proxy outlives the session it serves and reports how it ended.
+    pub fn ignore_terminal_signals() {
+        for sig in [libc::SIGINT, libc::SIGQUIT, libc::SIGTSTP] {
+            // SAFETY: SIG_IGN installs no handler code.
+            unsafe { libc::signal(sig, libc::SIG_IGN) };
+        }
+    }
+
     /// Mark every inherited descriptor above 2 close-on-exec: Seatbelt checks opens, not
     /// descriptors the process already holds.
     pub fn close_inherited_on_exec() -> Result<(), String> {
@@ -850,6 +930,25 @@ mod enforce {
         }
         Ok(())
     }
+}
+
+/// Fork for `network.allow`: `Some(child)` in the parent, which serves the proxy outside the
+/// session, `None` in the child, which becomes the session. Call only while single-threaded.
+#[cfg(target_os = "macos")]
+pub fn fork_supervisor() -> Result<Option<i32>, String> {
+    enforce::fork()
+}
+
+/// Wait for the session and return its exit status (128 + signal when a signal ended it).
+#[cfg(target_os = "macos")]
+pub fn wait_session(pid: i32) -> i32 {
+    enforce::wait(pid)
+}
+
+/// The supervisor ignores SIGINT, SIGQUIT and SIGTSTP from the terminal.
+#[cfg(target_os = "macos")]
+pub fn ignore_terminal_signals() {
+    enforce::ignore_terminal_signals()
 }
 
 /// The invoking user's home directory from the password database (`getpwuid_r`), never from
@@ -990,15 +1089,36 @@ mod tests {
 
     // rivet: verifies REQ-ZW-015
     #[test]
-    fn plan_refuses_host_lists_and_loopback_binding() {
+    fn plan_takes_host_lists_only_with_confined_unix_sockets_and_refuses_loopback_binding() {
         let t = tree();
+        let p = profile(&t, "network:\n  allow: [\"github.com\", \"x.org\"]\n");
+        let pl = plan(&p).unwrap();
+        // The proxy's port is the session's only route: none without one (check, and confine
+        // refuses), exactly that one with it.
+        let without = policy_with_session(&p, &pl, None, None).unwrap();
+        assert!(!without.contains("remote tcp"), "{without}");
+        let with = policy_with_session(&p, &pl, None, Some(40123)).unwrap();
+        assert_eq!(with.matches("remote tcp").count(), 1, "{with}");
+        assert!(with.contains("(remote tcp \"localhost:40123\")"), "{with}");
+        assert!(
+            summary_with(&p, &pl, Some(40123))
+                .contains("2 host(s) through the proxy on 127.0.0.1:40123")
+        );
+        // A port alone, without hosts, opens nothing.
+        let none = profile(&t, "");
+        let pn = plan(&none).unwrap();
+        assert!(
+            !policy_with_session(&none, &pn, None, Some(40123))
+                .unwrap()
+                .contains("remote tcp")
+        );
         let e = plan(&profile(
             &t,
-            "network:\n  allow: [\"github.com\", \"x.org\"]\n",
+            "network:\n  allow: [\"github.com\"]\n  unix_sockets: \"unfiltered\"\n",
         ))
         .unwrap_err();
         assert!(
-            e.starts_with("network.allow lists 2 host(s); Seatbelt filters"),
+            e.starts_with("network.allow with unix_sockets = unfiltered"),
             "{e}"
         );
         let e = plan(&profile(&t, "network:\n  allow_local_binding: true\n")).unwrap_err();
