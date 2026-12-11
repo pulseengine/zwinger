@@ -133,6 +133,31 @@ jobs:
             echo 'read outside: refused'
           "
 
+  linux-cgroup-x64:
+    name: Linux session cgroup (self-hosted x64)
+    # The session-cgroup tests (REQ-ZW-058) on x64: they need a user systemd manager that
+    # delegates a cgroup to systemd-run --user --scope. Of the self-hosted x64 runners only the
+    # one labelled podman lingers (smithy#399), so this job targets it and runs only those
+    # tests; the other confinement tests stay on the whole x64 pool. An allowlist: pushes and
+    # same-repository pull requests only, never the merge queue, where a pull request may come
+    # from a fork. Not a required check, so skipping it there gates nothing.
+    if: github.event_name == 'push' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository)
+    runs-on: [self-hosted, linux, x64, podman]
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable branch; toolchain pinned below
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
+      - name: Session-cgroup tests
+        env:
+          ZWINGER_REQUIRE_CGROUP: "1"
+        run: cargo test --locked --no-fail-fast --test linux -- a_session_over_its_memory a_session_cannot_start_more_processes
+
   rivet:
     name: Rivet traceability
     runs-on: ${{ (github.event_name == 'push' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository)) && fromJSON('["self-hosted","linux","x64","rust-cpu"]') || 'ubuntu-24.04' }}
