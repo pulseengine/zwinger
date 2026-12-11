@@ -1100,9 +1100,30 @@ mod tests {
         let with = policy_with_session(&p, &pl, None, Some(40123)).unwrap();
         assert_eq!(with.matches("remote tcp").count(), 1, "{with}");
         assert!(with.contains("(remote tcp \"localhost:40123\")"), "{with}");
+        let line = summary_with(&p, &pl, Some(40123));
         assert!(
-            summary_with(&p, &pl, Some(40123))
-                .contains("2 host(s) through the proxy on 127.0.0.1:40123")
+            line.contains("network: 2 host(s) through the proxy on 127.0.0.1:40123; "),
+            "{line}"
+        );
+        assert!(!line.contains("loopback ports"), "{line}");
+        assert!(summary(&p, &pl).contains("network: 2 host(s) through a proxy run serves; "));
+        // Hosts and loopback ports together: both named, both allowed.
+        let both = profile(
+            &t,
+            "network:\n  allow: [\"github.com\"]\n  allow_loopback_ports: [3128]\n",
+        );
+        let pb = plan(&both).unwrap();
+        let line = summary_with(&both, &pb, Some(40123));
+        assert!(
+            line.contains(
+                "network: 1 host(s) through the proxy on 127.0.0.1:40123, loopback ports 3128; "
+            ),
+            "{line}"
+        );
+        let pol = policy_with_session(&both, &pb, None, Some(40123)).unwrap();
+        assert!(
+            pol.contains("localhost:3128") && pol.contains("localhost:40123"),
+            "{pol}"
         );
         // A port alone, without hosts, opens nothing.
         let none = profile(&t, "");
