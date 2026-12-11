@@ -1836,7 +1836,8 @@ pub fn end_cgroup(session: &Path) -> SessionStats {
 /// to main.rs is not silently missing from the model.
 pub const SESSION_STEPS: &[&str] = &[
     "events::begin",                  // supervisor: create the start record's file, empty
-    "zwinger::linux::session_cgroup", // supervisor: make the session's cgroup
+    "zwinger::linux::session_cgroup", // supervisor: make the session's cgroup, if any
+    "zwinger::linux::become_subreaper", // supervisor: adopt what the session orphans
     "zwinger::linux::fork_session",   // supervisor: fork; the child becomes the session
     "zwinger::linux::join_cgroup",    // session: move into its cgroup
     "zwinger::linux::confine",        // session: Landlock and seccomp
@@ -1844,6 +1845,7 @@ pub const SESSION_STEPS: &[&str] = &[
     ".exec",                          // session: run the command
     "zwinger::linux::wait_outcome",   // supervisor: wait for the session
     "zwinger::linux::end_cgroup",     // supervisor: read the counters, kill, remove
+    "zwinger::linux::reap_orphans",   // supervisor: kill and reap every process left
     "events::write_end",              // supervisor: write the end record
 ];
 
@@ -1882,6 +1884,79 @@ pub fn fork_session() -> Result<Option<i32>, String> {
         Ok(0) => Ok(None),
         Ok(child) => Ok(Some(child)),
     }
+}
+
+/// The parent PID in the text of `/proc/<pid>/stat`. The command name, the second field, is in
+/// parentheses and may hold spaces and `)`, so the fields are read after its last `)`.
+pub fn stat_ppid(stat: &str) -> Option<i32> {
+    let rest = &stat[stat.rfind(')')? + 1..];
+    let mut fields = rest.split_ascii_whitespace();
+    fields.next()?; // the state
+    fields.next()?.parse().ok()
+}
+
+/// Supervisor, before the fork (zwinger#120): adopt every process of the session whose parent
+/// exits (PR_SET_CHILD_SUBREAPER). A process that leaves the session's process group or
+/// session with setpgid(2) or setsid(2) still has this process as an ancestor, so when its
+/// parent exits it becomes a child of this process, where `reap_orphans` finds it.
+#[cfg(target_os = "linux")]
+pub fn become_subreaper() -> Result<(), String> {
+    sys::set_child_subreaper().map_err(|e| format!("PR_SET_CHILD_SUBREAPER: {e}; refusing"))
+}
+
+/// The longest `reap_orphans` takes before it reports that processes are left running.
+pub const REAP_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Supervisor, after the session exited (zwinger#120): SIGKILL every child of this process and
+/// reap it, round after round, until none is left. A child killed this way passes its own
+/// children to this process, their nearest subreaper, and the next round finds them. Returns
+/// whether a process is still there after `REAP_WAIT`: one in uninterruptible sleep dies only
+/// when it wakes.
+#[cfg(target_os = "linux")]
+pub fn reap_orphans() -> bool {
+    let deadline = std::time::Instant::now() + REAP_WAIT;
+    reap_with(
+        &mut sys::children_of_self,
+        &mut sys::kill_child,
+        &mut |pid| sys::reap_until(pid, deadline),
+        &mut || std::time::Instant::now() >= deadline,
+    )
+}
+
+/// The loop of `reap_orphans`, over what it is given: `children` lists this process's children,
+/// or `None` when it cannot, `kill` sends SIGKILL, `reap` waits for one and says whether it was
+/// reaped, and `expired` says the time is up. Returns whether children are, or may be, left.
+pub fn reap_with(
+    children: &mut dyn FnMut() -> Option<Vec<i32>>,
+    kill: &mut dyn FnMut(i32),
+    reap: &mut dyn FnMut(i32) -> bool,
+    expired: &mut dyn FnMut() -> bool,
+) -> bool {
+    loop {
+        // A list that cannot be read is not an empty one.
+        let Some(kids) = children() else {
+            return true;
+        };
+        if kids.is_empty() {
+            return false;
+        }
+        if expired() {
+            return true;
+        }
+        for &k in &kids {
+            kill(k);
+        }
+        for &k in &kids {
+            reap(k);
+        }
+    }
+}
+
+/// Supervisor: pass SIGTERM on to the session instead of dying of it, so that a caller who
+/// stops zwinger stops the command, and this process still reaps what the session leaves.
+#[cfg(target_os = "linux")]
+pub fn forward_termination(child: i32) {
+    sys::forward_termination(child);
 }
 
 /// Supervisor: wait for the session and say how it ended.
@@ -2443,6 +2518,90 @@ mod sys {
         })
     }
 
+    /// prctl(PR_SET_CHILD_SUBREAPER, 1).
+    pub(super) fn set_child_subreaper() -> std::io::Result<()> {
+        // SAFETY: a plain syscall on constants.
+        if unsafe { libc::prctl(libc::PR_SET_CHILD_SUBREAPER, 1) } != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
+    /// This process's children, as the kernel lists them in /proc/self/task/*/children, which
+    /// can hold nothing but its children. `None` when a list cannot be read (a kernel without
+    /// CONFIG_PROC_CHILDREN): the caller must not take that for "no children".
+    pub(super) fn children_of_self() -> Option<Vec<libc::pid_t>> {
+        let mut kids = Vec::new();
+        for task in std::fs::read_dir("/proc/self/task").ok()? {
+            let list = std::fs::read_to_string(task.ok()?.path().join("children")).ok()?;
+            for pid in list.split_ascii_whitespace() {
+                kids.push(pid.parse().ok()?);
+            }
+        }
+        Some(kids)
+    }
+
+    /// SIGKILL to `pid`, only if its parent is this process, read again from /proc/<pid>/stat
+    /// just before: a second check, independent of how the PID was found, so that no fault in
+    /// listing children can turn the reaper on a process that is not one.
+    pub(super) fn kill_child(pid: libc::pid_t) {
+        // SAFETY: getpid takes no arguments.
+        let me = unsafe { libc::getpid() };
+        let parent = std::fs::read_to_string(format!("/proc/{pid}/stat"))
+            .ok()
+            .and_then(|t| super::stat_ppid(&t));
+        if pid > 1 && parent == Some(me) {
+            kill(pid);
+        }
+    }
+
+    /// Reap `pid` without blocking past `deadline`. True when it is reaped or is no longer a
+    /// child of this process.
+    pub(super) fn reap_until(pid: libc::pid_t, deadline: std::time::Instant) -> bool {
+        loop {
+            let mut status = 0;
+            // SAFETY: waits for a child of this process without blocking; status is a valid
+            // out pointer.
+            let rc = unsafe { libc::waitpid(pid, &mut status, libc::WNOHANG) };
+            if rc == pid {
+                return true;
+            }
+            if rc < 0 {
+                let e = std::io::Error::last_os_error();
+                if e.kind() != std::io::ErrorKind::Interrupted {
+                    return true; // ECHILD: not a child of this process
+                }
+            }
+            if std::time::Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+
+    /// The session's PID, for the SIGTERM handler.
+    static SESSION: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+
+    extern "C" fn pass_on(sig: libc::c_int) {
+        let pid = SESSION.load(std::sync::atomic::Ordering::Relaxed);
+        if pid > 0 {
+            // SAFETY: kill(2) is async-signal-safe.
+            unsafe { libc::kill(pid, sig) };
+        }
+    }
+
+    /// Send SIGTERM that reaches this process on to `child`.
+    pub(super) fn forward_termination(child: libc::pid_t) {
+        SESSION.store(child, std::sync::atomic::Ordering::Relaxed);
+        // SAFETY: pass_on only loads an atomic and calls kill(2), both async-signal-safe.
+        unsafe {
+            libc::signal(
+                libc::SIGTERM,
+                pass_on as extern "C" fn(libc::c_int) as libc::sighandler_t,
+            )
+        };
+    }
+
     /// SIGKILL to `pid`.
     pub(super) fn kill(pid: libc::pid_t) {
         // SAFETY: a plain syscall on integers.
@@ -2732,6 +2891,134 @@ pub fn home_dir() -> Result<std::path::PathBuf, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // rivet: verifies REQ-ZW-062
+    #[test]
+    fn the_parent_pid_is_read_after_the_last_parenthesis_of_the_name() {
+        assert_eq!(stat_ppid("4242 (sh) S 4200 4242 4242 0 -1"), Some(4200));
+        // A command name may hold spaces and parentheses, and look like more fields.
+        assert_eq!(stat_ppid("77 (a) S 1 (b) ) R 31 1 1"), Some(31));
+        assert_eq!(stat_ppid("77 (x"), None);
+        assert_eq!(stat_ppid("77 (x) S"), None);
+        assert_eq!(stat_ppid("77 (x) S notapid"), None);
+    }
+
+    /// A process table for `reap_with`: pid -> (parent, alive), and pids that fork a child
+    /// once, before the SIGKILL sent to them lands, and pids that never die.
+    struct Table {
+        procs: std::collections::BTreeMap<i32, (i32, bool)>,
+        forks_once: Vec<i32>,
+        unkillable: Vec<i32>,
+        next: i32,
+    }
+
+    const SUP: i32 = 1000;
+
+    impl Table {
+        fn children(&self) -> Vec<i32> {
+            self.procs
+                .iter()
+                .filter(|(_, (parent, _))| *parent == SUP)
+                .map(|(pid, _)| *pid)
+                .collect()
+        }
+        fn kill(&mut self, pid: i32) {
+            if let Some(i) = self.forks_once.iter().position(|&p| p == pid) {
+                self.forks_once.remove(i);
+                self.next += 1;
+                self.procs.insert(self.next, (pid, true));
+            }
+            if !self.unkillable.contains(&pid)
+                && let Some(p) = self.procs.get_mut(&pid)
+            {
+                p.1 = false;
+            }
+        }
+        /// Reap a dead child; its children are passed to the subreaper.
+        fn reap(&mut self, pid: i32) -> bool {
+            if self.procs.get(&pid).is_some_and(|p| p.1) {
+                return false;
+            }
+            self.procs.remove(&pid);
+            for p in self.procs.values_mut() {
+                if p.0 == pid {
+                    p.0 = SUP;
+                }
+            }
+            true
+        }
+    }
+
+    fn reap_table(t: &mut Table, rounds: usize) -> bool {
+        let t = std::cell::RefCell::new(t);
+        let mut left = rounds;
+        reap_with(
+            &mut || Some(t.borrow().children()),
+            &mut |pid| t.borrow_mut().kill(pid),
+            &mut |pid| t.borrow_mut().reap(pid),
+            &mut || {
+                left = left.saturating_sub(1);
+                left == 0
+            },
+        )
+    }
+
+    // rivet: verifies REQ-ZW-062
+    #[test]
+    fn every_descendant_is_killed_and_reaped_however_deep_and_however_it_forks() {
+        // The session (1) exited; 2 left the group with setsid and has a child 3 with a child
+        // 4; 5 forks once more while being killed.
+        let mut t = Table {
+            procs: [
+                (2, (SUP, true)),
+                (3, (2, true)),
+                (4, (3, true)),
+                (5, (SUP, true)),
+            ]
+            .into_iter()
+            .collect(),
+            forks_once: vec![5],
+            unkillable: vec![],
+            next: 100,
+        };
+        assert!(!reap_table(&mut t, 100), "left: {:?}", t.procs);
+        assert!(t.procs.is_empty(), "{:?}", t.procs);
+        // Nothing to do: no children at all.
+        let mut empty = Table {
+            procs: Default::default(),
+            forks_once: vec![],
+            unkillable: vec![],
+            next: 0,
+        };
+        assert!(!reap_table(&mut empty, 1));
+    }
+
+    // rivet: verifies REQ-ZW-062
+    #[test]
+    fn children_that_cannot_be_listed_are_reported_not_taken_for_none() {
+        let mut killed = 0;
+        let left = reap_with(
+            &mut || None,
+            &mut |_| killed += 1,
+            &mut |_| true,
+            &mut || false,
+        );
+        assert!(left);
+        assert_eq!(killed, 0);
+    }
+
+    // rivet: verifies REQ-ZW-062
+    #[test]
+    fn a_process_that_does_not_die_in_time_is_reported() {
+        let mut t = Table {
+            procs: [(2, (SUP, true)), (3, (SUP, true))].into_iter().collect(),
+            forks_once: vec![],
+            unkillable: vec![2],
+            next: 100,
+        };
+        assert!(reap_table(&mut t, 10));
+        assert_eq!(t.procs.keys().copied().collect::<Vec<_>>(), vec![2]);
+    }
 
     // rivet: verifies REQ-ZW-058
     #[test]

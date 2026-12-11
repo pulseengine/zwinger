@@ -47,6 +47,10 @@ enum Bug {
     EndFromSession,
     /// The end record leaves out `left_running` when the cgroup did not empty.
     LeftRunningDropped,
+    /// The supervisor forks without PR_SET_CHILD_SUBREAPER, so an orphan goes to init.
+    NoSubreaper,
+    /// The supervisor leaves without killing and reaping what the session left.
+    NoReap,
 }
 
 /// cgroup.kill may fail to empty the cgroup within `end_cgroup`'s wait: a process in
@@ -85,6 +89,8 @@ enum Supervisor {
     Waited(Option<Outcome>),
     /// `end_cgroup` returned.
     Measured(Option<Outcome>),
+    /// `reap_orphans` returned.
+    Reaped(Option<Outcome>),
     /// Left with this status.
     Exited(i32),
     /// Killed with SIGKILL.
@@ -95,12 +101,19 @@ enum Supervisor {
 struct State {
     begun: bool,
     start: Start,
+    /// `session_cgroup` returned: with a cgroup (`measured`) or without one.
+    decided: bool,
+    measured: bool,
     /// The cgroup directory exists.
     cgroup: bool,
+    /// `become_subreaper` returned, and whether this process now adopts orphans.
+    subreaper_set: bool,
+    subreaper: bool,
     session: Session,
     in_cgroup: bool,
     confined: bool,
-    /// A process the command left behind, in the session's cgroup.
+    /// A process the command left behind, in the session's cgroup when it has one. It may have
+    /// left the session's process group and session (setsid).
     stray: bool,
     supervisor: Supervisor,
     counters_read: bool,
@@ -113,19 +126,31 @@ struct State {
     left_running: bool,
     end_left_running: bool,
     end_without_supervisor: bool,
+    /// The supervisor left, other than with EXIT_LEFT_RUNNING, while a process of the session
+    /// still ran.
+    exit_with_live: bool,
+    /// reap_orphans ended a process the command left.
+    reaped_stray: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Action {
     Begin(bool),
-    SessionCgroup(bool),
+    /// `Some(true)`: a cgroup; `Some(false)`: none needed; `None`: refused.
+    SessionCgroup(Option<bool>),
+    BecomeSubreaper(bool),
     ForkSession(bool),
     JoinCgroup(bool),
     Confine(bool),
     WriteStart,
     Exec,
     WaitOutcome(bool),
-    EndCgroup { emptied: bool },
+    EndCgroup {
+        emptied: bool,
+    },
+    ReapOrphans {
+        ended: bool,
+    },
     WriteEnd,
     // Not steps: what the kernel and the world do.
     CommandExits,
@@ -141,6 +166,7 @@ impl Action {
         match self {
             Action::Begin(_) => Some("events::begin"),
             Action::SessionCgroup(_) => Some("zwinger::linux::session_cgroup"),
+            Action::BecomeSubreaper(_) => Some("zwinger::linux::become_subreaper"),
             Action::ForkSession(_) => Some("zwinger::linux::fork_session"),
             Action::JoinCgroup(_) => Some("zwinger::linux::join_cgroup"),
             Action::Confine(_) => Some("zwinger::linux::confine"),
@@ -148,6 +174,7 @@ impl Action {
             Action::Exec => Some(".exec"),
             Action::WaitOutcome(_) => Some("zwinger::linux::wait_outcome"),
             Action::EndCgroup { .. } => Some("zwinger::linux::end_cgroup"),
+            Action::ReapOrphans { .. } => Some("zwinger::linux::reap_orphans"),
             Action::WriteEnd => Some("events::write_end"),
             Action::CommandExits
             | Action::CommandLeavesAProcess
@@ -168,6 +195,12 @@ fn alive(s: Session) -> bool {
 /// The supervisor leaves (or dies): PR_SET_PDEATHSIG kills the session, not what it left
 /// behind.
 fn supervisor_gone(s: &mut State, now: Supervisor) {
+    if let Supervisor::Exited(code) = now
+        && code != zwinger::EXIT_LEFT_RUNNING
+        && s.stray
+    {
+        s.exit_with_live = true;
+    }
     s.supervisor = now;
     if alive(s.session) {
         s.session = Session::Gone(KILLED);
@@ -184,6 +217,10 @@ fn refuse(s: &mut State) {
 
 impl Lifecycle {
     fn write_end(&self, s: &mut State) {
+        // main.rs writes one only for a measured session or one that left a process running.
+        if !(s.measured || s.left_running) && self.bug != Bug::EndFromSession {
+            return;
+        }
         // main.rs names the end record from the start record's path, before the fork.
         let Some(name) = (s.start != Start::Absent)
             .then(|| zwinger::events::end_path(Path::new(START)))
@@ -196,7 +233,8 @@ impl Lifecycle {
         }
         if s.ends == 0 {
             s.end_name = name.file_name().and_then(|n| n.to_str()).map(String::from);
-            s.end_before_counters = !s.counters_read;
+            // A session without a cgroup has no counters to read.
+            s.end_before_counters = s.measured && !s.counters_read;
             s.end_with_live = alive(s.session) || s.stray;
             s.end_left_running = s.left_running && self.bug != Bug::LeftRunningDropped;
             s.end_without_supervisor = matches!(s.supervisor, Supervisor::Dead);
@@ -213,7 +251,11 @@ impl Model for Lifecycle {
         vec![State {
             begun: false,
             start: Start::Absent,
+            decided: false,
+            measured: false,
             cgroup: false,
+            subreaper_set: false,
+            subreaper: false,
             session: Session::NotForked,
             in_cgroup: false,
             confined: false,
@@ -227,6 +269,8 @@ impl Model for Lifecycle {
             left_running: false,
             end_left_running: false,
             end_without_supervisor: false,
+            exit_with_live: false,
+            reaped_stray: false,
         }]
     }
 
@@ -237,14 +281,22 @@ impl Model for Lifecycle {
         if main && !s.begun {
             out.extend([Begin(true), Begin(false)]);
         }
-        if main && s.begun && !s.cgroup {
-            out.extend([SessionCgroup(true), SessionCgroup(false)]);
+        if main && s.begun && !s.decided {
+            out.extend([
+                SessionCgroup(Some(true)),
+                SessionCgroup(Some(false)),
+                SessionCgroup(None),
+            ]);
         }
-        if main && s.cgroup && s.session == Session::NotForked {
+        if main && s.decided && !s.subreaper_set {
+            out.extend([BecomeSubreaper(true), BecomeSubreaper(false)]);
+        }
+        if main && s.subreaper_set && s.session == Session::NotForked {
             out.extend([ForkSession(true), ForkSession(false)]);
         }
         // The session.
         match s.session {
+            Session::Forked if !s.measured => out.extend([Confine(true), Confine(false)]),
             Session::Forked => {
                 out.extend([JoinCgroup(true), JoinCgroup(false)]);
                 if self.bug == Bug::ExecBeforeJoin {
@@ -271,13 +323,16 @@ impl Model for Lifecycle {
                 }
                 out.push(WaitOutcome(false));
             }
-            Supervisor::Waited(_) => {
+            Supervisor::Waited(_) if s.measured => {
                 out.extend([EndCgroup { emptied: true }, EndCgroup { emptied: false }]);
                 if self.bug == Bug::EndBeforeCounters && s.ends == 0 {
                     out.push(WriteEnd);
                 }
             }
-            Supervisor::Measured(_) => out.push(WriteEnd),
+            Supervisor::Waited(_) | Supervisor::Measured(_) => {
+                out.extend([ReapOrphans { ended: true }, ReapOrphans { ended: false }]);
+            }
+            Supervisor::Reaped(_) => out.push(WriteEnd),
             _ => {}
         }
         if self.bug == Bug::DoubleWrite
@@ -292,7 +347,10 @@ impl Model for Lifecycle {
         }
         if matches!(
             s.supervisor,
-            Supervisor::Watching | Supervisor::Waited(_) | Supervisor::Measured(_)
+            Supervisor::Watching
+                | Supervisor::Waited(_)
+                | Supervisor::Measured(_)
+                | Supervisor::Reaped(_)
         ) {
             out.push(SupervisorKilled);
         }
@@ -309,11 +367,26 @@ impl Model for Lifecycle {
                     s.start = Start::Empty;
                 }
             }
-            Action::SessionCgroup(ok) => {
-                if ok {
-                    s.cgroup = true;
+            Action::SessionCgroup(made) => {
+                s.decided = true;
+                if let Some(cgroup) = made {
+                    s.measured = cgroup;
+                    s.cgroup = cgroup;
                 } else {
                     // The supervisor refuses: the start record says so; no session, no end.
+                    if s.start == Start::Empty {
+                        s.start = Start::Written;
+                    }
+                    s.supervisor = Supervisor::Exited(78);
+                }
+            }
+            // main.rs: a failure here takes fork_session's error branch.
+            Action::BecomeSubreaper(ok) => {
+                s.subreaper_set = true;
+                if ok {
+                    s.subreaper = self.bug != Bug::NoSubreaper;
+                } else {
+                    s.cgroup = false;
                     if s.start == Start::Empty {
                         s.start = Start::Written;
                     }
@@ -382,12 +455,52 @@ impl Model for Lifecycle {
                 }
                 s.supervisor = Supervisor::Measured(outcome);
             }
+            Action::ReapOrphans { ended } => {
+                let (Supervisor::Waited(outcome) | Supervisor::Measured(outcome)) = s.supervisor
+                else {
+                    return None;
+                };
+                // Only a subreaper's orphans are its children; init adopts the others. A
+                // process that does not die within REAP_WAIT is reported.
+                if self.bug != Bug::NoReap {
+                    // The session itself is a child of this process, live when wait_outcome
+                    // failed, and is killed with the rest.
+                    if alive(s.session) {
+                        if ended {
+                            s.session = Session::Gone(KILLED);
+                        } else {
+                            s.left_running = true;
+                        }
+                    }
+                    if s.subreaper && s.stray {
+                        if ended {
+                            s.stray = false;
+                            s.reaped_stray = true;
+                        } else {
+                            s.left_running = true;
+                        }
+                    }
+                }
+                s.supervisor = Supervisor::Reaped(outcome);
+            }
             Action::WriteEnd => match s.supervisor {
                 // watch: a wait_outcome error refuses before the end record.
-                Supervisor::Measured(None) => supervisor_gone(&mut s, Supervisor::Exited(78)),
-                Supervisor::Measured(Some(outcome)) => {
+                Supervisor::Reaped(None) => {
+                    let code = if s.left_running {
+                        zwinger::EXIT_LEFT_RUNNING
+                    } else {
+                        78
+                    };
+                    supervisor_gone(&mut s, Supervisor::Exited(code));
+                }
+                Supervisor::Reaped(Some(outcome)) => {
                     self.write_end(&mut s);
-                    supervisor_gone(&mut s, Supervisor::Exited(outcome.code()));
+                    let code = if s.left_running {
+                        zwinger::EXIT_LEFT_RUNNING
+                    } else {
+                        outcome.code()
+                    };
+                    supervisor_gone(&mut s, Supervisor::Exited(code));
                 }
                 // Only a planted bug writes from anywhere else.
                 _ => self.write_end(&mut s),
@@ -413,8 +526,14 @@ impl Model for Lifecycle {
                             == START.strip_suffix(".yaml"))
             }),
             Property::always(
-                "the command runs only confined and in its cgroup",
-                |_, s: &State| s.session != Session::Running || (s.confined && s.in_cgroup),
+                "the command runs only confined, and in its cgroup when it has one",
+                |_, s: &State| {
+                    s.session != Session::Running || (s.confined && (s.in_cgroup || !s.measured))
+                },
+            ),
+            Property::always(
+                "run returns only when nothing of the session runs, or says it could not end it",
+                |_, s: &State| !s.exit_with_live,
             ),
             Property::always(
                 "nothing of the session is live after an end record without left_running",
@@ -432,6 +551,13 @@ impl Model for Lifecycle {
             Property::sometimes("an end record says left_running", |_, s: &State| {
                 s.ends == 1 && s.end_left_running
             }),
+            // Reachable: a stray outside any cgroup is ended by the reaper alone.
+            Property::sometimes(
+                "a stray of an unmeasured session is ended",
+                |_, s: &State| {
+                    !s.measured && s.reaped_stray && matches!(s.supervisor, Supervisor::Exited(0))
+                },
+            ),
         ]
     }
 }
@@ -468,7 +594,15 @@ fn each_planted_bug_is_found() {
         (Bug::DoubleWrite, "at most one end record"),
         (
             Bug::ExecBeforeJoin,
-            "the command runs only confined and in its cgroup",
+            "the command runs only confined, and in its cgroup when it has one",
+        ),
+        (
+            Bug::NoSubreaper,
+            "run returns only when nothing of the session runs, or says it could not end it",
+        ),
+        (
+            Bug::NoReap,
+            "run returns only when nothing of the session runs, or says it could not end it",
         ),
         (
             Bug::EndFromSession,
@@ -508,6 +642,10 @@ const NOT_STEPS: &[(&str, &str)] = &[
     (
         "zwinger::linux::ignore_terminal_signals",
         "the model's only supervisor death is SIGKILL",
+    ),
+    (
+        "zwinger::linux::forward_termination",
+        "SIGTERM passed on is one way the session is killed, which the model already has",
     ),
 ];
 

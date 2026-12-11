@@ -22,7 +22,7 @@ zwinger run diagnose.yaml --var workspace=~/git/demo -- AGENT          # a templ
 zwinger check --preset agent-macos --var repo=~/git/demo --var state=~/.agent --var proxy_port=3128
 ```
 
-A refusal exits 78 and never runs the command. The command can exit 78 itself, so a caller that must tell the two apart reads the `zwinger.event.v1` record (`confined` or `refused`, [telemetry](telemetry.md)), not the exit status.
+A refusal exits 78 and never runs the command. The command can exit 78 itself, so a caller that must tell the two apart reads the `zwinger.event.v1` record (`confined` or `refused`, [telemetry](telemetry.md)), not the exit status. On Linux without `network.allow`, `run` returns only after every process the session started has exited; when one is still running five seconds after zwinger killed it, `run` exits 75 instead of the command's status (zwinger#120).
 
 ### Asserting what a session needs: `check --require`
 

@@ -611,6 +611,63 @@ fn unix_socket_outside_the_profile_is_unreachable() {
     );
 }
 
+/// Whether `pid` is a live process: a reaped one has no /proc entry, and a zombie's state is Z.
+fn live(pid: i32) -> bool {
+    std::fs::read_to_string(format!("/proc/{pid}/stat"))
+        .ok()
+        .and_then(|t| t.rsplit_once(')').map(|(_, r)| r.trim_start().to_string()))
+        .is_some_and(|r| !r.starts_with('Z'))
+}
+
+/// A process that leaves the session's process group and session with setsid, from a parent
+/// that exits first, so it is orphaned: its PID is written to `pidfile`.
+fn escape_script(pidfile: &Path) -> String {
+    format!(
+        "( setsid sleep 300 </dev/null >/dev/null 2>&1 & echo $! > {} ) ; exit 3",
+        s(pidfile)
+    )
+}
+
+// rivet: verifies REQ-ZW-062
+#[test]
+fn no_process_of_the_session_outlives_run() {
+    let sc = Scene::new("");
+    // Control: unconfined, the same script leaves its process running.
+    let control = sc.path("w/control");
+    let o = unconfined(&bash(&escape_script(&control)));
+    assert_eq!(o.status.code(), Some(3));
+    let pid: i32 = std::fs::read_to_string(&control)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    let survived = live(pid);
+    // SAFETY: SIGKILL to the control's own process, which this test started.
+    unsafe { libc::kill(pid, libc::SIGKILL) };
+    assert!(
+        survived,
+        "control: the escaped process was not running, so this measures nothing"
+    );
+
+    let pidfile = sc.path("w/pid");
+    let o = sc.run(&bash(&escape_script(&pidfile)));
+    assert_eq!(
+        o.status.code(),
+        Some(3),
+        "{}",
+        String::from_utf8_lossy(&o.stderr)
+    );
+    let pid: i32 = std::fs::read_to_string(&pidfile)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    assert!(
+        !live(pid),
+        "process {pid} of the session still runs after run returned"
+    );
+}
+
 #[test]
 fn exit_status_passes_through() {
     let sc = Scene::new("");

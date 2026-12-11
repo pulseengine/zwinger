@@ -12,7 +12,7 @@ The directory is `ZWINGER_EVENTS_DIR` if set (empty turns events off), else `$XD
 
 ## The end record
 
-Under a delegated cgroup (docs/profile.md, Limits), zwinger's supervisor waits for the session and then writes `<nanos>-<pid>-end.yaml` beside the start event: schema `zwinger.session-end.v1` (warte#223, option A for the end record). It is created new, mode 0600, in one write, by the supervisor outside the session's cgroup and outside every write grant. Fields:
+On Linux without `network.allow`, zwinger's supervisor waits for the session, kills and reaps every process it left (zwinger#120), and, for a session with a cgroup or one that left a process running, writes `<nanos>-<pid>-end.yaml` beside the start event: schema `zwinger.session-end.v1` (warte#223, option A for the end record). It is created new, mode 0600, in one write, by the supervisor outside the session's cgroup and outside every write grant. Fields:
 
 | Field | Meaning |
 |---|---|
@@ -21,9 +21,9 @@ Under a delegated cgroup (docs/profile.md, Limits), zwinger's supervisor waits f
 | `duration_s` | whole seconds from fork to the session's exit |
 | `exit_code` | when the session exited |
 | `signal` | when a signal ended it; an out-of-memory kill is 9 with `oom_kills` of 1 or more |
-| `memory_peak_bytes` | memory.peak (Linux 5.19 and later) |
+| `memory_peak_bytes` | memory.peak (Linux 5.19 and later); left out without a cgroup, as are the other counters |
 | `oom_kills` | `oom_kill` from memory.events |
 | `pids_peak` | pids.peak (Linux 6.1 and later) |
-| `left_running` | `true` when a process of the session was still live as the record was written: cgroup.kill had not emptied the cgroup within one second (a process in uninterruptible sleep dies only when it wakes). The process stays confined and the cgroup is kept. Left out otherwise |
+| `left_running` | `true` when a process of the session was still live as the record was written: cgroup.kill had not emptied the cgroup within one second, or a process the supervisor adopted had not died within five (a process in uninterruptible sleep dies only when it wakes). The process stays confined, a cgroup is kept, and `run` exits 75. Left out otherwise |
 
 A counter the kernel does not offer is left out, never written as 0. A run with a start event and no end record ended without a supervisor that could write one: unmeasured, refused, or the supervisor was killed.
