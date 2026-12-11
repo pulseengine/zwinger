@@ -1656,6 +1656,8 @@ pub struct SessionStats {
     /// process in uninterruptible sleep dies only when it wakes), or its state could not be
     /// read. The cgroup is then kept.
     pub left_running: bool,
+    /// The PIDs left running, as far as they could be listed (zwinger#120).
+    pub left_pids: Vec<i32>,
 }
 
 /// Read `populated` with `read` until it is 0, at most `tries` times with `pause` between
@@ -1817,6 +1819,7 @@ pub fn end_cgroup(session: &Path) -> SessionStats {
         oom_kills: read("memory.events").and_then(|t| keyed(&t, "oom_kill")),
         pids_peak: num("pids.peak"),
         left_running: false,
+        left_pids: Vec::new(),
     };
     let _ = std::fs::write(session.join("cgroup.kill"), "1");
     stats.left_running = still_populated(
@@ -1824,7 +1827,15 @@ pub fn end_cgroup(session: &Path) -> SessionStats {
         50,
         std::time::Duration::from_millis(20),
     );
-    if !stats.left_running {
+    if stats.left_running {
+        stats.left_pids = read("cgroup.procs")
+            .map(|t| {
+                t.split_ascii_whitespace()
+                    .filter_map(|p| p.parse().ok())
+                    .collect()
+            })
+            .unwrap_or_default();
+    } else {
         let _ = std::fs::remove_dir(session);
     }
     stats
@@ -1911,9 +1922,10 @@ pub const REAP_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 /// reap it, round after round, until none is left. A child killed this way passes its own
 /// children to this process, their nearest subreaper, and the next round finds them. Returns
 /// whether a process is still there after `REAP_WAIT`: one in uninterruptible sleep dies only
-/// when it wakes.
+/// when it wakes. `None` when every child is gone; otherwise the PIDs still there, empty when
+/// the children could not be listed.
 #[cfg(target_os = "linux")]
-pub fn reap_orphans() -> bool {
+pub fn reap_orphans() -> Option<Vec<i32>> {
     let deadline = std::time::Instant::now() + REAP_WAIT;
     reap_with(
         &mut sys::children_of_self,
@@ -1925,23 +1937,24 @@ pub fn reap_orphans() -> bool {
 
 /// The loop of `reap_orphans`, over what it is given: `children` lists this process's children,
 /// or `None` when it cannot, `kill` sends SIGKILL, `reap` waits for one and says whether it was
-/// reaped, and `expired` says the time is up. Returns whether children are, or may be, left.
+/// reaped, and `expired` says the time is up. Returns `None` when no child is left, or the
+/// children left: empty when they could not be listed, which is not "none".
 pub fn reap_with(
     children: &mut dyn FnMut() -> Option<Vec<i32>>,
     kill: &mut dyn FnMut(i32),
     reap: &mut dyn FnMut(i32) -> bool,
     expired: &mut dyn FnMut() -> bool,
-) -> bool {
+) -> Option<Vec<i32>> {
     loop {
         // A list that cannot be read is not an empty one.
         let Some(kids) = children() else {
-            return true;
+            return Some(Vec::new());
         };
         if kids.is_empty() {
-            return false;
+            return None;
         }
         if expired() {
-            return true;
+            return Some(kids);
         }
         for &k in &kids {
             kill(k);
@@ -2949,7 +2962,7 @@ mod tests {
         }
     }
 
-    fn reap_table(t: &mut Table, rounds: usize) -> bool {
+    fn reap_table(t: &mut Table, rounds: usize) -> Option<Vec<i32>> {
         let t = std::cell::RefCell::new(t);
         let mut left = rounds;
         reap_with(
@@ -2981,7 +2994,7 @@ mod tests {
             unkillable: vec![],
             next: 100,
         };
-        assert!(!reap_table(&mut t, 100), "left: {:?}", t.procs);
+        assert_eq!(reap_table(&mut t, 100), None, "left: {:?}", t.procs);
         assert!(t.procs.is_empty(), "{:?}", t.procs);
         // Nothing to do: no children at all.
         let mut empty = Table {
@@ -2990,7 +3003,7 @@ mod tests {
             unkillable: vec![],
             next: 0,
         };
-        assert!(!reap_table(&mut empty, 1));
+        assert_eq!(reap_table(&mut empty, 1), None);
     }
 
     // rivet: verifies REQ-ZW-062
@@ -3003,7 +3016,7 @@ mod tests {
             &mut |_| true,
             &mut || false,
         );
-        assert!(left);
+        assert_eq!(left, Some(vec![]));
         assert_eq!(killed, 0);
     }
 
@@ -3016,7 +3029,7 @@ mod tests {
             unkillable: vec![2],
             next: 100,
         };
-        assert!(reap_table(&mut t, 10));
+        assert_eq!(reap_table(&mut t, 10), Some(vec![2]));
         assert_eq!(t.procs.keys().copied().collect::<Vec<_>>(), vec![2]);
     }
 
