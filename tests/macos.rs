@@ -669,7 +669,7 @@ fn refused(extra: &str) {
 // rivet: verifies REQ-ZW-015
 #[test]
 fn unenforceable_profiles_are_refused_end_to_end() {
-    refused("network:\n  allow: [\"github.com\"]\n");
+    refused("network:\n  allow: [\"github.com\"]\n  unix_sockets: \"unfiltered\"\n");
     refused("network:\n  allow_local_binding: true\n");
     // a path the policy cannot quote safely
     refused("deny_read: [\"@/o/q\\\"uote\"]\n");
@@ -1327,4 +1327,185 @@ fn a_file_write_root_can_be_written_but_not_removed_or_replaced() {
         .unwrap();
     let out = String::from_utf8_lossy(&o.stdout).into_owned();
     assert_eq!(out.lines().nth(1), Some("removed"), "{out}");
+}
+
+// ---- network.allow: run serves the proxy outside the session (owner decision zwinger-embed) ----
+
+const ALLOWED: &str = "api.github.com";
+const NOT_ALLOWED: &str = "example.com";
+const CURL: &str = "/usr/bin/curl -sS -o /dev/null --max-time 20";
+
+/// A scene whose profile allows `ALLOWED` through the proxy, with the CA bundle curl reads.
+fn egress_scene() -> Scene {
+    Scene::new(&format!(
+        "read_if_present: [\"/private/etc/ssl\", \"/etc/ssl\"]\nnetwork:\n  allow: [\"{ALLOWED}\"]\n"
+    ))
+}
+
+/// Run `script` under bash in the scene, with events (and so the proxy's audit log) in
+/// `o/events`, outside every grant.
+fn run_egress(sc: &Scene, script: &str) -> Output {
+    let dir = sc.path("o/events");
+    std::fs::create_dir_all(&dir).unwrap();
+    sc.run_env(&bash(script), &[("ZWINGER_EVENTS_DIR", s(&dir))])
+}
+
+/// Every line of every proxy audit log in `o/events`.
+fn proxy_lines(sc: &Scene) -> Vec<serde_json::Value> {
+    let Ok(rd) = std::fs::read_dir(sc.path("o/events")) else {
+        return Vec::new();
+    };
+    rd.filter_map(|e| {
+        let p = e.unwrap().path();
+        p.to_str()?.ends_with(".proxy.jsonl").then_some(p)
+    })
+    .flat_map(|p| {
+        std::fs::read_to_string(p)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect::<Vec<_>>()
+    })
+    .collect()
+}
+
+// rivet: verifies REQ-ZW-054
+#[test]
+fn network_allow_reaches_a_named_host_through_the_proxy_and_nothing_else() {
+    // The control every refusal below depends on: this runner reaches the host unconfined.
+    let control = format!("{CURL} https://{ALLOWED}/zen");
+    assert!(
+        unconfined(&bash(&control)).status.success(),
+        "control: {ALLOWED} unconfined"
+    );
+    let sc = egress_scene();
+    // The named host, through the proxy the session's environment names.
+    let o = run_egress(&sc, &control);
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert!(o.status.success(), "{err}");
+    assert!(err.contains("through the proxy on 127.0.0.1:"), "{err}");
+    assert!(
+        err.contains("proxy serving the session on 127.0.0.1:"),
+        "{err}"
+    );
+    // Another host: the proxy answers 403.
+    let o = run_egress(&sc, &format!("{CURL} https://{NOT_ALLOWED}/"));
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert!(!o.status.success(), "{NOT_ALLOWED} was reached");
+    assert!(err.contains("403"), "{err}");
+    // The allowed name on another port: the proxy answers 403 (exact name and port 443 only).
+    let o = run_egress(&sc, &format!("{CURL} https://{ALLOWED}:8443/"));
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert!(!o.status.success(), "{ALLOWED}:8443 was reached");
+    assert!(err.contains("403"), "{err}");
+    // Around the proxy: Seatbelt refuses a direct connection by name.
+    let o = run_egress(&sc, &format!("{CURL} --noproxy '*' https://{ALLOWED}/zen"));
+    assert!(
+        !o.status.success(),
+        "a direct connection bypassed the proxy"
+    );
+    // Around the proxy by address, the control unconfined first.
+    let remote = "1.1.1.1:443";
+    assert_eq!(probe_unconfined("tcp_connect", remote), Some(0), "control");
+    let dir = sc.path("o/events");
+    let exe = std::env::current_exe().unwrap();
+    let o = sc.run_env(
+        &[
+            s(&exe),
+            "--exact",
+            "probe_entry",
+            "--test-threads=1",
+            "--nocapture",
+        ],
+        &[
+            ("ZWINGER_PROBE", "tcp_connect"),
+            ("ZWINGER_PROBE_ARG", remote),
+            ("ZWINGER_EVENTS_DIR", s(&dir)),
+        ],
+    );
+    assert_eq!(o.status.code(), Some(EPERM), "{remote} around the proxy");
+    // One line per decision, in the log beside the event, outside the session's reach.
+    let lines = proxy_lines(&sc);
+    assert!(
+        lines
+            .iter()
+            .any(|l| l["host"] == ALLOWED && l["verdict"] == "allowed"),
+        "{lines:?}"
+    );
+    assert!(
+        lines
+            .iter()
+            .any(|l| l["host"] == NOT_ALLOWED && l["verdict"] == "refused"),
+        "{lines:?}"
+    );
+    assert!(
+        lines
+            .iter()
+            .any(|l| l["host"] == ALLOWED && l["port"] == 8443 && l["verdict"] == "refused"),
+        "{lines:?}"
+    );
+    let evs: Vec<serde_json::Value> = std::fs::read_dir(sc.path("o/events"))
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .filter(|p| p.extension().is_some_and(|x| x == "yaml"))
+        .map(|p| rivet_yaml::from_str(&std::fs::read_to_string(p).unwrap()).unwrap())
+        .collect();
+    assert!(!evs.is_empty());
+    assert!(evs.iter().all(|e| e["network"] == "proxy"), "{evs:?}");
+}
+
+// rivet: verifies REQ-ZW-054
+#[test]
+fn a_run_without_network_allow_starts_no_proxy() {
+    let sc = Scene::new("");
+    let dir = sc.path("o/events");
+    std::fs::create_dir_all(&dir).unwrap();
+    let o = Command::new(ZWINGER)
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .env("ZWINGER_EVENTS_DIR", s(&dir))
+        .arg("run")
+        .arg(&sc.profile)
+        .arg("--")
+        .args(["/usr/bin/env"])
+        .output()
+        .unwrap();
+    let out = String::from_utf8_lossy(&o.stdout);
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert!(o.status.success(), "{err}");
+    assert!(!out.to_ascii_uppercase().contains("_PROXY="), "{out}");
+    assert!(!err.contains("proxy"), "{err}");
+    assert!(err.contains("network: none"), "{err}");
+    assert!(proxy_lines(&sc).is_empty());
+    let logs = std::fs::read_dir(&dir)
+        .unwrap()
+        .filter(|e| {
+            e.as_ref()
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .ends_with(".proxy.jsonl")
+        })
+        .count();
+    assert_eq!(logs, 0, "a proxy log was created");
+}
+
+// rivet: verifies REQ-ZW-054
+#[test]
+fn network_allow_without_a_place_for_the_audit_log_is_refused() {
+    let sc = egress_scene();
+    let marker = sc.path("w/ran");
+    // Events off: the proxy would have nowhere outside the session to record its decisions.
+    let o = Command::new(ZWINGER)
+        .env("ZWINGER_EVENTS_DIR", "")
+        .args(["run", s(&sc.profile), "--", "/usr/bin/touch", s(&marker)])
+        .output()
+        .unwrap();
+    assert_eq!(o.status.code(), Some(78));
+    assert!(
+        String::from_utf8_lossy(&o.stderr).contains("the proxy's audit log"),
+        "{}",
+        String::from_utf8_lossy(&o.stderr)
+    );
+    assert!(!marker.exists(), "the command ran");
 }

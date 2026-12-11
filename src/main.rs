@@ -656,7 +656,74 @@ fn run(opened: &zwinger::inputs::Opened, path: &Path, cmd: &str, args: &[String]
         }
         None => p,
     };
-    let plan = match zwinger::macos::confine(p, &socket_dir) {
+    // network.allow (REQ-ZW-054, owner decision zwinger-embed): this process forks. The parent
+    // stays outside the session and serves the proxy on a loopback port it bound first; the
+    // child becomes the session, and Seatbelt lets it reach that port and no other address.
+    // The child waits for the parent's word that the proxy serves: if none comes, it refuses
+    // (78) and never execs.
+    let mut egress = None;
+    if !p.network.allow.is_empty() {
+        let prepared = (|| {
+            let log = match &pending {
+                None => {
+                    return Err(
+                        "network.allow: the proxy's audit log is written beside the \
+                                run's event, and events are off or would lie inside a write \
+                                grant; refusing"
+                            .to_string(),
+                    );
+                }
+                Some(pe) => pe.sibling("proxy.jsonl").map_err(|e| {
+                    format!("network.allow: cannot create the proxy's audit log: {e}; refusing")
+                })?,
+            };
+            let policy = zwinger::proxy::Policy::new(&p.network.allow)
+                .map_err(|e| format!("network.allow: {e}"))?;
+            // Everything the session's confinement would refuse, refused before anything starts.
+            zwinger::macos::preflight(p)?;
+            let listener = std::net::TcpListener::bind(("127.0.0.1", 0))
+                .map_err(|e| format!("network.allow: the proxy cannot listen: {e}; refusing"))?;
+            let port = listener
+                .local_addr()
+                .map_err(|e| format!("network.allow: the proxy cannot listen: {e}; refusing"))?
+                .port();
+            let ready =
+                std::io::pipe().map_err(|e| format!("network.allow: pipe: {e}; refusing"))?;
+            let forked = zwinger::macos::fork_supervisor()?;
+            Ok((log, policy, listener, port, ready, forked))
+        })();
+        match prepared {
+            Err(e) => {
+                events::end(
+                    pending,
+                    &Event::refused(Some(p.name.clone()), sha, "network"),
+                );
+                return refuse(&e);
+            }
+            Ok((log, policy, listener, port, (r, w), Some(child))) => {
+                drop(r);
+                drop(pending);
+                return supervise(&p.name, child, listener, port, policy, log, w);
+            }
+            Ok((_, _, listener, port, (r, w), None)) => {
+                drop(listener);
+                drop(w);
+                let mut byte = [0u8; 1];
+                let served = std::io::Read::read(&mut &r, &mut byte).map(|n| n == 1);
+                drop(r);
+                if !matches!(served, Ok(true)) {
+                    events::end(
+                        pending,
+                        &Event::refused(Some(p.name.clone()), sha, "network"),
+                    );
+                    // The parent said why on stderr.
+                    return ExitCode::from(zwinger::EXIT_REFUSED as u8);
+                }
+                egress = Some(port);
+            }
+        }
+    }
+    let plan = match zwinger::macos::confine(p, &socket_dir, egress) {
         Ok(plan) => plan,
         Err(e) => {
             let ev = Event::refused(Some(p.name.clone()), sha, events::category(&e));
@@ -671,9 +738,10 @@ fn run(opened: &zwinger::inputs::Opened, path: &Path, cmd: &str, args: &[String]
             return refuse(&e);
         }
     };
-    let network = match p.network.mode {
-        NetworkMode::None => "none",
-        NetworkMode::Unfiltered => "unfiltered",
+    let network = match (p.network.mode, egress) {
+        (NetworkMode::None, Some(_)) => "proxy",
+        (NetworkMode::None, None) => "none",
+        (NetworkMode::Unfiltered, _) => "unfiltered",
     };
     let ev = Event::confined(
         p.name.clone(),
@@ -691,10 +759,23 @@ fn run(opened: &zwinger::inputs::Opened, path: &Path, cmd: &str, args: &[String]
     events::end(pending, &ev);
     let mut command = std::process::Command::new(cmd);
     let removed = scrub_env(&mut command, &p.env_keep);
-    eprintln!("{}{removed}", zwinger::macos::summary(p, &plan));
+    eprintln!(
+        "{}{removed}",
+        zwinger::macos::summary_with(p, &plan, egress)
+    );
     // Only returns on failure; the session is already confined either way.
     if let Some(d) = &session_tmp {
         command.env(zwinger::sockets::TMP_VAR, d);
+    }
+    if let Some(port) = egress {
+        // Plain HTTP is answered 405 by the proxy, which says why instead of timing out.
+        let url = format!("http://127.0.0.1:{port}");
+        for k in ["HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy"] {
+            command.env(k, &url);
+        }
+        for k in ["NO_PROXY", "no_proxy"] {
+            command.env(k, "localhost,127.0.0.1,::1");
+        }
     }
     let err = command
         .args(args)
@@ -708,6 +789,51 @@ fn run(opened: &zwinger::inputs::Opened, path: &Path, cmd: &str, args: &[String]
     } else {
         126
     })
+}
+
+/// The supervisor of a macOS run with `network.allow`: serve the proxy on the loopback
+/// listener bound before the fork, tell the session it serves, and leave with the session's
+/// exit status. If the proxy cannot start, the session hears nothing, refuses and never
+/// execs; this process refuses too.
+#[cfg(target_os = "macos")]
+fn supervise(
+    name: &str,
+    child: i32,
+    listener: std::net::TcpListener,
+    port: u16,
+    policy: zwinger::proxy::Policy,
+    log: (std::fs::File, std::path::PathBuf),
+    ready: std::io::PipeWriter,
+) -> ExitCode {
+    use std::io::Write;
+    zwinger::macos::ignore_terminal_signals();
+    let (file, path) = log;
+    let audit = zwinger::proxy::AuditLog::start(Box::new(file));
+    let serving = audit.clone();
+    let started = std::thread::Builder::new()
+        .name("proxy".into())
+        .spawn(move || zwinger::proxy::serve_on(listener, policy, serving))
+        .map_err(|e| e.to_string())
+        .and_then(|_| (&ready).write_all(&[1]).map_err(|e| e.to_string()));
+    drop(ready);
+    if let Err(e) = started {
+        let msg = format!("network.allow: the proxy did not start: {e}");
+        eprintln!("zwinger: refused: {msg}");
+        zwinger::macos::wait_session(child);
+        return ExitCode::from(zwinger::EXIT_REFUSED as u8);
+    }
+    eprintln!(
+        "zwinger: {name}: proxy serving the session on 127.0.0.1:{port}, audit log {}",
+        path.display()
+    );
+    let code = zwinger::macos::wait_session(child);
+    if !audit.finish(std::time::Duration::from_secs(2)) {
+        eprintln!(
+            "zwinger: {name}: the proxy's audit log {} was not flushed at the end",
+            path.display()
+        );
+    }
+    ExitCode::from(u8::try_from(code).unwrap_or(1))
 }
 
 /// `check` on macOS is `run` without `sandbox_init` or exec: the same plan and policy.

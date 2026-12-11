@@ -32,7 +32,7 @@ zwinger explain demo.yaml ~/.ssh      # which rule allows or denies a path
 zwinger run demo.yaml -- my-agent     # any agent, and everything it starts, confined
 ```
 
-The demo grants only system directories. A real agent also needs its own binary, its configuration in your home directory and its API host, so add those to `read` and `write`, and set `network.mode: unfiltered` until filtering by host name lands. Linux release archives are listed in a cosign-signed `SHA256SUMS.txt` and carry SLSA provenance; see [verifying a release](docs/releases.md).
+The demo grants only system directories. A real agent also needs its own binary, its configuration in your home directory and its API host, so add those to `read` and `write`, and name the API host in `network.allow`, which `zwinger run` serves through its own proxy on Linux and macOS. Linux release archives are listed in a cosign-signed `SHA256SUMS.txt` and carry SLSA provenance; see [verifying a release](docs/releases.md).
 
 ## Status
 
