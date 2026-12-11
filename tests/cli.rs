@@ -145,8 +145,8 @@ fn check_usage_errors_exit_2() {
 #[test]
 fn run_never_starts_unconfined() {
     // A valid profile none of these runs can enforce, a harmless command: refused on every
-    // platform, with or without a backend (REQ-ZW-001). macOS refuses host names; Linux enforces
-    // them only with events on, for the proxy's audit log, and these runs turn events off.
+    // platform, with or without a backend (REQ-ZW-001). Linux and macOS enforce host names only
+    // with events on, for the proxy's audit log, and these runs turn events off.
     let marker = std::env::temp_dir().join(format!("zwinger-ran-{}", std::process::id()));
     let p = profile("name: \"s\"\nnetwork:\n  allow: [\"example.org\"]\n");
     let o = zwinger(&[

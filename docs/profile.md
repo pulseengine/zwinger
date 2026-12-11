@@ -68,7 +68,7 @@ signals: sandbox            # or self: signals only to the session's own process
 
 network:
   mode: none                 # none (default) or unfiltered (paths confined, network not)
-  allow: []                  # exact host names, port 443, through a proxy (Linux); empty = no egress
+  allow: []                  # exact host names, port 443, through a proxy run serves; empty = no egress
   allow_local_binding: false
   allow_loopback_ports: []   # macOS: TCP ports on this host to connect to under mode none
   unix_sockets: confined     # or unfiltered: AF_UNIX allowed and not confined
@@ -94,7 +94,7 @@ On macOS, Seatbelt enforces it. On Linux, zwinger creates a private user and mou
 
 ## Host names (Linux)
 
-`network.allow` lists exact host names the session may reach on port 443. On Linux, `zwinger run` starts a proxy outside the session that allows those names alone, and runs the session in its own network namespace whose only route is that proxy. docs/linux.md ("Host names") says how, and docs/proxy.md what the proxy refuses. It needs unprivileged user namespaces and events turned on, and is refused with `unix_sockets: unfiltered`. At most 64 hosts, 8192 bytes of names in total. On macOS a non-empty `allow` is still refused; use `allow_loopback_ports` with a separately started `zwinger proxy`.
+`network.allow` lists exact host names the session may reach on port 443. On Linux, `zwinger run` starts a proxy outside the session that allows those names alone, and runs the session in its own network namespace whose only route is that proxy. docs/linux.md ("Host names") says how, and docs/proxy.md what the proxy refuses. It needs unprivileged user namespaces and events turned on, and is refused with `unix_sockets: unfiltered`. At most 64 hosts, 8192 bytes of names in total. On macOS, `zwinger run` starts the same proxy outside the session on an unused 127.0.0.1 port, and Seatbelt lets the session connect to that port and nothing else (docs/proxy.md). It needs events turned on, for the proxy's audit log, and is refused with `unix_sockets: unfiltered`. Seatbelt matches the port on any of this host's addresses, not only 127.0.0.1; the proxy listens on 127.0.0.1 only. The proxy itself is not confined on macOS (on Linux it is).
 
 ## Loopback ports (macOS)
 
