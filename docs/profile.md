@@ -47,7 +47,7 @@ A profile file or a preset may name `{{key}}` placeholders, and `run`, `check` a
 
 Anywhere else, keys included, the profile is refused. Placeholders in comments are ignored. The profile is parsed before the values go in, and each value becomes one string or number, so a value cannot add an entry or a key; values are also limited to letters, digits, space and `. _ - / ~ + @ :`. A path value is absolute or `~/...` with no `.` or `..` segment, a host is an exact name, and a port is 1 to 65535.
 
-A variable fills a slot; it does not widen the profile. A granting entry that becomes `/` is refused. So is a `write`, `write_if_present`, `list` or `unix_socket_dirs` entry that becomes the home directory, or a directory holding a path the profile denies or protects without a placeholder (`~/.ssh`, say). Every refusal exits 78 before anything is confined. The event record carries the sha256 of the filled profile, so the record names what ran.
+A variable fills a slot; it does not widen the profile. A granting entry that becomes `/` is refused. So is a `write`, `write_if_present`, `list` or `unix_socket_dirs` entry that is or holds the home directory, or holds a path the profile denies or protects without a placeholder (`~/.ssh`, say). Each entry is judged as written and as resolved through the symlinks that exist, so a link to `/` or to the home directory does not pass. Every refusal exits 78 before anything is confined. The event record carries the sha256 of the filled profile, so the record names what ran.
 
 A preset given with `--preset NAME` is compiled into zwinger, so it is not checked as a file; the zwinger executable is checked as before.
 

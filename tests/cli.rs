@@ -450,7 +450,7 @@ fn a_var_that_widens_a_template_never_runs() {
         (
             &t,
             vec![format!("repo={parent}"), "port=3128".into()],
-            "denies or protects",
+            "denies or protects|whole file system|holds the home directory",
         ),
         (
             &t,

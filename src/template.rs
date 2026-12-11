@@ -336,36 +336,77 @@ fn check_path(key: &str, value: &str) -> Result<PathBuf, String> {
     Ok(p.to_path_buf())
 }
 
-/// Refuse a filled path that widens the template.
+/// `p` with the longest existing prefix resolved (symlinks followed) and the rest kept, so a
+/// value that reaches / or the home directory through a link is judged where it leads.
+fn resolve_existing(p: &Path) -> PathBuf {
+    let mut head = p.to_path_buf();
+    let mut tail = Vec::new();
+    loop {
+        if let Ok(r) = head.canonicalize() {
+            let mut out = r;
+            for c in tail.iter().rev() {
+                out.push(c);
+            }
+            return normalize(&out);
+        }
+        match (head.file_name().map(|n| n.to_owned()), head.parent()) {
+            (Some(n), Some(parent)) => {
+                tail.push(n);
+                head = parent.to_path_buf();
+            }
+            _ => return p.to_path_buf(),
+        }
+    }
+}
+
+/// Refuse a filled path that widens the template: judged as written and as resolved.
 fn check_widening(key: &str, field: &str, full: &Path, denials: &[PathBuf]) -> Result<(), String> {
     if DENY_PATHS.contains(&field) {
         return Ok(());
     }
-    if full == Path::new("/") {
-        return Err(format!(
-            "--var {key}: {field} entry {} is the whole file system; a variable fills a slot, it \
-             does not widen the profile; refusing",
-            full.display()
-        ));
+    let resolved = resolve_existing(full);
+    let shown = |p: &Path| {
+        if p == full {
+            full.display().to_string()
+        } else {
+            format!("{} (resolves to {})", full.display(), p.display())
+        }
+    };
+    let widens = |what: String| {
+        Err(format!(
+            "--var {key}: {field} entry {what}; a variable fills a slot, it does not widen the \
+             profile; refusing"
+        ))
+    };
+    for p in [full, resolved.as_path()] {
+        if p == Path::new("/") {
+            return widens(format!("{} is the whole file system", shown(p)));
+        }
     }
     if !WIDE_PATHS.contains(&field) {
         return Ok(());
     }
     let home = normalize(&expand_home(Path::new("~/"))?);
-    if full == home {
-        return Err(format!(
-            "--var {key}: {field} entry {} is the home directory; a variable fills a slot, it \
-             does not widen the profile; refusing",
-            full.display()
-        ));
-    }
-    if let Some(d) = denials.iter().find(|d| within(d, full)) {
-        return Err(format!(
-            "--var {key}: {field} entry {} holds {}, which the profile denies or protects; a \
-             variable fills a slot, it does not widen the profile; refusing",
-            full.display(),
-            d.display()
-        ));
+    let homes = [home.clone(), resolve_existing(&home)];
+    let denied: Vec<PathBuf> = denials
+        .iter()
+        .flat_map(|d| [d.clone(), resolve_existing(d)])
+        .collect();
+    for p in [full, resolved.as_path()] {
+        if let Some(h) = homes.iter().find(|h| within(h, p)) {
+            return widens(if h.as_path() == p {
+                format!("{} is the home directory", shown(p))
+            } else {
+                format!("{} holds the home directory {}", shown(p), h.display())
+            });
+        }
+        if let Some(d) = denied.iter().find(|d| within(d, p)) {
+            return widens(format!(
+                "{} holds {}, which the profile denies or protects",
+                shown(p),
+                d.display()
+            ));
+        }
     }
     Ok(())
 }
@@ -451,17 +492,70 @@ mod tests {
         );
     }
 
+    // rivet: verifies REQ-ZW-061
     #[test]
-    fn a_write_value_cannot_hold_a_denied_path() {
+    fn a_write_value_cannot_hold_the_home_directory_even_without_a_denial() {
+        let t = "name: \"t\"\nwrite:\n  - \"{{repo}}\"\n";
         let home = expand_home(Path::new("~/")).unwrap();
-        // A directory above ~/.ssh other than home itself: the home's parent is refused as
-        // well, as the root or as holding ~/.ssh.
         let parent = home.parent().unwrap().display().to_string();
-        let e = refused(T, &[v("repo", &parent), v("host", "h.example")]);
+        let e = refused(t, &[v("repo", &parent)]);
         assert!(
-            e.contains("denies or protects") || e.contains("whole file system"),
+            e.contains("holds the home directory") || e.contains("whole file system"),
             "{e}"
         );
+    }
+
+    // rivet: verifies REQ-ZW-061
+    #[test]
+    fn a_value_is_judged_where_its_symlinks_lead() {
+        let dir = std::env::temp_dir().join(format!("zwinger-tpl-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let to_root = dir.join("root");
+        let to_home = dir.join("home");
+        std::os::unix::fs::symlink("/", &to_root).unwrap();
+        std::os::unix::fs::symlink(expand_home(Path::new("~/")).unwrap(), &to_home).unwrap();
+        let t = "name: \"t\"\nread:\n  - \"{{r}}\"\nwrite:\n  - \"{{w}}\"\n";
+        let ok_dir = dir.display().to_string();
+        let e1 = refused(t, &[v("r", to_root.to_str().unwrap()), v("w", &ok_dir)]);
+        let e2 = refused(t, &[v("r", "/usr"), v("w", to_home.to_str().unwrap())]);
+        // Through a link to / to the home's parent: judged where it leads.
+        let home_parent = expand_home(Path::new("~/"))
+            .unwrap()
+            .parent()
+            .unwrap()
+            .to_path_buf();
+        let via = format!("{}{}", to_root.display(), home_parent.display());
+        let e3 = refused(t, &[v("r", "/usr"), v("w", &via)]);
+        // Below a link into home, a new directory: inside home, so not a widening.
+        let below = format!("{}/zwinger-new/dir", to_home.display());
+        let inside = render("t", t, &[v("r", "/usr"), v("w", &below)]);
+        let fine = render("t", t, &[v("r", "/usr"), v("w", &ok_dir)]);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(
+            e1.contains("whole file system") && e1.contains("resolves to"),
+            "{e1}"
+        );
+        assert!(
+            e2.contains("home directory") && e2.contains("resolves to"),
+            "{e2}"
+        );
+        assert!(e3.contains("resolves to"), "{e3}");
+        assert!(inside.is_ok(), "{inside:?}");
+        assert!(fine.is_ok(), "{fine:?}");
+    }
+
+    #[test]
+    fn a_write_value_cannot_hold_a_denied_path() {
+        let t = "name: \"t\"\nwrite:\n  - \"{{repo}}\"\ndeny_read:\n  - \"/srv/zw/private\"\n\
+                 protect:\n  - \"/srv/zp/config\"\n";
+        let e = refused(t, &[v("repo", "/srv/zw")]);
+        assert!(e.contains("holds /srv/zw/private"), "{e}");
+        let e = refused(t, &[v("repo", "/srv")]);
+        assert!(e.contains("denies or protects"), "{e}");
+        let e = refused(t, &[v("repo", "/srv/zp")]);
+        assert!(e.contains("holds /srv/zp/config"), "{e}");
+        assert!(render("t", t, &[v("repo", "/srv/zw/public")]).is_ok());
     }
 
     #[test]

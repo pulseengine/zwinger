@@ -898,8 +898,8 @@ artifacts:
       are put into the parsed template as single scalars, so a value cannot add an entry or a
       key. A path value is absolute or ~/..., with no . or .. segment; a host is an exact name;
       a port is 1 to 65535. A granting entry that becomes /, and a write, list or socket
-      directory entry that becomes the home directory or holds a path the template denies or
-      protects, is refused. A missing, unknown or repeated variable is refused. Every refusal
+      directory entry that is or holds the home directory, or holds a path the template denies
+      or protects, is refused, judged as written and as resolved through existing symlinks. A missing, unknown or repeated variable is refused. Every refusal
       exits 78 before anything is confined.
     links:
       - type: constraint-satisfies
