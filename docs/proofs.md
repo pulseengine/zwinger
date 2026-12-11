@@ -21,7 +21,7 @@ Three planted bugs must each fail verification. Kani (CBMC) and Verus (Z3) check
 
 ## The supervised session's lifecycle
 
-`tests/session_model.rs` checks a model of a measured session (DD-ZW-038) with [Stateright](https://github.com/stateright/stateright), in every interleaving of the supervisor, the session, the kernel killing the session at any point, a process the command leaves behind (in the cgroup, or out of the process group with `setsid`), sessions with and without a cgroup, and the supervisor killed with SIGKILL. In each of the 437 reachable states:
+`tests/session_model.rs` checks a model of a measured session (DD-ZW-038) with [Stateright](https://github.com/stateright/stateright), in every interleaving of the supervisor, the session, the kernel killing the session at any point, a process the command leaves behind (in the cgroup, or out of the process group with `setsid`), sessions with and without a cgroup, and the supervisor killed with SIGKILL. In each of the 474 reachable states:
 
 - at most one end record is written;
 - the end record is written only after the counters are read;

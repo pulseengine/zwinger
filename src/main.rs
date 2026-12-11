@@ -318,7 +318,9 @@ fn watch(
         }
         Err(e) => return refuse(&e),
     };
-    if let Some(path) = end
+    // The end record is for a measured session, and for any session that left a process
+    // running; an ordinary unmeasured run keeps its single start record.
+    if let Some(path) = end.filter(|_| cgroup.is_some() || stats.left_running)
         && let Some(start) = path
             .file_name()
             .and_then(|n| n.to_str())

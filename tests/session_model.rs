@@ -129,6 +129,8 @@ struct State {
     /// The supervisor left, other than with EXIT_LEFT_RUNNING, while a process of the session
     /// still ran.
     exit_with_live: bool,
+    /// reap_orphans ended a process the command left.
+    reaped_stray: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -215,6 +217,10 @@ fn refuse(s: &mut State) {
 
 impl Lifecycle {
     fn write_end(&self, s: &mut State) {
+        // main.rs writes one only for a measured session or one that left a process running.
+        if !(s.measured || s.left_running) && self.bug != Bug::EndFromSession {
+            return;
+        }
         // main.rs names the end record from the start record's path, before the fork.
         let Some(name) = (s.start != Start::Absent)
             .then(|| zwinger::events::end_path(Path::new(START)))
@@ -264,6 +270,7 @@ impl Model for Lifecycle {
             end_left_running: false,
             end_without_supervisor: false,
             exit_with_live: false,
+            reaped_stray: false,
         }]
     }
 
@@ -468,6 +475,7 @@ impl Model for Lifecycle {
                     if s.subreaper && s.stray {
                         if ended {
                             s.stray = false;
+                            s.reaped_stray = true;
                         } else {
                             s.left_running = true;
                         }
@@ -547,10 +555,7 @@ impl Model for Lifecycle {
             Property::sometimes(
                 "a stray of an unmeasured session is ended",
                 |_, s: &State| {
-                    !s.measured
-                        && s.subreaper
-                        && matches!(s.supervisor, Supervisor::Exited(0))
-                        && s.ends == 1
+                    !s.measured && s.reaped_stray && matches!(s.supervisor, Supervisor::Exited(0))
                 },
             ),
         ]

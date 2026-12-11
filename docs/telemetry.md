@@ -12,7 +12,7 @@ The directory is `ZWINGER_EVENTS_DIR` if set (empty turns events off), else `$XD
 
 ## The end record
 
-On Linux without `network.allow`, zwinger's supervisor waits for the session, kills and reaps every process it left (zwinger#120), and then writes `<nanos>-<pid>-end.yaml` beside the start event: schema `zwinger.session-end.v1` (warte#223, option A for the end record). It is created new, mode 0600, in one write, by the supervisor outside the session's cgroup and outside every write grant. Fields:
+On Linux without `network.allow`, zwinger's supervisor waits for the session, kills and reaps every process it left (zwinger#120), and, for a session with a cgroup or one that left a process running, writes `<nanos>-<pid>-end.yaml` beside the start event: schema `zwinger.session-end.v1` (warte#223, option A for the end record). It is created new, mode 0600, in one write, by the supervisor outside the session's cgroup and outside every write grant. Fields:
 
 | Field | Meaning |
 |---|---|
