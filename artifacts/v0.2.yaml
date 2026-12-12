@@ -934,8 +934,9 @@ artifacts:
       guarantee holds while the session cannot signal the supervisor: Landlock signal scoping
       (ABI 6) or signals: self. Below ABI 6 with signals: sandbox, the gap is already reported
       as "signal scoping (abi 6)", and a supervisor the session killed ends run by a signal,
-      which the caller sees as such. The
-      network.allow path on Linux and the macOS backend are still open in zwinger#120.
+      which the caller sees as such. On macOS a sweeper forked inside the session's sandbox
+      sends the signal (DD-ZW-041); with signals: self it cannot, and that is reported as not
+      enforced.
     links:
       - type: constraint-satisfies
         target: SC-ZW-14
@@ -962,6 +963,33 @@ artifacts:
     links:
       - type: satisfies
         target: REQ-ZW-061
+
+  - id: DD-ZW-041
+    type: design-decision
+    title: "macOS: end a session's leftover processes from a sweeper inside its sandbox"
+    status: implemented
+    release: v0.2.0
+    description: >
+      zwinger#120 on macOS, which has no child subreaper, cgroup or PID namespace.
+    decision: >
+      run forks. The child applies the Seatbelt policy, forks the sweeper, then execs the
+      command. After the command exits, the unconfined supervisor sends the sweeper a snapshot
+      of the user's PIDs, and the sweeper sends each SIGKILL. The policy lets a process signal
+      its own sandbox only, so the kernel decides which PIDs are the session's. The session is
+      over after a pass in which every PID refused the signal; a PID that accepted it or was
+      gone may have forked, so the pass is repeated, for up to five seconds. The supervisor
+      tells zombies apart, which accept signals too. The sweeper reads end-of-file when the
+      supervisor dies, and then ends the session. It starts only if the sandbox already keeps
+      it from signalling the supervisor.
+    rationale: >
+      Measured on macOS: an unprivileged process cannot set an audit session ID to mark the
+      session, and sandbox_check tells only whether a process is sandboxed, not in which
+      sandbox. A signal from inside reached a setsid orphan and no process outside, and two
+      sandboxes with the same profile could not signal each other. A session that kills the
+      sweeper makes run exit 75, never 0.
+    links:
+      - type: satisfies
+        target: REQ-ZW-062
 
   - id: DD-ZW-040
     type: design-decision
