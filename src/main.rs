@@ -865,6 +865,20 @@ fn run(opened: &zwinger::inputs::Opened, path: &Path, cmd: &str, args: &[String]
     // The child waits for the parent's word that the proxy serves: if none comes, it refuses
     // (78) and never execs.
     let mut egress = None;
+    // Every run whose sandbox lets one process of the session signal another forks: the
+    // supervisor has a sweeper inside the sandbox end what the session leaves (zwinger#120).
+    let end = pending.as_ref().and_then(|pe| events::end_path(pe.path()));
+    let (mut sweeper, mut ends) = match zwinger::macos::sweeper_pipes(p) {
+        Ok(Some((s, e))) => (Some(s), Some(e)),
+        Ok(None) => (None, None),
+        Err(e) => {
+            events::end(
+                pending,
+                &Event::refused(Some(p.name.clone()), sha, "backend"),
+            );
+            return refuse(&e);
+        }
+    };
     if !p.network.allow.is_empty() {
         let prepared = (|| {
             let log = match &pending {
@@ -904,11 +918,20 @@ fn run(opened: &zwinger::inputs::Opened, path: &Path, cmd: &str, args: &[String]
                 return refuse(&e);
             }
             Ok((log, policy, listener, port, (r, w), Some(child))) => {
-                drop(r);
+                drop((r, ends));
                 drop(pending);
-                return supervise(&p.name, child, listener, port, policy, log, w);
+                let proxy = Proxy {
+                    listener,
+                    port,
+                    policy,
+                    log,
+                    ready: w,
+                };
+                return supervise(&p.name, child, proxy, sweeper, end);
             }
             Ok((_, _, listener, port, (r, w), None)) => {
+                // The sweeper must see end-of-file when the supervisor dies.
+                drop(sweeper.take());
                 drop(listener);
                 drop(w);
                 let mut byte = [0u8; 1];
@@ -925,6 +948,24 @@ fn run(opened: &zwinger::inputs::Opened, path: &Path, cmd: &str, args: &[String]
                 egress = Some(port);
             }
         }
+    } else if sweeper.is_some() {
+        match zwinger::macos::fork_supervisor() {
+            Err(e) => {
+                events::end(
+                    pending,
+                    &Event::refused(Some(p.name.clone()), sha, "backend"),
+                );
+                return refuse(&e);
+            }
+            Ok(Some(child)) => {
+                drop(ends);
+                drop(pending);
+                let started = std::time::Instant::now();
+                let outcome = zwinger::macos::wait_session(child, false, sweeper.as_mut());
+                return finish(&p.name, outcome, sweeper, end, started);
+            }
+            Ok(None) => drop(sweeper.take()),
+        }
     }
     let plan = match zwinger::macos::confine(p, &socket_dir, egress) {
         Ok(plan) => plan,
@@ -934,6 +975,11 @@ fn run(opened: &zwinger::inputs::Opened, path: &Path, cmd: &str, args: &[String]
             return refuse(&e);
         }
     };
+    if let Some(Err(e)) = ends.take().map(zwinger::macos::start_sweeper) {
+        let ev = Event::refused(Some(p.name.clone()), sha, "backend");
+        events::end(pending, &ev);
+        return refuse(&e);
+    }
     let grants_json = match zwinger::macos::session_grants(&plan).to_json() {
         Ok(g) => g,
         Err(e) => {
@@ -994,6 +1040,16 @@ fn run(opened: &zwinger::inputs::Opened, path: &Path, cmd: &str, args: &[String]
     })
 }
 
+/// What the supervisor of a macOS run with `network.allow` serves, prepared before the fork.
+#[cfg(target_os = "macos")]
+struct Proxy {
+    listener: std::net::TcpListener,
+    port: u16,
+    policy: zwinger::proxy::Policy,
+    log: (std::fs::File, std::path::PathBuf),
+    ready: std::io::PipeWriter,
+}
+
 /// The supervisor of a macOS run with `network.allow`: serve the proxy on the loopback
 /// listener bound before the fork, tell the session it serves, and leave with the session's
 /// exit status. If the proxy cannot start, the session hears nothing, refuses and never
@@ -1002,15 +1058,19 @@ fn run(opened: &zwinger::inputs::Opened, path: &Path, cmd: &str, args: &[String]
 fn supervise(
     name: &str,
     child: i32,
-    listener: std::net::TcpListener,
-    port: u16,
-    policy: zwinger::proxy::Policy,
-    log: (std::fs::File, std::path::PathBuf),
-    ready: std::io::PipeWriter,
+    proxy: Proxy,
+    mut sweeper: Option<zwinger::macos::Sweeper>,
+    end: Option<std::path::PathBuf>,
 ) -> ExitCode {
     use std::io::Write;
-    zwinger::macos::ignore_terminal_signals();
-    let (file, path) = log;
+    let begun = std::time::Instant::now();
+    let Proxy {
+        listener,
+        port,
+        policy,
+        log: (file, path),
+        ready,
+    } = proxy;
     let audit = zwinger::proxy::AuditLog::start(Box::new(file));
     let serving = audit.clone();
     let started = std::thread::Builder::new()
@@ -1022,21 +1082,83 @@ fn supervise(
     if let Err(e) = started {
         let msg = format!("network.allow: the proxy did not start: {e}");
         eprintln!("zwinger: refused: {msg}");
-        zwinger::macos::wait_session(child);
+        let _ = zwinger::macos::wait_session(child, true, None);
         return ExitCode::from(zwinger::EXIT_REFUSED as u8);
     }
     eprintln!(
         "zwinger: {name}: proxy serving the session on 127.0.0.1:{port}, audit log {}",
         path.display()
     );
-    let code = zwinger::macos::wait_session(child);
+    let outcome = zwinger::macos::wait_session(child, true, sweeper.as_mut());
+    let code = finish(name, outcome, sweeper, end, begun);
     if !audit.finish(std::time::Duration::from_secs(2)) {
         eprintln!(
             "zwinger: {name}: the proxy's audit log {} was not flushed at the end",
             path.display()
         );
     }
-    ExitCode::from(u8::try_from(code).unwrap_or(1))
+    code
+}
+
+/// After the session exited: end every process it left (zwinger#120) and leave with its exit
+/// status. When one could not be ended, name the PIDs on stderr and in the end record, and
+/// leave with `EXIT_LEFT_RUNNING`.
+#[cfg(target_os = "macos")]
+fn finish(
+    name: &str,
+    outcome: Result<zwinger::linux::Outcome, String>,
+    sweeper: Option<zwinger::macos::Sweeper>,
+    end: Option<std::path::PathBuf>,
+    started: std::time::Instant,
+) -> ExitCode {
+    use zwinger::linux::Outcome;
+    let left = sweeper.and_then(zwinger::macos::Sweeper::sweep);
+    if let Err(e) = &outcome {
+        eprintln!("zwinger: {name}: {e}");
+    }
+    let Some(left_pids) = left else {
+        let code = outcome.map_or(1, Outcome::code);
+        return ExitCode::from(u8::try_from(code).unwrap_or(1));
+    };
+    let pids: Vec<String> = left_pids.iter().map(i32::to_string).collect();
+    eprintln!(
+        "zwinger: {name}: a process of the session could not be ended (pids: {})",
+        if pids.is_empty() {
+            "not listed".to_string()
+        } else {
+            pids.join(" ")
+        }
+    );
+    if let Some(path) = end
+        && let Some(start) = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .and_then(|n| n.strip_suffix("-end.yaml"))
+    {
+        let (exit_code, signal) = match outcome {
+            Ok(Outcome::Exited(c)) => (Some(c), None),
+            Ok(Outcome::Signalled(s)) => (None, Some(s)),
+            Err(_) => (None, None),
+        };
+        events::write_end(
+            &path,
+            &events::SessionEnd {
+                schema: events::END_SCHEMA,
+                zwinger_version: env!("CARGO_PKG_VERSION"),
+                start: start.to_string(),
+                profile: name.to_string(),
+                duration_s: started.elapsed().as_secs(),
+                exit_code,
+                signal,
+                memory_peak_bytes: None,
+                oom_kills: None,
+                pids_peak: None,
+                left_running: true,
+                left_pids,
+            },
+        );
+    }
+    ExitCode::from(zwinger::EXIT_LEFT_RUNNING as u8)
 }
 
 /// `check` on macOS is `run` without `sandbox_init` or exec: the same plan and policy.

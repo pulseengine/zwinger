@@ -609,6 +609,8 @@ pub fn not_enforced(p: &Profile) -> Vec<&'static str> {
         // Seatbelt's (target self) also matched the process's own children on the macOS runner:
         // signal 0 and SIGTERM to a forked child both succeeded (tests/macos.rs).
         gaps.push("signals to the process's own children (signals = self)");
+        // The sweeper runs in the session's sandbox, so it is held to signals: self as well.
+        gaps.push("ending processes the session leaves running (signals = self)");
     }
     gaps
 }
@@ -779,6 +781,7 @@ pub fn confine(p: &Profile, session_sockets: &Path, egress: Option<u16>) -> Resu
 #[cfg(target_os = "macos")]
 #[allow(unsafe_code)]
 mod enforce {
+    use crate::linux::Outcome;
     use std::ffi::{CStr, CString, c_char};
 
     // libsandbox, re-exported by libSystem (sandbox.h). Deprecated since macOS 10.8, still
@@ -875,36 +878,505 @@ mod enforce {
         }
     }
 
-    /// Wait for `pid` and return its exit status as a shell reports it (128 + signal).
-    pub fn wait(pid: i32) -> i32 {
+    /// What waitpid says about this process's child `pid`: `None` when it has not changed yet.
+    fn poll_child(pid: i32, flags: i32) -> Result<Option<Change>, String> {
         let mut status = 0;
         loop {
             // SAFETY: waitpid writes one int owned by this frame.
-            let rc = unsafe { libc::waitpid(pid, &mut status, 0) };
+            let rc = unsafe { libc::waitpid(pid, &mut status, flags) };
             if rc == pid {
-                break;
+                return Ok(Some(if libc::WIFEXITED(status) {
+                    Change::Ended(Outcome::Exited(libc::WEXITSTATUS(status)))
+                } else if libc::WIFSIGNALED(status) {
+                    Change::Ended(Outcome::Signalled(libc::WTERMSIG(status)))
+                } else {
+                    Change::Stopped
+                }));
             }
-            if rc == -1 && std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted
-            {
-                return 1;
+            if rc == 0 {
+                return Ok(None);
             }
-        }
-        if libc::WIFEXITED(status) {
-            libc::WEXITSTATUS(status)
-        } else if libc::WIFSIGNALED(status) {
-            128 + libc::WTERMSIG(status)
-        } else {
-            1
+            let e = std::io::Error::last_os_error();
+            if e.kind() != std::io::ErrorKind::Interrupted {
+                return Err(format!("waitpid: {e}"));
+            }
         }
     }
 
-    /// Ignore the signals a terminal sends its foreground group, so the process serving the
-    /// proxy outlives the session it serves and reports how it ended.
-    pub fn ignore_terminal_signals() {
+    enum Change {
+        Ended(Outcome),
+        Stopped,
+    }
+
+    /// Wait for `pid` to end.
+    fn wait(pid: i32) -> Result<Outcome, String> {
+        loop {
+            if let Some(Change::Ended(o)) = poll_child(pid, 0)? {
+                return Ok(o);
+            }
+        }
+    }
+
+    /// What the supervisor learned about the sweeper.
+    pub enum Watch {
+        /// Nothing new.
+        On,
+        /// It runs, with this PID: watch that as well.
+        Pid(i32),
+        /// It is gone, or the session interfered with it.
+        Lost,
+    }
+
+    /// One event the supervisor waits for.
+    fn event(ident: usize, filter: i16, fflags: u32) -> libc::kevent {
+        libc::kevent {
+            ident,
+            filter,
+            flags: libc::EV_ADD | libc::EV_CLEAR,
+            fflags,
+            data: 0,
+            udata: std::ptr::null_mut(),
+        }
+    }
+
+    /// Register `e` with the kqueue `kq`.
+    fn register(kq: i32, e: libc::kevent) -> bool {
+        // SAFETY: kevent reads one event owned by this frame.
+        let rc = unsafe { libc::kevent(kq, &e, 1, std::ptr::null_mut(), 0, std::ptr::null()) };
+        rc == 0
+    }
+
+    /// Whether this process is in the foreground of a terminal, so that someone can continue it.
+    fn in_foreground() -> bool {
+        // SAFETY: plain syscalls on integers.
+        unsafe { (0..3).any(|fd| libc::tcgetpgrp(fd) == libc::getpgrp()) }
+    }
+
+    /// Wait for the session `pid` to end. With `follow_stops`, when `pid` stops in the
+    /// foreground of a terminal, stop this process too and continue `pid` when this process is
+    /// continued, so a shell's job control (Ctrl-Z, fg) works on the session as if it were the
+    /// shell's own child. Elsewhere a stopped session must not stop its supervisor.
+    ///
+    /// Meanwhile `check` is called whenever the sweeper wrote or closed its pipe `answers`, and
+    /// (true) every `PING`. Nobody has reason to signal the sweeper, so any signal sent to it
+    /// counts as interference. When the sweeper is lost the session is killed: without it,
+    /// nothing would end the session if this process were killed.
+    pub fn wait_watched(
+        pid: i32,
+        follow_stops: bool,
+        answers: Option<i32>,
+        check: &mut dyn FnMut(bool) -> Watch,
+    ) -> Result<Outcome, String> {
+        let Some(answers) = answers else {
+            return wait(pid);
+        };
+        let kill_session = || {
+            eprintln!(
+                "zwinger: the session signalled the process that ends what it leaves, or that \
+                 process failed; ending the session"
+            );
+            // SAFETY: a plain syscall; pid is this process's unreaped child, so the number
+            // cannot name another process.
+            unsafe { libc::kill(pid, libc::SIGKILL) };
+        };
+        // SAFETY: kqueue takes no arguments.
+        let kq = unsafe { libc::kqueue() };
+        // SIGCHLD keeps its default action (ignored); kqueue still reports it, from here on.
+        // So a change between waitpid and kevent below is not missed.
+        if kq < 0
+            || !register(kq, event(libc::SIGCHLD as usize, libc::EVFILT_SIGNAL, 0))
+            || !register(kq, event(answers as usize, libc::EVFILT_READ, 0))
+        {
+            let e = format!("kqueue: {}", std::io::Error::last_os_error());
+            kill_session();
+            let _ = wait(pid);
+            return Err(e);
+        }
+        // SAFETY: kq is a descriptor this function opened and nothing else uses.
+        let owned = unsafe { <std::os::fd::OwnedFd as std::os::fd::FromRawFd>::from_raw_fd(kq) };
+        let mut look = |ping: bool| -> bool {
+            match check(ping) {
+                Watch::On => true,
+                Watch::Lost => false,
+                Watch::Pid(sweeper) => {
+                    // Asked after the watch is set: had the sweeper been stopped or gone
+                    // before, it does not answer.
+                    register(
+                        kq,
+                        event(
+                            sweeper as usize,
+                            libc::EVFILT_PROC,
+                            libc::NOTE_EXIT | libc::NOTE_SIGNAL,
+                        ),
+                    ) && matches!(check(true), Watch::On)
+                }
+            }
+        };
+        let flags = libc::WNOHANG | if follow_stops { libc::WUNTRACED } else { 0 };
+        let mut watching = true;
+        let mut pinged = std::time::Instant::now();
+        loop {
+            match poll_child(pid, flags)? {
+                Some(Change::Ended(o)) => {
+                    drop(owned);
+                    return Ok(o);
+                }
+                Some(Change::Stopped) => {
+                    if in_foreground() {
+                        // SAFETY: a plain syscall on this process.
+                        unsafe { libc::kill(libc::getpid(), libc::SIGSTOP) };
+                        if watching && !look(true) {
+                            watching = false;
+                            kill_session();
+                        }
+                        // SAFETY: as in kill_session.
+                        unsafe { libc::kill(pid, libc::SIGCONT) };
+                    }
+                    continue;
+                }
+                None => {}
+            }
+            let wait = libc::timespec {
+                tv_sec: PING.as_secs() as libc::time_t,
+                tv_nsec: 0,
+            };
+            let mut got = event(0, 0, 0);
+            // SAFETY: kevent writes at most one event owned by this frame.
+            let n = unsafe { libc::kevent(kq, std::ptr::null(), 0, &mut got, 1, &wait) };
+            let ping = pinged.elapsed() >= PING;
+            if ping {
+                pinged = std::time::Instant::now();
+            }
+            let fine = match got.filter {
+                libc::EVFILT_PROC if n == 1 => false,
+                libc::EVFILT_READ if n == 1 => look(false),
+                _ => !ping || look(true),
+            };
+            if watching && !fine {
+                watching = false;
+                kill_session();
+            }
+        }
+    }
+
+    /// How often the supervisor also asks the sweeper whether it still answers, and how long it
+    /// waits for the answer. Signals sent to the sweeper are reported at once without this.
+    const PING: std::time::Duration = std::time::Duration::from_secs(5);
+    const PONG: std::time::Duration = std::time::Duration::from_secs(10);
+
+    /// Supervisor: continue the sweeper, if the session stopped it.
+    pub fn resume(sweeper: i32) {
+        // SAFETY: a plain syscall; SIGCONT does nothing to a process that is not stopped.
+        unsafe { libc::kill(sweeper, libc::SIGCONT) };
+    }
+
+    /// Supervisor: whether the sweeper answers an order that names no process.
+    pub fn ping(orders: i32, answers: i32) -> bool {
+        order(orders, answers, &[0], std::time::Instant::now() + PONG).is_some()
+    }
+
+    /// Ignore the signals a terminal sends its foreground group, so this process outlives the
+    /// session and reports how it ended. `stop` also ignores SIGTSTP, for the process serving
+    /// the proxy.
+    pub fn ignore_terminal_signals(stop: bool) {
         for sig in [libc::SIGINT, libc::SIGQUIT, libc::SIGTSTP] {
+            if sig == libc::SIGTSTP && !stop {
+                continue;
+            }
             // SAFETY: SIG_IGN installs no handler code.
             unsafe { libc::signal(sig, libc::SIG_IGN) };
         }
+    }
+
+    /// The session's PID, for the SIGTERM handler.
+    static SESSION: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+
+    extern "C" fn pass_on(sig: libc::c_int) {
+        let pid = SESSION.load(std::sync::atomic::Ordering::Relaxed);
+        if pid > 1 {
+            // SAFETY: kill(2) is async-signal-safe.
+            unsafe { libc::kill(pid, sig) };
+        }
+    }
+
+    /// Send SIGTERM that reaches this process on to `child`; 0 stops sending it on, once
+    /// `child` is reaped and its number may name another process.
+    pub fn forward_termination(child: i32) {
+        SESSION.store(child, std::sync::atomic::Ordering::Relaxed);
+        // SAFETY: pass_on only loads an atomic and calls kill(2), both async-signal-safe.
+        unsafe {
+            libc::signal(
+                libc::SIGTERM,
+                pass_on as extern "C" fn(libc::c_int) as libc::sighandler_t,
+            )
+        };
+    }
+
+    /// In the confined session process, before it execs: fork the sweeper (zwinger#120), which
+    /// inherits the session's sandbox and so can signal the session's processes and no others.
+    /// It is orphaned at once, so the command finds no child it did not start. Refused unless
+    /// the sandbox already keeps this process from signalling `supervisor`, which is outside
+    /// it: a sweeper that could would kill the user's other processes.
+    pub fn fork_sweeper(supervisor: i32, orders: i32, answers: i32) -> Result<(), String> {
+        let last = std::io::Error::last_os_error;
+        // SAFETY: signal 0 sends nothing.
+        let rc = unsafe { libc::kill(supervisor, 0) };
+        if rc == 0 || last().raw_os_error() != Some(libc::EPERM) {
+            return Err(
+                "the sandbox does not scope signals to the session, so what it leaves cannot \
+                 be ended; refusing"
+                    .into(),
+            );
+        }
+        // SAFETY: the process has one thread, so each child's copy of the heap is consistent;
+        // every child path ends in _exit.
+        unsafe {
+            match libc::fork() {
+                -1 => Err(format!("fork: {}; refusing", last())),
+                0 => {
+                    // Out of the terminal's foreground group: Ctrl-C must not end the sweeper.
+                    libc::setsid();
+                    match libc::fork() {
+                        -1 => libc::_exit(1),
+                        0 => {
+                            sweeper(orders, answers);
+                            libc::_exit(0)
+                        }
+                        // Before the session goes on, so before any command runs.
+                        pid => {
+                            let told = send(answers, &[pid], None).is_some();
+                            libc::_exit(i32::from(!told))
+                        }
+                    }
+                }
+                pid => match wait(pid) {
+                    Ok(Outcome::Exited(0)) => Ok(()),
+                    _ => Err("the sweeper could not be started; refusing".into()),
+                },
+            }
+        }
+    }
+
+    /// The sweeper: for each order, a list of PIDs, SIGKILL each and answer which accepted it.
+    /// An empty list ends it. End-of-file is the supervisor's death: then end the session.
+    fn sweeper(orders: i32, answers: i32) {
+        // Hold nothing of the caller's open: it may wait for end-of-file on run's output.
+        for fd in 0..OPEN_MAX {
+            if fd != orders && fd != answers {
+                // SAFETY: this process uses no descriptor but the two kept.
+                unsafe { libc::close(fd) };
+            }
+        }
+        // SAFETY: getpid takes no arguments.
+        let me = unsafe { libc::getpid() };
+        while let Some(pids) = recv(orders, None) {
+            if pids.is_empty() {
+                return;
+            }
+            let mut reply = vec![0];
+            for p in pids {
+                if p <= 1 || p == me {
+                    continue;
+                }
+                // SAFETY: the sandbox refuses (EPERM) every process outside the session, as
+                // fork_sweeper checked.
+                if unsafe { libc::kill(p, libc::SIGKILL) } == 0 {
+                    reply.push(p);
+                } else if std::io::Error::last_os_error().raw_os_error() != Some(libc::EPERM) {
+                    reply[0] = 1;
+                }
+            }
+            if send(answers, &reply, None).is_none() {
+                break;
+            }
+        }
+        // No supervisor to list processes: try every PID until two passes in a row find none
+        // that accepts the signal and is not a zombie. The time limit is for a zombie the
+        // sandbox does not let this process recognise and whose parent never reaps it.
+        let (mut clean, mut passes) = (0, 0u32);
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(600);
+        while clean < 2 && std::time::Instant::now() < until {
+            let mut found = false;
+            for p in 2..=PID_MAX {
+                // SAFETY: as above.
+                if p != me && !is_zombie(p) && unsafe { libc::kill(p, libc::SIGKILL) } == 0 {
+                    found = true;
+                }
+            }
+            clean = if found { 0 } else { clean + 1 };
+            passes = passes.saturating_add(1);
+            let pause = if passes < 50 { 20 } else { 1000 };
+            std::thread::sleep(std::time::Duration::from_millis(pause));
+        }
+    }
+
+    /// The most descriptors a process has by default (OPEN_MAX in sys/syslimits.h).
+    const OPEN_MAX: i32 = 10_240;
+
+    /// The largest PID (PID_MAX in xnu's bsd/sys/proc_internal.h).
+    const PID_MAX: i32 = 99_999;
+
+    /// Wait until `fd` is ready for `events`, or `deadline` has passed (false).
+    fn ready(fd: i32, events: i16, deadline: Option<std::time::Instant>) -> bool {
+        loop {
+            let ms = match deadline {
+                None => -1,
+                Some(d) => {
+                    let left = d.saturating_duration_since(std::time::Instant::now());
+                    if left.is_zero() {
+                        return false;
+                    }
+                    i32::try_from(left.as_millis()).unwrap_or(i32::MAX).max(1)
+                }
+            };
+            let mut p = libc::pollfd {
+                fd,
+                events,
+                revents: 0,
+            };
+            // SAFETY: poll reads and writes one pollfd owned by this frame.
+            match unsafe { libc::poll(&mut p, 1, ms) } {
+                1.. => return true,
+                0 => {}
+                _ if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted => {}
+                _ => return false,
+            }
+        }
+    }
+
+    /// Write a length and that many integers to a pipe. `None` on error or past `deadline`.
+    fn send(fd: i32, v: &[i32], deadline: Option<std::time::Instant>) -> Option<()> {
+        let n = i32::try_from(v.len()).ok()?;
+        let bytes: Vec<u8> = std::iter::once(&n)
+            .chain(v)
+            .flat_map(|x| x.to_ne_bytes())
+            .collect();
+        let mut rest = &bytes[..];
+        while !rest.is_empty() {
+            if !ready(fd, libc::POLLOUT, deadline) {
+                return None;
+            }
+            // At most PIPE_BUF: poll reports a pipe writable once that much fits.
+            let len = rest.len().min(libc::PIPE_BUF);
+            // SAFETY: write reads len bytes of a live slice.
+            let rc = unsafe { libc::write(fd, rest.as_ptr().cast(), len) };
+            match usize::try_from(rc) {
+                Ok(n) => rest = &rest[n..],
+                Err(_)
+                    if std::io::Error::last_os_error().kind()
+                        == std::io::ErrorKind::Interrupted => {}
+                Err(_) => return None,
+            }
+        }
+        Some(())
+    }
+
+    /// Read what `send` wrote. `None` on end-of-file, error or past `deadline`.
+    fn recv(fd: i32, deadline: Option<std::time::Instant>) -> Option<Vec<i32>> {
+        let n = usize::try_from(recv_ints(fd, 1, deadline)?[0]).ok()?;
+        if n > PID_MAX as usize + 1 {
+            return None;
+        }
+        recv_ints(fd, n, deadline)
+    }
+
+    fn recv_ints(fd: i32, n: usize, deadline: Option<std::time::Instant>) -> Option<Vec<i32>> {
+        let mut buf = vec![0u8; n * 4];
+        let mut got = 0;
+        while got < buf.len() {
+            if !ready(fd, libc::POLLIN, deadline) {
+                return None;
+            }
+            let rest = &mut buf[got..];
+            // SAFETY: read writes at most rest.len() bytes into a live slice.
+            let rc = unsafe { libc::read(fd, rest.as_mut_ptr().cast(), rest.len()) };
+            match usize::try_from(rc) {
+                Ok(0) => return None,
+                Ok(n) => got += n,
+                Err(_)
+                    if std::io::Error::last_os_error().kind()
+                        == std::io::ErrorKind::Interrupted => {}
+                Err(_) => return None,
+            }
+        }
+        Some(
+            buf.as_chunks::<4>()
+                .0
+                .iter()
+                .map(|b| i32::from_ne_bytes(*b))
+                .collect(),
+        )
+    }
+
+    /// Supervisor: whether the sweeper closed its pipe, that is, died. Call only when no answer
+    /// is due, so that nothing but end-of-file can make the pipe readable.
+    pub fn closed(answers: i32) -> bool {
+        ready(
+            answers,
+            libc::POLLIN,
+            Some(std::time::Instant::now() + std::time::Duration::from_millis(1)),
+        )
+    }
+
+    /// Supervisor: the sweeper's PID, which the session passes on before it runs a command, if
+    /// it has. The sweeper holds the pipe open, so end-of-file may not come when the session
+    /// died before; hence the time limit, which a written PID does not need.
+    pub fn started(answers: i32) -> Option<i32> {
+        let soon = std::time::Instant::now() + std::time::Duration::from_millis(100);
+        recv(answers, Some(soon))?
+            .first()
+            .copied()
+            .filter(|p| *p > 1)
+    }
+
+    /// Supervisor: order one pass over `pids` and take the sweeper's answer.
+    pub fn order(
+        orders: i32,
+        answers: i32,
+        pids: &[i32],
+        deadline: std::time::Instant,
+    ) -> Option<super::Pass> {
+        send(orders, pids, Some(deadline))?;
+        let reply = recv(answers, Some(deadline))?;
+        let (vanished, answered) = reply.split_first()?;
+        Some(super::Pass {
+            answered: answered.to_vec(),
+            vanished: *vanished != 0,
+        })
+    }
+
+    /// Supervisor: tell the sweeper to leave.
+    pub fn dismiss(orders: i32) {
+        let soon = std::time::Instant::now() + std::time::Duration::from_secs(1);
+        let _ = send(orders, &[], Some(soon));
+    }
+
+    /// Every PID, zombies included: one snapshot by the kernel. Not only this user's: a session
+    /// run as root can change its UID.
+    pub fn all_pids() -> Option<Vec<i32>> {
+        /// sys/proc_info.h.
+        const PROC_ALL_PIDS: u32 = 1;
+        let mut buf = vec![0i32; PID_MAX as usize + 1];
+        let size = i32::try_from(buf.len() * 4).ok()?;
+        // SAFETY: proc_listpids writes at most size bytes into buf.
+        let n = unsafe { libc::proc_listpids(PROC_ALL_PIDS, 0, buf.as_mut_ptr().cast(), size) };
+        // This process is always in the list, so an empty one is a failure.
+        let n = usize::try_from(n).ok().filter(|n| *n > 0)? / 4;
+        buf.truncate(n);
+        Some(buf)
+    }
+
+    /// Whether `pid` is a zombie: dead, and not yet reaped by its parent.
+    pub fn is_zombie(pid: i32) -> bool {
+        // SAFETY: proc_bsdinfo is plain data, valid when zeroed.
+        let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
+        let size = std::mem::size_of_val(&info) as i32;
+        // SAFETY: proc_pidinfo writes at most size bytes into info. The argument 1 asks for
+        // zombies too.
+        let n = unsafe {
+            libc::proc_pidinfo(pid, libc::PROC_PIDTBSDINFO, 1, (&raw mut info).cast(), size)
+        };
+        n == size && info.pbi_status == libc::SZOMB
     }
 
     /// Mark every inherited descriptor above 2 close-on-exec: Seatbelt checks opens, not
@@ -932,23 +1404,206 @@ mod enforce {
     }
 }
 
-/// Fork for `network.allow`: `Some(child)` in the parent, which serves the proxy outside the
-/// session, `None` in the child, which becomes the session. Call only while single-threaded.
+/// What one pass of the sweeper over a list of PIDs found (zwinger#120).
+pub struct Pass {
+    /// The PIDs that accepted SIGKILL: processes of the session, zombies included.
+    pub answered: Vec<i32>,
+    /// A PID of the list no longer existed. It may have been a process of the session that
+    /// forked before it exited, so the pass proves nothing.
+    pub vanished: bool,
+}
+
+/// How long the sweep tries to end what the session left.
+pub const SWEEP_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// The loop that ends every process a session left, over what it is given. `candidates` lists
+/// the processes that may belong to the session, in one snapshot, without those that were
+/// already zombies before it; `pass` has the sweeper send each SIGKILL; `zombie` says whether
+/// a PID is one now; `expired` says the time is up. Returns `None` when nothing of the session
+/// runs, or the PIDs still running: empty when they could not be listed, which is not "none".
+///
+/// Only a pass in which every candidate refused the signal counts as clean: a candidate that
+/// accepted it, or was gone, may have forked after the snapshot.
+pub fn sweep_with(
+    candidates: &mut dyn FnMut() -> Option<Vec<i32>>,
+    pass: &mut dyn FnMut(&[i32]) -> Option<Pass>,
+    zombie: &mut dyn FnMut(i32) -> bool,
+    expired: &mut dyn FnMut() -> bool,
+) -> Option<Vec<i32>> {
+    loop {
+        let Some(found) = candidates().and_then(|c| pass(&c)) else {
+            return Some(Vec::new());
+        };
+        if found.answered.is_empty() && !found.vanished {
+            return None;
+        }
+        if expired() {
+            return Some(found.answered.into_iter().filter(|p| !zombie(*p)).collect());
+        }
+    }
+}
+
+/// The session's half of the pipes to the sweeper, until the sweeper has them.
+#[cfg(target_os = "macos")]
+pub struct SweeperEnds {
+    orders: std::io::PipeReader,
+    answers: std::io::PipeWriter,
+    supervisor: i32,
+}
+
+/// The supervisor's half of the pipes to the sweeper.
+#[cfg(target_os = "macos")]
+pub struct Sweeper {
+    orders: std::io::PipeWriter,
+    answers: std::io::PipeReader,
+    state: State,
+}
+
+#[cfg(target_os = "macos")]
+#[derive(Clone, Copy, PartialEq)]
+enum State {
+    Starting,
+    /// With this PID.
+    Running(i32),
+    Lost,
+}
+
+/// Supervisor, before it forks the session: the pipes to the sweeper. `None` with
+/// `signals: self`, under which a sweeper could signal nothing but itself; `not_enforced` says
+/// so.
+#[cfg(target_os = "macos")]
+pub fn sweeper_pipes(p: &Profile) -> Result<Option<(Sweeper, SweeperEnds)>, String> {
+    if p.signals == Signals::OwnProcess {
+        return Ok(None);
+    }
+    let pipe = || std::io::pipe().map_err(|e| format!("pipe: {e}; refusing"));
+    let (orders_r, orders) = pipe()?;
+    let (answers, answers_w) = pipe()?;
+    Ok(Some((
+        Sweeper {
+            orders,
+            answers,
+            state: State::Starting,
+        },
+        SweeperEnds {
+            orders: orders_r,
+            answers: answers_w,
+            supervisor: std::process::id() as i32,
+        },
+    )))
+}
+
+/// Session, confined and about to exec: start the sweeper and tell the supervisor its PID.
+#[cfg(target_os = "macos")]
+pub fn start_sweeper(ends: SweeperEnds) -> Result<(), String> {
+    use std::os::fd::AsRawFd;
+    enforce::fork_sweeper(
+        ends.supervisor,
+        ends.orders.as_raw_fd(),
+        ends.answers.as_raw_fd(),
+    )
+}
+
+#[cfg(target_os = "macos")]
+impl Sweeper {
+    /// While the session runs: the sweeper wrote or closed its pipe, or (`ping`) it is time to
+    /// ask.
+    fn check(&mut self, ping: bool) -> enforce::Watch {
+        use std::os::fd::AsRawFd;
+        let (orders, answers) = (self.orders.as_raw_fd(), self.answers.as_raw_fd());
+        if self.state == State::Starting {
+            // End-of-file is the session's refusal: it has run no command.
+            return match enforce::started(answers) {
+                Some(pid) => {
+                    self.state = State::Running(pid);
+                    enforce::Watch::Pid(pid)
+                }
+                None => enforce::Watch::On,
+            };
+        }
+        let fine = self.state != State::Lost
+            && if ping {
+                enforce::ping(orders, answers)
+            } else {
+                !enforce::closed(answers)
+            };
+        if fine {
+            enforce::Watch::On
+        } else {
+            self.state = State::Lost;
+            enforce::Watch::Lost
+        }
+    }
+
+    /// After the session exited: have the sweeper end what it left, then leave. Returns as
+    /// `sweep_with`. `None` too when the session refused before it started the sweeper, since
+    /// it then ran no command.
+    pub fn sweep(mut self) -> Option<Vec<i32>> {
+        use std::os::fd::AsRawFd;
+        let (orders, answers) = (self.orders.as_raw_fd(), self.answers.as_raw_fd());
+        let _ = self.check(false);
+        match self.state {
+            State::Starting => {
+                enforce::dismiss(orders);
+                return None;
+            }
+            State::Lost => return Some(Vec::new()),
+            // The session may have stopped it. Its pipe is open, so the PID is still its own.
+            State::Running(pid) => enforce::resume(pid),
+        }
+        let deadline = std::time::Instant::now() + SWEEP_WAIT;
+        let left = sweep_with(
+            &mut || {
+                let dead: std::collections::BTreeSet<i32> = enforce::all_pids()?
+                    .into_iter()
+                    .filter(|p| enforce::is_zombie(*p))
+                    .collect();
+                let mut now = enforce::all_pids()?;
+                now.retain(|p| *p > 1 && !dead.contains(p));
+                Some(now)
+            },
+            &mut |pids| enforce::order(orders, answers, pids, deadline),
+            &mut enforce::is_zombie,
+            &mut || {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+                // Short of the deadline, so that the last pass still gets its answer.
+                std::time::Instant::now() + SWEEP_WAIT / 5 >= deadline
+            },
+        );
+        enforce::dismiss(orders);
+        left
+    }
+}
+
+/// Fork the session: `Some(child)` in the parent, which stays outside it as its supervisor,
+/// `None` in the child, which becomes the session. Call only while single-threaded.
 #[cfg(target_os = "macos")]
 pub fn fork_supervisor() -> Result<Option<i32>, String> {
     enforce::fork()
 }
 
-/// Wait for the session and return its exit status (128 + signal when a signal ended it).
+/// Supervisor: wait for the session. It ignores SIGINT and SIGQUIT from the terminal and passes
+/// SIGTERM on to the session. Serving the proxy (`proxy`), it also ignores SIGTSTP; otherwise it
+/// stops and continues with the session, on a terminal. If the session signals its sweeper, the
+/// session is killed.
 #[cfg(target_os = "macos")]
-pub fn wait_session(pid: i32) -> i32 {
-    enforce::wait(pid)
-}
-
-/// The supervisor ignores SIGINT, SIGQUIT and SIGTSTP from the terminal.
-#[cfg(target_os = "macos")]
-pub fn ignore_terminal_signals() {
-    enforce::ignore_terminal_signals()
+pub fn wait_session(
+    pid: i32,
+    proxy: bool,
+    sweeper: Option<&mut Sweeper>,
+) -> Result<crate::linux::Outcome, String> {
+    use std::os::fd::AsRawFd;
+    enforce::ignore_terminal_signals(proxy);
+    enforce::forward_termination(pid);
+    let outcome = match sweeper {
+        None => enforce::wait_watched(pid, false, None, &mut |_| enforce::Watch::On),
+        Some(s) => {
+            let answers = s.answers.as_raw_fd();
+            enforce::wait_watched(pid, !proxy, Some(answers), &mut |ping| s.check(ping))
+        }
+    };
+    enforce::forward_termination(0);
+    outcome
 }
 
 /// The invoking user's home directory from the password database (`getpwuid_r`), never from
@@ -1506,6 +2161,255 @@ mod tests {
         );
     }
 
+    /// A session's processes for `sweep_with`: the sweeper's kill, forks while being killed,
+    /// processes that exit on their own, and zombies nobody reaps.
+    #[derive(Default)]
+    struct Procs {
+        live: Vec<i32>,
+        zombies: Vec<i32>,
+        /// Forks a child just before it is killed, once per entry.
+        forks: Vec<i32>,
+        /// Forks a child and exits between the snapshot and the pass, this many times.
+        hops: usize,
+        unkillable: Vec<i32>,
+        next: i32,
+        passes: usize,
+    }
+
+    impl Procs {
+        fn pass(&mut self, pids: &[i32]) -> Pass {
+            self.passes += 1;
+            if self.hops > 0 {
+                self.hops -= 1;
+                self.live.clear();
+                self.next += 1;
+                self.live.push(self.next);
+            }
+            let mut found = Pass {
+                answered: vec![],
+                vanished: false,
+            };
+            for &p in pids {
+                // 1000 and up: other processes, outside the sandbox (EPERM).
+                if p >= 1000 {
+                    continue;
+                }
+                if self.live.contains(&p) {
+                    if let Some(i) = self.forks.iter().position(|f| *f == p) {
+                        self.forks.remove(i);
+                        self.next += 1;
+                        self.live.push(self.next);
+                    }
+                    if !self.unkillable.contains(&p) {
+                        self.live.retain(|l| *l != p);
+                        self.zombies.push(p);
+                    }
+                    found.answered.push(p);
+                } else if self.zombies.contains(&p) {
+                    found.answered.push(p);
+                } else {
+                    found.vanished = true;
+                }
+            }
+            found
+        }
+    }
+
+    fn sweep_procs(procs: &mut Procs, rounds: usize) -> Option<Vec<i32>> {
+        let t = std::cell::RefCell::new(procs);
+        let mut left = rounds;
+        sweep_with(
+            &mut || {
+                Some(
+                    t.borrow()
+                        .live
+                        .iter()
+                        .copied()
+                        .chain([1000, 1001])
+                        .collect(),
+                )
+            },
+            &mut |pids| Some(t.borrow_mut().pass(pids)),
+            &mut |p| t.borrow().zombies.contains(&p),
+            &mut || {
+                left = left.saturating_sub(1);
+                left == 0
+            },
+        )
+    }
+
+    // rivet: verifies REQ-ZW-062
+    #[test]
+    fn the_sweep_ends_every_process_of_the_session() {
+        // Nothing left: one pass, and it is clean.
+        let mut none = Procs::default();
+        assert_eq!(sweep_procs(&mut none, 10), None);
+        assert_eq!(none.passes, 1);
+        // Two processes, one of which forks while it is killed: the fork is found.
+        let mut t = Procs {
+            live: vec![2, 3],
+            forks: vec![3],
+            next: 10,
+            ..Procs::default()
+        };
+        assert_eq!(sweep_procs(&mut t, 10), None);
+        assert!(t.live.is_empty(), "{:?}", t.live);
+    }
+
+    // rivet: verifies REQ-ZW-062
+    #[test]
+    fn a_process_that_vanished_is_not_taken_for_a_clean_pass() {
+        // Each process forks and exits between the snapshot and the pass, so no PID of the
+        // snapshot answers; only `vanished` shows that something ran.
+        let mut t = Procs {
+            live: vec![2],
+            hops: 3,
+            next: 10,
+            ..Procs::default()
+        };
+        assert_eq!(sweep_procs(&mut t, 10), None);
+        assert!(t.live.is_empty(), "{:?}", t.live);
+        // One that never stops hopping is reported, though no PID can be named.
+        let mut t = Procs {
+            live: vec![2],
+            hops: usize::MAX,
+            next: 10,
+            ..Procs::default()
+        };
+        assert_eq!(sweep_procs(&mut t, 10), Some(vec![]));
+    }
+
+    // rivet: verifies REQ-ZW-062
+    #[test]
+    fn the_sweep_names_what_it_could_not_end_and_not_the_zombies() {
+        let mut t = Procs {
+            live: vec![2, 3],
+            unkillable: vec![2],
+            ..Procs::default()
+        };
+        assert_eq!(sweep_procs(&mut t, 1), Some(vec![2]));
+        assert_eq!(sweep_procs(&mut t, 5), Some(vec![2]));
+        // No list, or no answer from the sweeper: not listed, which is not "none".
+        let clean = || Pass {
+            answered: vec![],
+            vanished: false,
+        };
+        let left = sweep_with(
+            &mut || None,
+            &mut |_| Some(clean()),
+            &mut |_| false,
+            &mut || false,
+        );
+        assert_eq!(left, Some(vec![]));
+        let left = sweep_with(
+            &mut || Some(vec![2]),
+            &mut |_| None,
+            &mut |_| false,
+            &mut || false,
+        );
+        assert_eq!(left, Some(vec![]));
+    }
+
+    // rivet: verifies REQ-ZW-062
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_zombie_is_told_from_a_running_process() {
+        let mut child = std::process::Command::new("/usr/bin/true").spawn().unwrap();
+        let pid = child.id() as i32;
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !enforce::is_zombie(pid) && std::time::Instant::now() < until {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(enforce::is_zombie(pid), "exited and not reaped");
+        assert!(
+            enforce::all_pids().unwrap().contains(&pid),
+            "listed while a zombie"
+        );
+        child.wait().unwrap();
+        assert!(!enforce::is_zombie(pid), "reaped");
+        let me = std::process::id() as i32;
+        assert!(!enforce::is_zombie(me));
+        assert!(enforce::all_pids().unwrap().contains(&me));
+    }
+
+    // rivet: verifies REQ-ZW-062
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn the_session_is_killed_when_its_sweeper_is_gone() {
+        use crate::linux::Outcome;
+        use std::io::Write;
+        use std::os::fd::AsRawFd;
+        // wait_watched reaps it.
+        #[allow(clippy::zombie_processes)]
+        let spawn = |secs: &str| {
+            let child = std::process::Command::new("/bin/sleep")
+                .arg(secs)
+                .spawn()
+                .unwrap();
+            child.id() as i32
+        };
+        // The pipe stays open: the wait ends with the command, promptly.
+        let (answers, sweeper) = std::io::pipe().unwrap();
+        let begun = std::time::Instant::now();
+        let fd = Some(answers.as_raw_fd());
+        let o = enforce::wait_watched(spawn("0.3"), false, fd, &mut |_| enforce::Watch::On);
+        assert_eq!(o, Ok(Outcome::Exited(0)));
+        let took = begun.elapsed();
+        assert!(took < std::time::Duration::from_secs(3), "{took:?}");
+        // The sweeper's end closes while the command runs: the command is killed.
+        let closer = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            drop(sweeper);
+        });
+        let begun = std::time::Instant::now();
+        let o = enforce::wait_watched(spawn("60"), false, fd, &mut |_| {
+            if enforce::closed(answers.as_raw_fd()) {
+                enforce::Watch::Lost
+            } else {
+                enforce::Watch::On
+            }
+        });
+        closer.join().unwrap();
+        assert_eq!(o, Ok(Outcome::Signalled(libc::SIGKILL)));
+        let took = begun.elapsed();
+        assert!(took < std::time::Duration::from_secs(3), "{took:?}");
+        // A signal to the sweeper is seen at once, though it is stopped and continued in one go
+        // and would answer again.
+        let (answers, open) = std::io::pipe().unwrap();
+        let mut stand_in = std::process::Command::new("/bin/sleep")
+            .arg("60")
+            .spawn()
+            .unwrap();
+        let sweeper = stand_in.id() as i32;
+        let signaller = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            for sig in ["-STOP", "-CONT"] {
+                let pid = sweeper.to_string();
+                let sent = std::process::Command::new("/bin/kill")
+                    .args([sig, &pid])
+                    .status();
+                assert!(sent.unwrap().success());
+            }
+        });
+        let begun = std::time::Instant::now();
+        let mut first = true;
+        let fd = Some(answers.as_raw_fd());
+        (&open).write_all(&[0]).unwrap();
+        let o = enforce::wait_watched(spawn("60"), false, fd, &mut |_| {
+            if std::mem::take(&mut first) {
+                enforce::Watch::Pid(sweeper)
+            } else {
+                enforce::Watch::On
+            }
+        });
+        let took = begun.elapsed();
+        signaller.join().unwrap();
+        stand_in.kill().unwrap();
+        stand_in.wait().unwrap();
+        assert_eq!(o, Ok(Outcome::Signalled(libc::SIGKILL)));
+        assert!(took < std::time::Duration::from_secs(3), "{took:?}");
+    }
+
     // rivet: verifies REQ-ZW-049
     #[test]
     fn signals_self_takes_back_the_same_sandbox_rule() {
@@ -1529,6 +2433,10 @@ mod tests {
         );
         // The measured gap is declared: the process's own children stay signallable.
         let gap = "signals to the process's own children (signals = self)";
+        assert!(not_enforced(&profile(&t, "signals: self\n")).contains(&gap));
+        assert!(!not_enforced(&profile(&t, "signals: sandbox\n")).contains(&gap));
+        // rivet: verifies REQ-ZW-062
+        let gap = "ending processes the session leaves running (signals = self)";
         assert!(not_enforced(&profile(&t, "signals: self\n")).contains(&gap));
         assert!(!not_enforced(&profile(&t, "signals: sandbox\n")).contains(&gap));
         assert!(!not_enforced(&profile(&t, "")).contains(&gap));

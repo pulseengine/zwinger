@@ -1509,3 +1509,301 @@ fn network_allow_without_a_place_for_the_audit_log_is_refused() {
     );
     assert!(!marker.exists(), "the command ran");
 }
+
+/// Whether `pid` runs: it exists and is not a zombie waiting for its parent.
+fn live(pid: i32) -> bool {
+    // SAFETY: proc_bsdinfo is plain data, valid when zeroed; proc_pidinfo writes at most its
+    // size. The argument 1 asks for zombies too.
+    let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
+    let size = std::mem::size_of_val(&info) as i32;
+    let n =
+        unsafe { libc::proc_pidinfo(pid, libc::PROC_PIDTBSDINFO, 1, (&raw mut info).cast(), size) };
+    n == size && info.pbi_status != libc::SZOMB
+}
+
+/// A script that leaves a process behind in a session (setsid) of its own, orphaned, with its
+/// PID in `pidfile`, and exits 3. macOS has no setsid(1).
+fn escape_script(pidfile: &Path) -> String {
+    format!(
+        "/usr/bin/perl -MPOSIX -e 'exit 0 if fork; POSIX::setsid(); \
+         open(F, \">\", $ARGV[0].\".new\"); print F \"$$\\n\"; close F; \
+         rename($ARGV[0].\".new\", $ARGV[0]); \
+         close STDIN; close STDOUT; close STDERR; exec \"/bin/sleep\", \"300\"' {0}; \
+         while [ ! -f {0} ]; do /bin/sleep 0.05; done; exit 3",
+        s(pidfile)
+    )
+}
+
+fn read_pid(pidfile: &Path) -> i32 {
+    let text =
+        std::fs::read_to_string(pidfile).unwrap_or_else(|e| panic!("{}: {e}", pidfile.display()));
+    text.trim().parse().unwrap()
+}
+
+/// SIGKILL to a process this test started, so that it outlives no assertion.
+struct Ends(i32);
+impl Drop for Ends {
+    fn drop(&mut self) {
+        if live(self.0) {
+            // SAFETY: a plain syscall; the PID was just seen running.
+            unsafe { libc::kill(self.0, libc::SIGKILL) };
+        }
+    }
+}
+
+// rivet: verifies REQ-ZW-062
+#[test]
+fn no_process_of_the_session_outlives_run_and_no_other_is_touched() {
+    let sc = Scene::new("");
+    // Control: unconfined, the same script leaves its process running. It also stands for the
+    // user's other processes, which the sweep must not reach.
+    let pidfile = sc.path("w/control");
+    let o = unconfined(&bash(&escape_script(&pidfile)));
+    assert_eq!(o.status.code(), Some(3), "{o:?}");
+    let outsider = Ends(read_pid(&pidfile));
+    assert!(live(outsider.0), "control: the escaped process must run");
+
+    let pidfile = sc.path("w/pid");
+    let o = sc.run(&bash(&escape_script(&pidfile)));
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert_eq!(o.status.code(), Some(3), "{err}");
+    let escaped = Ends(read_pid(&pidfile));
+    assert!(!live(escaped.0), "{} outlived run: {err}", escaped.0);
+    assert!(live(outsider.0), "the sweep killed a process outside");
+}
+
+// rivet: verifies REQ-ZW-062
+#[test]
+fn no_process_of_a_session_with_network_allow_outlives_run() {
+    let sc = egress_scene();
+    let pidfile = sc.path("w/pid");
+    let o = run_egress(&sc, &escape_script(&pidfile));
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert_eq!(o.status.code(), Some(3), "{err}");
+    let escaped = Ends(read_pid(&pidfile));
+    assert!(!live(escaped.0), "{} outlived run: {err}", escaped.0);
+}
+
+// rivet: verifies REQ-ZW-062
+#[test]
+fn a_session_dies_with_its_supervisor() {
+    let sc = Scene::new("");
+    let (pidfile, own) = (sc.path("w/pid"), sc.path("w/own"));
+    let script = format!(
+        "echo $$ > {}; ( {} ); exec /bin/sleep 300",
+        s(&own),
+        escape_script(&pidfile)
+    );
+    let mut run = Command::new(ZWINGER)
+        .env("ZWINGER_EVENTS_DIR", "")
+        .arg("run")
+        .arg(&sc.profile)
+        .arg("--")
+        .args(bash(&script))
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let wait_until = |what: &dyn Fn() -> bool| {
+        for _ in 0..200 {
+            if what() {
+                return true;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        false
+    };
+    let up = wait_until(&|| pidfile.exists());
+    let pids = up.then(|| (Ends(read_pid(&own)), Ends(read_pid(&pidfile))));
+    let ran = pids.as_ref().is_some_and(|(a, b)| live(a.0) && live(b.0));
+    run.kill().unwrap();
+    run.wait().unwrap();
+    let (command, escaped) = pids.expect("the session started");
+    assert!(ran, "the session ran before its supervisor was killed");
+    assert!(
+        wait_until(&|| !live(command.0) && !live(escaped.0)),
+        "the session outlived its supervisor"
+    );
+}
+
+/// Run a session that leaves a process behind, then runs `attack` on its sweeper's PID (`$p`)
+/// and stays. Returns run's exit status, its stderr, the end record if any, and the process
+/// left behind.
+fn run_against_the_sweeper(attack: &str) -> (Option<i32>, String, Option<String>, Ends) {
+    let sc = Scene::new("");
+    let dir = sc.path("o/events");
+    std::fs::create_dir_all(&dir).unwrap();
+    let pidfile = sc.path("w/pid");
+    // The sweeper was forked just before the command was execed. Try only the PIDs right
+    // before and after the command's, and none at all if the session could signal its
+    // supervisor, outside it.
+    let script = format!(
+        "kill -0 $PPID 2>/dev/null && exit 9; n=0; p=$(($$-20)); \
+         while [ $p -le $(($$+20)) ]; do if [ $p != $$ ] && kill -0 $p 2>/dev/null; then \
+         t=\"$t $p\"; fi; p=$((p+1)); done; [ -n \"$t\" ] || exit 8; \
+         ( {} ); for p in $t; do {attack}; done; exec /bin/sleep 120",
+        escape_script(&pidfile)
+    );
+    let begun = std::time::Instant::now();
+    let o = Command::new(ZWINGER)
+        .env("ZWINGER_EVENTS_DIR", s(&dir))
+        .arg("run")
+        .arg(&sc.profile)
+        .arg("--")
+        .args(bash(&script))
+        .output()
+        .unwrap();
+    let err = String::from_utf8_lossy(&o.stderr).into_owned();
+    assert!(begun.elapsed().as_secs() < 30, "{:?}", begun.elapsed());
+    assert!(err.contains("ending the session"), "{:?} {err}", o.status);
+    let end = std::fs::read_dir(&dir)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .find(|p| p.to_string_lossy().ends_with("-end.yaml"))
+        .map(|p| std::fs::read_to_string(p).unwrap());
+    (o.status.code(), err, end, Ends(read_pid(&pidfile)))
+}
+
+// The session shares a sandbox with its sweeper, so it can end it. It is then killed: without
+// the sweeper it would outlive a supervisor that is killed, and must not look finished.
+// rivet: verifies REQ-ZW-062
+#[test]
+fn a_session_that_kills_its_sweeper_is_ended_and_reported() {
+    let (code, err, end, _left) = run_against_the_sweeper("kill -9 $p");
+    assert_eq!(code, Some(75), "{err}");
+    assert!(
+        err.contains("could not be ended (pids: not listed)"),
+        "{err}"
+    );
+    let end = end.expect("an end record");
+    assert!(end.contains("left_running: true"), "{end}");
+    assert!(end.contains("signal: 9"), "{end}");
+}
+
+// A stopped sweeper is continued, so nothing is left.
+// rivet: verifies REQ-ZW-062
+#[test]
+fn a_session_that_stops_its_sweeper_is_ended_with_all_it_left() {
+    for attack in ["kill -STOP $p", "kill -STOP $p; kill -CONT $p"] {
+        let (code, err, _, left) = run_against_the_sweeper(attack);
+        assert_eq!(code, Some(128 + 9), "{attack}: {err}");
+        assert!(!live(left.0), "{attack}: {} outlived run: {err}", left.0);
+    }
+}
+
+// A session that stops itself must not stop its supervisor, away from a terminal.
+// rivet: verifies REQ-ZW-062
+#[test]
+fn a_stopped_session_does_not_stop_its_supervisor() {
+    let sc = Scene::new("");
+    let stopped = sc.path("w/stopped");
+    let mut run = Command::new(ZWINGER)
+        .env("ZWINGER_EVENTS_DIR", "")
+        .arg("run")
+        .arg(&sc.profile)
+        .arg("--")
+        .args(bash(&format!("touch {}; kill -STOP $$", s(&stopped))))
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    for _ in 0..200 {
+        if stopped.exists() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    std::thread::sleep(std::time::Duration::from_millis(500));
+    let pid = run.id().to_string();
+    let o = unconfined(&["/bin/ps", "-o", "stat=", "-p", &pid]);
+    run.kill().unwrap();
+    run.wait().unwrap();
+    assert!(stopped.exists(), "the session ran");
+    let stat = String::from_utf8_lossy(&o.stdout).trim().to_string();
+    assert!(!stat.is_empty() && !stat.starts_with('T'), "{stat:?}");
+}
+
+// rivet: verifies REQ-ZW-062
+#[test]
+fn a_root_session_that_changes_its_uid_leaves_nothing() {
+    let sudo = |args: &[&str]| {
+        Command::new("/usr/bin/sudo")
+            .arg("-n")
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    if !sudo(&["/usr/bin/true"]).status.success() {
+        // A developer's Mac asks for a password; the hosted runner does not.
+        assert!(std::env::var_os("CI").is_none(), "CI without sudo -n");
+        eprintln!("skipped: sudo needs a password here");
+        return;
+    }
+    let sc = Scene::new("");
+    let pidfile = sc.path("w/pid");
+    // As escape_script, and the escaped process becomes `nobody` (4294967294).
+    let script = escape_script(&pidfile).replace(
+        "exec \"/bin/sleep\"",
+        "POSIX::setuid(4294967294) or exit 1; exec \"/bin/sleep\"",
+    );
+    assert!(script.contains("setuid"), "{script}");
+    let uid = |pid: i32| {
+        let o = unconfined(&["/bin/ps", "-o", "uid=", "-p", &pid.to_string()]);
+        String::from_utf8_lossy(&o.stdout).trim().to_string()
+    };
+    // Control: without zwinger the process runs on, and under another UID than root's.
+    let control = sc.path("w/control");
+    let o = sudo(&bash(&script.replace(s(&pidfile), s(&control))));
+    assert_eq!(o.status.code(), Some(3), "{o:?}");
+    let pid = read_pid(&control);
+    std::thread::sleep(std::time::Duration::from_millis(200));
+    let ran_as = uid(pid);
+    sudo(&["/bin/kill", "-9", &pid.to_string()]);
+    assert!(
+        !ran_as.is_empty() && ran_as != "0",
+        "control: uid {ran_as:?}"
+    );
+
+    let [sh, c, text] = bash(&script);
+    let o = sudo(&[
+        "/usr/bin/env",
+        "ZWINGER_EVENTS_DIR=",
+        ZWINGER,
+        "run",
+        s(&sc.profile),
+        "--",
+        sh,
+        c,
+        text,
+    ]);
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert_eq!(o.status.code(), Some(3), "{err}");
+    let pid = read_pid(&pidfile);
+    // `live` cannot look at another user's process; ps can.
+    let o = unconfined(&["/bin/ps", "-o", "stat=", "-p", &pid.to_string()]);
+    let stat = String::from_utf8_lossy(&o.stdout).trim().to_string();
+    let left = !stat.is_empty() && !stat.starts_with('Z');
+    if left {
+        sudo(&["/bin/kill", "-9", &pid.to_string()]);
+    }
+    assert!(!left, "{pid} outlived run: {err}");
+}
+
+// The sweeper cannot signal a process of another user, so a session must not get one.
+// rivet: verifies REQ-ZW-062
+#[test]
+fn a_setuid_program_does_not_run_in_a_session() {
+    let sc = Scene::new("");
+    let ps = ["/bin/ps", "-p", "1"];
+    use std::os::unix::fs::PermissionsExt;
+    let mode = std::fs::metadata(ps[0]).unwrap().permissions().mode();
+    assert_ne!(mode & 0o4000, 0, "control: {} is setuid", ps[0]);
+    assert!(unconfined(&ps).status.success(), "control: it runs outside");
+    let o = sc.run(&ps);
+    assert_eq!(
+        o.status.code(),
+        Some(126),
+        "{}",
+        String::from_utf8_lossy(&o.stderr)
+    );
+}
