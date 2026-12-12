@@ -137,7 +137,12 @@ fn run(opened: &zwinger::inputs::Opened, path: &Path, cmd: &str, args: &[String]
                 .map(|pol| (l, pol))
                 .map_err(|e| format!("network.allow: {e}"))
         });
-        let forked = checked.and_then(|c| zwinger::linux::fork_supervisor().map(|f| (c, f)));
+        // The supervisor adopts what the session orphans (zwinger#120), as below.
+        let forked = checked.and_then(|c| {
+            zwinger::linux::become_subreaper()
+                .and_then(|()| zwinger::linux::fork_supervisor())
+                .map(|f| (c, f))
+        });
         match forked {
             Err(e) => {
                 events::end(
@@ -147,7 +152,7 @@ fn run(opened: &zwinger::inputs::Opened, path: &Path, cmd: &str, args: &[String]
                 return refuse(&e);
             }
             Ok((c, zwinger::linux::Forked::Supervisor { child, bridge })) => {
-                return supervise(&p.name, child, &bridge, c.1, c.0);
+                return supervise(&p.name, child, bridge, c.1, c.0);
             }
             Ok((_, zwinger::linux::Forked::Session(b))) => bridge = Some(b),
         }
@@ -365,41 +370,99 @@ fn watch(
 }
 
 /// The supervisor of a run with `network.allow`: receive the socket the session listens on in
-/// its network namespace, confine this process to what the proxy needs, serve the proxy there,
-/// and leave with the session's exit status. If the proxy cannot start, the session never
-/// execs: it waits for `proxy_ready`, and the bridge is shut instead. Once confined, Landlock's
-/// signal scoping keeps this process from signalling the session, so shutting the bridge, not
-/// SIGKILL, is what ends it.
+/// its network namespace, fork the proxy into a process of its own that confines itself and
+/// serves there, wait for the session, then end the proxy and every process the session left
+/// (zwinger#120), and leave with the session's exit status, or `EXIT_LEFT_RUNNING`. This
+/// process stays unconfined so that it can still signal the session; it only waits, kills and
+/// reaps. If the proxy cannot start, the session never execs: it waits for `proxy_ready`, and
+/// reads EOF on the bridge instead, which only the proxy holds once it is forked.
 #[cfg(target_os = "linux")]
 fn supervise(
     name: &str,
     child: i32,
-    bridge: &std::os::unix::net::UnixStream,
+    bridge: std::os::unix::net::UnixStream,
     policy: zwinger::proxy::Policy,
     log: (std::fs::File, std::path::PathBuf),
 ) -> ExitCode {
     use zwinger::linux::{kill_session, wait_session};
-    let status = |code: i32| ExitCode::from(u8::try_from(code).unwrap_or(1));
-    // End the session before it execs: it reads EOF on the bridge and refuses. SIGKILL as
-    // well, which only works while this process is not yet confined.
-    let stop = || {
+    zwinger::linux::ignore_terminal_signals();
+    zwinger::linux::forward_termination(child);
+    // End the session before it execs: it reads EOF on the bridge and refuses; SIGKILL too.
+    let stop = |bridge: &std::os::unix::net::UnixStream| {
         let _ = bridge.shutdown(std::net::Shutdown::Both);
         kill_session(child);
         wait_session(child);
+        let _ = zwinger::linux::reap_orphans();
     };
-    zwinger::linux::ignore_terminal_signals();
-    let listener = match zwinger::linux::receive_listener(bridge) {
+    let listener = match zwinger::linux::receive_listener(&bridge) {
         Ok(Some(l)) => l,
         // The session refused before it listened, and said why.
-        Ok(None) => return status(wait_session(child)),
+        Ok(None) => return ended(name, wait_session(child)),
         Err(e) => {
-            stop();
+            stop(&bridge);
             return refuse(&e);
         }
     };
+    let (stop_r, stop_w) = match std::io::pipe() {
+        Ok(p) => p,
+        Err(e) => {
+            stop(&bridge);
+            return refuse(&format!("network.allow: pipe: {e}; refusing"));
+        }
+    };
+    let proxy = match zwinger::linux::fork_proxy() {
+        Err(e) => {
+            stop(&bridge);
+            return refuse(&e);
+        }
+        Ok(None) => {
+            drop(stop_w);
+            std::process::exit(serve_proxy(name, listener, policy, log, &bridge, stop_r));
+        }
+        Ok(Some(proxy)) => proxy,
+    };
+    drop((listener, stop_r, bridge));
+    let code = wait_session(child);
+    // EOF on the pipe: the proxy flushes its audit log and exits.
+    drop(stop_w);
+    zwinger::linux::reap_proxy(proxy);
+    ended(name, code)
+}
+
+/// After the session: end every process it left behind (zwinger#120), and leave with its exit
+/// status, or `EXIT_LEFT_RUNNING` with the PIDs named when one could not be ended.
+#[cfg(target_os = "linux")]
+fn ended(name: &str, code: i32) -> ExitCode {
+    if let Some(pids) = zwinger::linux::reap_orphans() {
+        let pids: Vec<String> = pids.iter().map(i32::to_string).collect();
+        eprintln!(
+            "zwinger: {name}: a process of the session could not be ended (pids: {})",
+            if pids.is_empty() {
+                "not listed".to_string()
+            } else {
+                pids.join(" ")
+            }
+        );
+        return ExitCode::from(zwinger::EXIT_LEFT_RUNNING as u8);
+    }
+    ExitCode::from(u8::try_from(code).unwrap_or(1))
+}
+
+/// The proxy process of a run with `network.allow`: confine itself to what the proxy needs,
+/// serve on the session's listener, tell the session, and serve until the supervisor closes
+/// `stop`; then flush the audit log. Returns its exit status.
+#[cfg(target_os = "linux")]
+fn serve_proxy(
+    name: &str,
+    listener: std::net::TcpListener,
+    policy: zwinger::proxy::Policy,
+    log: (std::fs::File, std::path::PathBuf),
+    bridge: &std::os::unix::net::UnixStream,
+    stop: std::io::PipeReader,
+) -> i32 {
     if let Err(e) = zwinger::linux::confine_proxy() {
-        stop();
-        return refuse(&e);
+        eprintln!("zwinger: refused: {e}");
+        return zwinger::EXIT_REFUSED;
     }
     let (file, path) = log;
     let audit = zwinger::proxy::AuditLog::start(Box::new(file));
@@ -411,22 +474,23 @@ fn supervise(
         .map_err(|e| e.to_string())
         .and_then(|_| zwinger::linux::proxy_ready(bridge))
     {
-        stop();
-        return refuse(&format!("network.allow: the proxy did not start: {e}"));
+        eprintln!("zwinger: refused: network.allow: the proxy did not start: {e}");
+        return zwinger::EXIT_REFUSED;
     }
     eprintln!(
         "zwinger: {name}: proxy serving the session's 127.0.0.1:{}, audit log {}",
         zwinger::linux::SESSION_PROXY_PORT,
         path.display()
     );
-    let code = wait_session(child);
+    // Block until the supervisor closes its end: the session is over.
+    let _ = std::io::Read::read_to_end(&mut { stop }, &mut Vec::new());
     if !audit.finish(std::time::Duration::from_secs(2)) {
         eprintln!(
             "zwinger: {name}: the proxy's audit log {} was not flushed at the end",
             path.display()
         );
     }
-    status(code)
+    0
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
