@@ -1972,6 +1972,35 @@ pub fn forward_termination(child: i32) {
     sys::forward_termination(child);
 }
 
+/// Supervisor of a run with `network.allow`: fork the proxy into a process of its own
+/// (zwinger#120), so that this process, unconfined, can still signal the session. `Ok(None)` in
+/// the proxy process. Killed when the supervisor dies, as the session is.
+#[cfg(target_os = "linux")]
+pub fn fork_proxy() -> Result<Option<i32>, String> {
+    // fork_with_parent_death needs a single-threaded caller, as in fork_supervisor.
+    let threads = std::fs::read_dir("/proc/self/task")
+        .map(|d| d.count())
+        .map_err(|e| format!("network.allow: reading /proc/self/task: {e}; refusing"))?;
+    if threads != 1 {
+        return Err(format!(
+            "network.allow: the supervisor runs {threads} threads before fork; refusing"
+        ));
+    }
+    match sys::fork_with_parent_death() {
+        Err(e) => Err(format!("network.allow: fork: {e}; refusing")),
+        Ok(0) => Ok(None),
+        Ok(pid) => Ok(Some(pid)),
+    }
+}
+
+/// Supervisor: wait up to two seconds for the proxy to flush its audit log and exit;
+/// `reap_orphans` ends it if it has not.
+#[cfg(target_os = "linux")]
+pub fn reap_proxy(proxy: i32) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    sys::reap_until(proxy, deadline);
+}
+
 /// Supervisor: wait for the session and say how it ended.
 #[cfg(target_os = "linux")]
 pub fn wait_outcome(child: i32) -> Result<Outcome, String> {
@@ -2468,7 +2497,7 @@ mod sys {
     pub(super) fn fork_with_parent_death() -> std::io::Result<libc::pid_t> {
         // SAFETY: getpid takes no arguments.
         let parent = unsafe { libc::getpid() };
-        // SAFETY: the caller is single-threaded (checked by fork_supervisor), so the child's
+        // SAFETY: the caller is single-threaded (checked by fork_supervisor and fork_proxy), so the child's
         // copy of the heap and its locks is consistent.
         let pid = unsafe { libc::fork() };
         if pid < 0 {

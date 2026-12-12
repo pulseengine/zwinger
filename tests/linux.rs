@@ -1921,35 +1921,84 @@ fn network_allow_reaches_a_named_host_through_the_proxy_and_nothing_else() {
 
 // rivet: verifies REQ-ZW-054
 #[test]
-fn the_supervisor_serving_the_proxy_is_itself_confined() {
-    const T: &str = "the_supervisor_serving_the_proxy_is_itself_confined";
+fn the_proxy_runs_confined_in_its_own_process_and_the_supervisor_does_not() {
+    const T: &str = "the_proxy_runs_confined_in_its_own_process_and_the_supervisor_does_not";
     let sc = Scene::new(&format!("network:\n  allow: [\"{ALLOWED}\"]\n"));
     if egress_unavailable(&sc, T) {
         return;
     }
-    // The session names its parent, the supervisor, and waits while the test reads it.
+    // The session names its parent, the supervisor, and itself, and waits while the test reads.
     let marker = sc.path("w/ppid");
     let mut child = Command::new(ZWINGER)
         .env("ZWINGER_EVENTS_DIR", s(&sc.path("o/events")))
         .args(["run", s(&sc.profile), "--"])
-        .args(bash(&format!("echo $PPID > {}; sleep 5", s(&marker))))
+        .args(bash(&format!("echo $PPID $$ > {}; sleep 5", s(&marker))))
         .spawn()
         .unwrap();
-    let mut ppid = String::new();
+    let mut ids = String::new();
     for _ in 0..100 {
-        ppid = std::fs::read_to_string(&marker).unwrap_or_default();
-        if !ppid.trim().is_empty() {
+        ids = std::fs::read_to_string(&marker).unwrap_or_default();
+        if ids.ends_with('\n') {
             break;
         }
         std::thread::sleep(std::time::Duration::from_millis(50));
     }
-    let status = std::fs::read_to_string(format!("/proc/{}/status", ppid.trim()));
+    let (sup, session) = ids.trim().split_once(' ').expect("the session's pids");
+    let status = |pid: &str| std::fs::read_to_string(format!("/proc/{pid}/status"));
+    let children: Vec<String> = std::fs::read_dir(format!("/proc/{sup}/task"))
+        .unwrap()
+        .flat_map(|t| std::fs::read_to_string(t.unwrap().path().join("children")))
+        .flat_map(|c| c.split_whitespace().map(String::from).collect::<Vec<_>>())
+        .filter(|c| c != session)
+        .collect();
+    let sup_status = status(sup);
+    let proxy_status = children.first().map(|p| status(p));
     child.kill().ok();
     child.wait().unwrap();
-    let status = status.expect("the supervisor's /proc status");
-    assert_eq!(ppid.trim(), child.id().to_string(), "the session's parent");
-    assert!(status.contains("NoNewPrivs:\t1"), "{status}");
-    assert!(status.contains("Seccomp:\t2"), "{status}");
+    assert_eq!(sup, child.id().to_string(), "the session's parent");
+    assert_eq!(
+        children.len(),
+        1,
+        "the supervisor's children besides the session: {children:?}"
+    );
+    let proxy = proxy_status.unwrap().expect("the proxy's /proc status");
+    assert!(proxy.contains("NoNewPrivs:\t1"), "{proxy}");
+    assert!(proxy.contains("Seccomp:\t2"), "{proxy}");
+    // Unconfined, so that it can still end the session and what it leaves (zwinger#120).
+    let sup_status = sup_status.expect("the supervisor's /proc status");
+    assert!(sup_status.contains("Seccomp:\t0"), "{sup_status}");
+}
+
+// rivet: verifies REQ-ZW-062
+#[test]
+fn no_process_of_a_session_with_network_allow_outlives_run() {
+    const T: &str = "no_process_of_a_session_with_network_allow_outlives_run";
+    let sc = Scene::new(&format!("network:\n  allow: [\"{ALLOWED}\"]\n"));
+    if egress_unavailable(&sc, T) {
+        return;
+    }
+    let pidfile = sc.path("w/pid");
+    let o = Command::new(ZWINGER)
+        .env("ZWINGER_EVENTS_DIR", s(&sc.path("o/events")))
+        .args(["run", s(&sc.profile), "--"])
+        .args(bash(&escape_script(&pidfile)))
+        .output()
+        .unwrap();
+    assert_eq!(
+        o.status.code(),
+        Some(3),
+        "{}",
+        String::from_utf8_lossy(&o.stderr)
+    );
+    let pid: i32 = std::fs::read_to_string(&pidfile)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    assert!(
+        !live(pid),
+        "process {pid} of the session still runs after run returned"
+    );
 }
 
 // rivet: verifies REQ-ZW-054

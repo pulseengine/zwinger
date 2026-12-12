@@ -638,11 +638,14 @@ artifacts:
       With network.allow, zwinger run forks. The child unshares a user and network namespace,
       brings up lo, listens on 127.0.0.1:3128 there and passes that socket to the parent over a
       socket pair; it then confines itself (Landlock TCP connect to 3128 only, no bind) and execs
-      only after the parent reports the proxy serving. The parent confines itself to what the
-      proxy needs (read-only system trees without execute, no writes, TCP connect to 443 and 53,
-      signals scoped to itself, the seccomp filter with every family allowed) and serves the
-      proxy on the passed socket, connecting out from the host's network. The session dies with
-      the supervisor (PR_SET_PDEATHSIG). The audit log is a file beside the run's event.
+      only after the proxy reports serving. The parent, the supervisor, forks the proxy into a
+      process of its own (zwinger#120), which confines itself to what the proxy needs (read-only
+      system trees without execute, no writes, TCP connect to 443 and 53, signals scoped to
+      itself, the seccomp filter with every family allowed) and serves on the passed socket,
+      connecting out from the host's network. The supervisor stays unconfined, reads nothing
+      from the session, and only waits, kills and reaps, so it can end what the session leaves
+      (REQ-ZW-062). The session and the proxy die with the supervisor (PR_SET_PDEATHSIG). The
+      audit log is a file beside the run's event.
     rationale: >
       The namespace closes address and port by construction: the session has no route but
       loopback, where only the proxy listens. Passing the socket puts no code in the session's
@@ -919,8 +922,9 @@ artifacts:
     release: v0.2.0
     description: >
       zwinger#120, asked by an embedding tool that runs git on the session's worktree once run
-      returns. On Linux without network.allow, run forks and stays outside the session as its
-      supervisor, set as a child subreaper (PR_SET_CHILD_SUBREAPER) before the fork, so a
+      returns. On Linux, run forks and stays outside the session as its supervisor (with
+      network.allow, the proxy runs in a third, confined process, so the supervisor stays
+      unconfined), set as a child subreaper (PR_SET_CHILD_SUBREAPER) before the fork, so a
       process that leaves the session's process group or session with setsid or setpgid is
       still adopted by the supervisor when its parent exits. After the session exits, the
       supervisor kills (SIGKILL) and reaps every child, round after round, until none is left;
