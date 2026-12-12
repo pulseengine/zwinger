@@ -18,11 +18,11 @@ The policy starts from `(deny default)` and a small base, every entry documented
 - **The session** is a fork of it, which applies the policy and execs the command.
 - **The sweeper** is forked inside the sandbox before the command is execed. Seatbelt lets a process signal its own sandbox and nothing else, and two sessions are two sandboxes even with the same profile. So only the session's processes accept its signal.
 
-When the command exits, the supervisor lists the user's processes and the sweeper sends each SIGKILL. The supervisor repeats this until every process in the list refuses the signal. A process that vanished in between may have forked first, so that round does not count. After five seconds `run` gives up and exits 75, with the PIDs on stderr and in the end record. If the supervisor itself is killed, the sweeper ends the session.
+When the command exits, the supervisor lists every process and the sweeper sends each SIGKILL. The supervisor repeats this until every process in the list refuses the signal. A process that vanished in between may have forked first, so that round does not count. After five seconds `run` gives up and exits 75, with the PIDs on stderr and in the end record. If the supervisor itself is killed, the sweeper ends the session.
 
 Limits:
 
-- The session can kill the sweeper, since they share a sandbox. `run` then exits 75 ("not listed"); it never reports the session as ended.
+- The session can kill or stop the sweeper, since they share a sandbox. The supervisor notices (a stopped sweeper within about 15 seconds), kills the command and exits 75 ("not listed"); it never reports the session as ended. If the supervisor is itself killed before it notices, the session runs on.
 - With `signals: self` the sweeper could signal nothing, so none is started and the command is execed in place. `check` and the start record list "ending processes the session leaves running" as not enforced.
 - The sweeper cannot signal another user's process. Seatbelt refuses to exec setuid programs, so the session cannot start one (tests/macos.rs).
 - zwinger refuses (exit 78) when the sandboxed process can still signal the supervisor, since a sweeper there would reach the user's other processes.

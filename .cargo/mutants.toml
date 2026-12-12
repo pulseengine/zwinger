@@ -60,7 +60,7 @@ exclude_re = [
     # The macOS half of the same: cfg'd out on the Linux mutants job, and never to be mutated on
     # a Mac, where a mutant could turn SIGKILL on the user's processes. Its loop, sweep_with, is
     # gated against a fake process table; the rest is checked end to end by tests/macos.rs.
-    'macos.rs.*\b(sweeper_pipes|start_sweeper|Sweeper::sweep)\b',
+    'macos.rs.*\b(sweeper_pipes|start_sweeper|Sweeper::check|Sweeper::sweep)\b',
     # cfg'd out on the Linux mutants job: macOS's home_dir (tested on the macOS runner by
     # src/profile.rs a_leading_tilde_...) and the fallback for platforms with no backend. The
     # decision both backends share, passwd_found, is gated.

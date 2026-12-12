@@ -878,35 +878,156 @@ mod enforce {
         }
     }
 
-    /// Wait for `pid` to end. With `follow_stops`, stop this process when `pid` stops and
-    /// continue `pid` when this process is continued, so a shell's job control (Ctrl-Z, fg)
-    /// works on the session as if it were the shell's own child.
-    pub fn wait(pid: i32, follow_stops: bool) -> Result<Outcome, String> {
-        let flags = if follow_stops { libc::WUNTRACED } else { 0 };
+    /// What waitpid says about this process's child `pid`: `None` when it has not changed yet.
+    fn poll_child(pid: i32, flags: i32) -> Result<Option<Change>, String> {
         let mut status = 0;
         loop {
             // SAFETY: waitpid writes one int owned by this frame.
             let rc = unsafe { libc::waitpid(pid, &mut status, flags) };
             if rc == pid {
-                if libc::WIFEXITED(status) {
-                    return Ok(Outcome::Exited(libc::WEXITSTATUS(status)));
-                }
-                if libc::WIFSIGNALED(status) {
-                    return Ok(Outcome::Signalled(libc::WTERMSIG(status)));
-                }
-                // SAFETY: plain syscalls on integers; pid is this process's unreaped child, so
-                // the number cannot name another process.
-                unsafe {
-                    libc::kill(libc::getpid(), libc::SIGSTOP);
-                    libc::kill(pid, libc::SIGCONT);
-                }
-                continue;
+                return Ok(Some(if libc::WIFEXITED(status) {
+                    Change::Ended(Outcome::Exited(libc::WEXITSTATUS(status)))
+                } else if libc::WIFSIGNALED(status) {
+                    Change::Ended(Outcome::Signalled(libc::WTERMSIG(status)))
+                } else {
+                    Change::Stopped
+                }));
+            }
+            if rc == 0 {
+                return Ok(None);
             }
             let e = std::io::Error::last_os_error();
-            if rc == -1 && e.kind() != std::io::ErrorKind::Interrupted {
+            if e.kind() != std::io::ErrorKind::Interrupted {
                 return Err(format!("waitpid: {e}"));
             }
         }
+    }
+
+    enum Change {
+        Ended(Outcome),
+        Stopped,
+    }
+
+    /// Wait for `pid` to end.
+    fn wait(pid: i32) -> Result<Outcome, String> {
+        loop {
+            if let Some(Change::Ended(o)) = poll_child(pid, 0)? {
+                return Ok(o);
+            }
+        }
+    }
+
+    /// Wait for the session `pid` to end. With `follow_stops`, stop this process when `pid`
+    /// stops and continue `pid` when this process is continued, so a shell's job control
+    /// (Ctrl-Z, fg) works on the session as if it were the shell's own child.
+    ///
+    /// Meanwhile `check` is called whenever the sweeper wrote or closed its pipe `answers`, and
+    /// every `PING`. When it says the sweeper is gone, the session is killed: without a
+    /// sweeper, nothing would end it if this process were killed.
+    pub fn wait_watched(
+        pid: i32,
+        follow_stops: bool,
+        answers: Option<i32>,
+        check: &mut dyn FnMut(bool) -> bool,
+    ) -> Result<Outcome, String> {
+        let fail = |what: &str| format!("{what}: {}", std::io::Error::last_os_error());
+        let Some(answers) = answers else {
+            return wait(pid);
+        };
+        let event = |ident: usize, filter: i16| libc::kevent {
+            ident,
+            filter,
+            flags: libc::EV_ADD | libc::EV_CLEAR,
+            fflags: 0,
+            data: 0,
+            udata: std::ptr::null_mut(),
+        };
+        // SIGCHLD keeps its default action (ignored); kqueue still reports it, from here on.
+        // So a change between waitpid and kevent below is not missed.
+        let changes = [
+            event(libc::SIGCHLD as usize, libc::EVFILT_SIGNAL),
+            event(answers as usize, libc::EVFILT_READ),
+        ];
+        let kill_session = || {
+            // SAFETY: a plain syscall; pid is this process's unreaped child, so the number
+            // cannot name another process.
+            unsafe { libc::kill(pid, libc::SIGKILL) };
+        };
+        // SAFETY: kqueue takes no arguments; kevent reads two events owned by this frame.
+        let kq = unsafe { libc::kqueue() };
+        let armed = kq >= 0
+            && unsafe {
+                libc::kevent(
+                    kq,
+                    changes.as_ptr(),
+                    2,
+                    std::ptr::null_mut(),
+                    0,
+                    std::ptr::null(),
+                )
+            } == 0;
+        if !armed {
+            let e = fail("kqueue");
+            kill_session();
+            let _ = wait(pid);
+            return Err(e);
+        }
+        // SAFETY: kq is a descriptor this function opened and nothing else uses.
+        let kq = unsafe { <std::os::fd::OwnedFd as std::os::fd::FromRawFd>::from_raw_fd(kq) };
+        let flags = libc::WNOHANG | if follow_stops { libc::WUNTRACED } else { 0 };
+        let mut watching = true;
+        let mut pinged = std::time::Instant::now();
+        loop {
+            match poll_child(pid, flags)? {
+                Some(Change::Ended(o)) => return Ok(o),
+                Some(Change::Stopped) => {
+                    // SAFETY: plain syscalls on integers; pid as in kill_session.
+                    unsafe {
+                        libc::kill(libc::getpid(), libc::SIGSTOP);
+                        libc::kill(pid, libc::SIGCONT);
+                    }
+                    continue;
+                }
+                None => {}
+            }
+            let wait = libc::timespec {
+                tv_sec: PING.as_secs() as libc::time_t,
+                tv_nsec: 0,
+            };
+            let mut got = event(0, 0);
+            // SAFETY: kevent writes at most one event owned by this frame.
+            let n = unsafe {
+                libc::kevent(
+                    std::os::fd::AsRawFd::as_raw_fd(&kq),
+                    std::ptr::null(),
+                    0,
+                    &mut got,
+                    1,
+                    &wait,
+                )
+            };
+            let spoke = n == 1 && got.filter == libc::EVFILT_READ;
+            let ping = pinged.elapsed() >= PING;
+            if watching && (spoke || ping) {
+                if ping {
+                    pinged = std::time::Instant::now();
+                }
+                if !check(ping) {
+                    watching = false;
+                    kill_session();
+                }
+            }
+        }
+    }
+
+    /// How often the supervisor asks the sweeper whether it still answers, and how long it
+    /// waits for the answer: the session can stop the sweeper (SIGSTOP) as well as kill it.
+    const PING: std::time::Duration = std::time::Duration::from_secs(5);
+    const PONG: std::time::Duration = std::time::Duration::from_secs(10);
+
+    /// Supervisor: whether the sweeper answers an order that names no process.
+    pub fn ping(orders: i32, answers: i32) -> bool {
+        order(orders, answers, &[0], std::time::Instant::now() + PONG).is_some()
     }
 
     /// Ignore the signals a terminal sends its foreground group, so this process outlives the
@@ -979,7 +1100,7 @@ mod enforce {
                         _ => libc::_exit(0),
                     }
                 }
-                pid => match wait(pid, false) {
+                pid => match wait(pid) {
                     Ok(Outcome::Exited(0)) => Ok(()),
                     _ => Err("the sweeper could not be started; refusing".into()),
                 },
@@ -1020,15 +1141,22 @@ mod enforce {
                 break;
             }
         }
-        // No supervisor to list processes or tell zombies apart: try every PID, a few times.
-        for _ in 0..10 {
+        // No supervisor to list processes: try every PID until two passes in a row find none
+        // that accepts the signal. Zombies accept it too, but their parents are the session's
+        // own processes, or launchd, which reaps them.
+        let (mut clean, mut passes) = (0, 0u32);
+        while clean < 2 {
+            let mut found = false;
             for p in 2..=PID_MAX {
-                if p != me {
-                    // SAFETY: as above.
-                    unsafe { libc::kill(p, libc::SIGKILL) };
+                // SAFETY: as above.
+                if p != me && unsafe { libc::kill(p, libc::SIGKILL) } == 0 {
+                    found = true;
                 }
             }
-            std::thread::sleep(std::time::Duration::from_millis(20));
+            clean = if found { 0 } else { clean + 1 };
+            passes = passes.saturating_add(1);
+            let pause = if passes < 50 { 20 } else { 1000 };
+            std::thread::sleep(std::time::Duration::from_millis(pause));
         }
     }
 
@@ -1130,6 +1258,16 @@ mod enforce {
         )
     }
 
+    /// Supervisor: whether the sweeper closed its pipe, that is, died. Call only when no answer
+    /// is due, so that nothing but end-of-file can make the pipe readable.
+    pub fn closed(answers: i32) -> bool {
+        ready(
+            answers,
+            libc::POLLIN,
+            Some(std::time::Instant::now() + std::time::Duration::from_millis(1)),
+        )
+    }
+
     /// Session: say that the sweeper runs, before any command does.
     pub fn say_started(answers: i32) -> Option<()> {
         send(answers, &[], None)
@@ -1165,21 +1303,15 @@ mod enforce {
         let _ = send(orders, &[], Some(soon));
     }
 
-    /// The PIDs of this user's processes, zombies included: one snapshot by the kernel.
-    pub fn pids_of_user() -> Option<Vec<i32>> {
-        /// sys/proc_info.h: processes whose effective UID is `typeinfo`.
-        const PROC_UID_ONLY: u32 = 4;
+    /// Every PID, zombies included: one snapshot by the kernel. Not only this user's: a session
+    /// run as root can change its UID.
+    pub fn all_pids() -> Option<Vec<i32>> {
+        /// sys/proc_info.h.
+        const PROC_ALL_PIDS: u32 = 1;
         let mut buf = vec![0i32; PID_MAX as usize + 1];
         let size = i32::try_from(buf.len() * 4).ok()?;
         // SAFETY: proc_listpids writes at most size bytes into buf.
-        let n = unsafe {
-            libc::proc_listpids(
-                PROC_UID_ONLY,
-                libc::geteuid(),
-                buf.as_mut_ptr().cast(),
-                size,
-            )
-        };
+        let n = unsafe { libc::proc_listpids(PROC_ALL_PIDS, 0, buf.as_mut_ptr().cast(), size) };
         // This process is always in the list, so an empty one is a failure.
         let n = usize::try_from(n).ok().filter(|n| *n > 0)? / 4;
         buf.truncate(n);
@@ -1276,6 +1408,15 @@ pub struct SweeperEnds {
 pub struct Sweeper {
     orders: std::io::PipeWriter,
     answers: std::io::PipeReader,
+    state: State,
+}
+
+#[cfg(target_os = "macos")]
+#[derive(Clone, Copy, PartialEq)]
+enum State {
+    Starting,
+    Running,
+    Lost,
 }
 
 /// Supervisor, before it forks the session: the pipes to the sweeper. `None` with
@@ -1290,7 +1431,11 @@ pub fn sweeper_pipes(p: &Profile) -> Result<Option<(Sweeper, SweeperEnds)>, Stri
     let (orders_r, orders) = pipe()?;
     let (answers, answers_w) = pipe()?;
     Ok(Some((
-        Sweeper { orders, answers },
+        Sweeper {
+            orders,
+            answers,
+            state: State::Starting,
+        },
         SweeperEnds {
             orders: orders_r,
             answers: answers_w,
@@ -1310,24 +1455,51 @@ pub fn start_sweeper(ends: SweeperEnds) -> Result<(), String> {
 
 #[cfg(target_os = "macos")]
 impl Sweeper {
+    /// While the session runs: the sweeper wrote or closed its pipe, or (`ping`) it is time to
+    /// ask. False when the sweeper is gone or silent: the session ended or stopped it.
+    fn check(&mut self, ping: bool) -> bool {
+        use std::os::fd::AsRawFd;
+        let (orders, answers) = (self.orders.as_raw_fd(), self.answers.as_raw_fd());
+        self.state = match self.state {
+            // The session has run no command yet. End-of-file is its refusal.
+            State::Starting if enforce::started(answers) => {
+                if enforce::closed(answers) {
+                    State::Lost
+                } else {
+                    State::Running
+                }
+            }
+            State::Starting => State::Starting,
+            State::Running if ping && enforce::ping(orders, answers) => State::Running,
+            State::Running if !ping && !enforce::closed(answers) => State::Running,
+            State::Running | State::Lost => State::Lost,
+        };
+        self.state != State::Lost
+    }
+
     /// After the session exited: have the sweeper end what it left, then leave. Returns as
     /// `sweep_with`. `None` too when the session refused before it started the sweeper, since
     /// it then ran no command.
-    pub fn sweep(self) -> Option<Vec<i32>> {
+    pub fn sweep(mut self) -> Option<Vec<i32>> {
         use std::os::fd::AsRawFd;
         let (orders, answers) = (self.orders.as_raw_fd(), self.answers.as_raw_fd());
-        if !enforce::started(answers) {
-            enforce::dismiss(orders);
-            return None;
+        self.check(false);
+        match self.state {
+            State::Starting => {
+                enforce::dismiss(orders);
+                return None;
+            }
+            State::Lost => return Some(Vec::new()),
+            State::Running => {}
         }
         let deadline = std::time::Instant::now() + SWEEP_WAIT;
         let left = sweep_with(
             &mut || {
-                let dead: std::collections::BTreeSet<i32> = enforce::pids_of_user()?
+                let dead: std::collections::BTreeSet<i32> = enforce::all_pids()?
                     .into_iter()
                     .filter(|p| enforce::is_zombie(*p))
                     .collect();
-                let mut now = enforce::pids_of_user()?;
+                let mut now = enforce::all_pids()?;
                 now.retain(|p| *p > 1 && !dead.contains(p));
                 Some(now)
             },
@@ -1353,12 +1525,24 @@ pub fn fork_supervisor() -> Result<Option<i32>, String> {
 
 /// Supervisor: wait for the session. It ignores SIGINT and SIGQUIT from the terminal and passes
 /// SIGTERM on to the session. Serving the proxy (`proxy`), it also ignores SIGTSTP; otherwise it
-/// stops and continues with the session.
+/// stops and continues with the session. If the session ends or stops its sweeper, the session
+/// is killed.
 #[cfg(target_os = "macos")]
-pub fn wait_session(pid: i32, proxy: bool) -> Result<crate::linux::Outcome, String> {
+pub fn wait_session(
+    pid: i32,
+    proxy: bool,
+    sweeper: Option<&mut Sweeper>,
+) -> Result<crate::linux::Outcome, String> {
+    use std::os::fd::AsRawFd;
     enforce::ignore_terminal_signals(proxy);
     enforce::forward_termination(pid);
-    let outcome = enforce::wait(pid, !proxy);
+    let outcome = match sweeper {
+        None => enforce::wait_watched(pid, false, None, &mut |_| true),
+        Some(s) => {
+            let answers = s.answers.as_raw_fd();
+            enforce::wait_watched(pid, !proxy, Some(answers), &mut |ping| s.check(ping))
+        }
+    };
     enforce::forward_termination(0);
     outcome
 }
@@ -2079,14 +2263,52 @@ mod tests {
         }
         assert!(enforce::is_zombie(pid), "exited and not reaped");
         assert!(
-            enforce::pids_of_user().unwrap().contains(&pid),
+            enforce::all_pids().unwrap().contains(&pid),
             "listed while a zombie"
         );
         child.wait().unwrap();
         assert!(!enforce::is_zombie(pid), "reaped");
         let me = std::process::id() as i32;
         assert!(!enforce::is_zombie(me));
-        assert!(enforce::pids_of_user().unwrap().contains(&me));
+        assert!(enforce::all_pids().unwrap().contains(&me));
+    }
+
+    // rivet: verifies REQ-ZW-062
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn the_session_is_killed_when_its_sweeper_is_gone() {
+        use crate::linux::Outcome;
+        use std::os::fd::AsRawFd;
+        // wait_watched reaps it.
+        #[allow(clippy::zombie_processes)]
+        let spawn = |secs: &str| {
+            let child = std::process::Command::new("/bin/sleep")
+                .arg(secs)
+                .spawn()
+                .unwrap();
+            child.id() as i32
+        };
+        // The pipe stays open: the wait ends with the command, promptly.
+        let (answers, sweeper) = std::io::pipe().unwrap();
+        let begun = std::time::Instant::now();
+        let fd = Some(answers.as_raw_fd());
+        let o = enforce::wait_watched(spawn("0.3"), false, fd, &mut |_| true);
+        assert_eq!(o, Ok(Outcome::Exited(0)));
+        let took = begun.elapsed();
+        assert!(took < std::time::Duration::from_secs(3), "{took:?}");
+        // The sweeper's end closes while the command runs: the command is killed.
+        let closer = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            drop(sweeper);
+        });
+        let begun = std::time::Instant::now();
+        let o = enforce::wait_watched(spawn("60"), false, fd, &mut |_| {
+            !enforce::closed(answers.as_raw_fd())
+        });
+        closer.join().unwrap();
+        assert_eq!(o, Ok(Outcome::Signalled(libc::SIGKILL)));
+        let took = begun.elapsed();
+        assert!(took < std::time::Duration::from_secs(3), "{took:?}");
     }
 
     // rivet: verifies REQ-ZW-049

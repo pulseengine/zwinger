@@ -974,12 +974,14 @@ artifacts:
     decision: >
       run forks. The child applies the Seatbelt policy, forks the sweeper, then execs the
       command. After the command exits, the unconfined supervisor sends the sweeper a snapshot
-      of the user's PIDs, and the sweeper sends each SIGKILL. The policy lets a process signal
+      of all PIDs (a root session can change its UID), and the sweeper sends each SIGKILL. The policy lets a process signal
       its own sandbox only, so the kernel decides which PIDs are the session's. The session is
       over after a pass in which every PID refused the signal; a PID that accepted it or was
       gone may have forked, so the pass is repeated, for up to five seconds. The supervisor
       tells zombies apart, which accept signals too. The sweeper reads end-of-file when the
-      supervisor dies, and then ends the session. It starts only if the sandbox already keeps
+      supervisor dies, and then ends the session. The supervisor watches the sweeper's pipe
+      and asks it for an answer every five seconds; when it is gone or silent, the supervisor
+      kills the command and exits 75. It starts only if the sandbox already keeps
       it from signalling the supervisor.
     rationale: >
       Measured on macOS: an unprivileged process cannot set an audit session ID to mark the

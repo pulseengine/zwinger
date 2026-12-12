@@ -961,7 +961,7 @@ fn run(opened: &zwinger::inputs::Opened, path: &Path, cmd: &str, args: &[String]
                 drop(ends);
                 drop(pending);
                 let started = std::time::Instant::now();
-                let outcome = zwinger::macos::wait_session(child, false);
+                let outcome = zwinger::macos::wait_session(child, false, sweeper.as_mut());
                 return finish(&p.name, outcome, sweeper, end, started);
             }
             Ok(None) => drop(sweeper.take()),
@@ -1059,7 +1059,7 @@ fn supervise(
     name: &str,
     child: i32,
     proxy: Proxy,
-    sweeper: Option<zwinger::macos::Sweeper>,
+    mut sweeper: Option<zwinger::macos::Sweeper>,
     end: Option<std::path::PathBuf>,
 ) -> ExitCode {
     use std::io::Write;
@@ -1082,14 +1082,14 @@ fn supervise(
     if let Err(e) = started {
         let msg = format!("network.allow: the proxy did not start: {e}");
         eprintln!("zwinger: refused: {msg}");
-        let _ = zwinger::macos::wait_session(child, true);
+        let _ = zwinger::macos::wait_session(child, true, None);
         return ExitCode::from(zwinger::EXIT_REFUSED as u8);
     }
     eprintln!(
         "zwinger: {name}: proxy serving the session on 127.0.0.1:{port}, audit log {}",
         path.display()
     );
-    let outcome = zwinger::macos::wait_session(child, true);
+    let outcome = zwinger::macos::wait_session(child, true, sweeper.as_mut());
     let code = finish(name, outcome, sweeper, end, begun);
     if !audit.finish(std::time::Duration::from_secs(2)) {
         eprintln!(
