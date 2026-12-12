@@ -14,7 +14,7 @@ The policy starts from `(deny default)` and a small base, every entry documented
 
 `run` returns only after every process the session started has exited (zwinger#120). macOS has no child subreaper, so a process that left the session with `setsid` cannot be found from outside. Three processes take part:
 
-- **The supervisor** is `zwinger run` itself. It stays outside the sandbox and waits for the command. It passes SIGTERM on to the command, and stops and continues with it, so job control works. With `network.allow` it also serves the proxy, and then ignores Ctrl-Z.
+- **The supervisor** is `zwinger run` itself. It stays outside the sandbox and waits for the command. It passes SIGTERM on to the command, and on a terminal stops and continues with it, so job control works. With `network.allow` it also serves the proxy, and then ignores Ctrl-Z.
 - **The session** is a fork of it, which applies the policy and execs the command.
 - **The sweeper** is forked inside the sandbox before the command is execed. Seatbelt lets a process signal its own sandbox and nothing else, and two sessions are two sandboxes even with the same profile. So only the session's processes accept its signal.
 
@@ -22,7 +22,8 @@ When the command exits, the supervisor lists every process and the sweeper sends
 
 Limits:
 
-- The session can kill or stop the sweeper, since they share a sandbox. The supervisor notices (a stopped sweeper within about 15 seconds), kills the command and exits 75 ("not listed"); it never reports the session as ended. If the supervisor is itself killed before it notices, the session runs on.
+- The session can signal the sweeper, since they share a sandbox. The kernel reports every such signal to the supervisor, which kills the command at once. If the sweeper still runs, or was only stopped, it ends the rest of the session as usual. If it was killed, `run` exits 75 ("not listed"), and processes the session left may still run.
+- If the supervisor is itself killed (SIGKILL) between such a signal and its reaction, or while the user has suspended it on a terminal, a session without its sweeper runs on.
 - With `signals: self` the sweeper could signal nothing, so none is started and the command is execed in place. `check` and the start record list "ending processes the session leaves running" as not enforced.
 - The sweeper cannot signal another user's process. Seatbelt refuses to exec setuid programs, so the session cannot start one (tests/macos.rs).
 - zwinger refuses (exit 78) when the sandboxed process can still signal the supervisor, since a sweeper there would reach the user's other processes.

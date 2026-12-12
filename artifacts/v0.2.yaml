@@ -979,9 +979,10 @@ artifacts:
       over after a pass in which every PID refused the signal; a PID that accepted it or was
       gone may have forked, so the pass is repeated, for up to five seconds. The supervisor
       tells zombies apart, which accept signals too. The sweeper reads end-of-file when the
-      supervisor dies, and then ends the session. The supervisor watches the sweeper's pipe
-      and asks it for an answer every five seconds; when it is gone or silent, the supervisor
-      kills the command and exits 75. It starts only if the sandbox already keeps
+      supervisor dies, and then ends the session. The supervisor has the kernel report
+      any signal sent to the sweeper (kqueue, NOTE_SIGNAL) and its exit, and then kills the
+      command; a sweeper that was only stopped is continued and ends the rest, and one that
+      was killed makes run exit 75. It starts only if the sandbox already keeps
       it from signalling the supervisor.
     rationale: >
       Measured on macOS: an unprivileged process cannot set an audit session ID to mark the

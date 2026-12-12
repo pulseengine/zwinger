@@ -1625,19 +1625,23 @@ fn a_session_dies_with_its_supervisor() {
     );
 }
 
-/// Run a session that sends `sig` to its sweeper and then stays; run must end it and say that
-/// it cannot vouch for what the session left.
-fn run_against_the_sweeper(sig: &str) {
+/// Run a session that leaves a process behind, then runs `attack` on its sweeper's PID (`$p`)
+/// and stays. Returns run's exit status, its stderr, the end record if any, and the process
+/// left behind.
+fn run_against_the_sweeper(attack: &str) -> (Option<i32>, String, Option<String>, Ends) {
     let sc = Scene::new("");
     let dir = sc.path("o/events");
     std::fs::create_dir_all(&dir).unwrap();
-    // The sweeper was forked just before the command was execed. Try only the PIDs right after
-    // the command's, and none at all if the session could signal its supervisor, outside it.
+    let pidfile = sc.path("w/pid");
+    // The sweeper was forked just before the command was execed. Try only the PIDs right
+    // before and after the command's, and none at all if the session could signal its
+    // supervisor, outside it.
     let script = format!(
-        "kill -0 $PPID 2>/dev/null && exit 9; \
-         p=$(($$+1)); n=0; while [ $p -le $(($$+100)) ]; do \
-         kill -{sig} $p 2>/dev/null && n=$((n+1)); p=$((p+1)); done; \
-         [ $n -gt 0 ] || exit 8; exec /bin/sleep 120"
+        "kill -0 $PPID 2>/dev/null && exit 9; n=0; p=$(($$-20)); \
+         while [ $p -le $(($$+20)) ]; do if [ $p != $$ ] && kill -0 $p 2>/dev/null; then \
+         t=\"$t $p\"; fi; p=$((p+1)); done; [ -n \"$t\" ] || exit 8; \
+         ( {} ); for p in $t; do {attack}; done; exec /bin/sleep 120",
+        escape_script(&pidfile)
     );
     let begun = std::time::Instant::now();
     let o = Command::new(ZWINGER)
@@ -1648,21 +1652,15 @@ fn run_against_the_sweeper(sig: &str) {
         .args(bash(&script))
         .output()
         .unwrap();
-    let err = String::from_utf8_lossy(&o.stderr);
-    assert_eq!(o.status.code(), Some(75), "{err}");
-    assert!(begun.elapsed().as_secs() < 60, "{:?}", begun.elapsed());
-    assert!(
-        err.contains("could not be ended (pids: not listed)"),
-        "{err}"
-    );
+    let err = String::from_utf8_lossy(&o.stderr).into_owned();
+    assert!(begun.elapsed().as_secs() < 30, "{:?}", begun.elapsed());
+    assert!(err.contains("ending the session"), "{:?} {err}", o.status);
     let end = std::fs::read_dir(&dir)
         .unwrap()
         .map(|e| e.unwrap().path())
         .find(|p| p.to_string_lossy().ends_with("-end.yaml"))
-        .expect("an end record");
-    let end = std::fs::read_to_string(end).unwrap();
-    assert!(end.contains("left_running: true"), "{end}");
-    assert!(end.contains("signal: 9"), "{end}");
+        .map(|p| std::fs::read_to_string(p).unwrap());
+    (o.status.code(), err, end, Ends(read_pid(&pidfile)))
 }
 
 // The session shares a sandbox with its sweeper, so it can end it. It is then killed: without
@@ -1670,13 +1668,59 @@ fn run_against_the_sweeper(sig: &str) {
 // rivet: verifies REQ-ZW-062
 #[test]
 fn a_session_that_kills_its_sweeper_is_ended_and_reported() {
-    run_against_the_sweeper("KILL");
+    let (code, err, end, _left) = run_against_the_sweeper("kill -9 $p");
+    assert_eq!(code, Some(75), "{err}");
+    assert!(
+        err.contains("could not be ended (pids: not listed)"),
+        "{err}"
+    );
+    let end = end.expect("an end record");
+    assert!(end.contains("left_running: true"), "{end}");
+    assert!(end.contains("signal: 9"), "{end}");
 }
 
+// A stopped sweeper is continued, so nothing is left.
 // rivet: verifies REQ-ZW-062
 #[test]
-fn a_session_that_stops_its_sweeper_is_ended_and_reported() {
-    run_against_the_sweeper("STOP");
+fn a_session_that_stops_its_sweeper_is_ended_with_all_it_left() {
+    for attack in ["kill -STOP $p", "kill -STOP $p; kill -CONT $p"] {
+        let (code, err, _, left) = run_against_the_sweeper(attack);
+        assert_eq!(code, Some(128 + 9), "{attack}: {err}");
+        assert!(!live(left.0), "{attack}: {} outlived run: {err}", left.0);
+    }
+}
+
+// A session that stops itself must not stop its supervisor, away from a terminal.
+// rivet: verifies REQ-ZW-062
+#[test]
+fn a_stopped_session_does_not_stop_its_supervisor() {
+    let sc = Scene::new("");
+    let stopped = sc.path("w/stopped");
+    let mut run = Command::new(ZWINGER)
+        .env("ZWINGER_EVENTS_DIR", "")
+        .arg("run")
+        .arg(&sc.profile)
+        .arg("--")
+        .args(bash(&format!("touch {}; kill -STOP $$", s(&stopped))))
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    for _ in 0..200 {
+        if stopped.exists() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    std::thread::sleep(std::time::Duration::from_millis(500));
+    let pid = run.id().to_string();
+    let o = unconfined(&["/bin/ps", "-o", "stat=", "-p", &pid]);
+    run.kill().unwrap();
+    run.wait().unwrap();
+    assert!(stopped.exists(), "the session ran");
+    let stat = String::from_utf8_lossy(&o.stdout).trim().to_string();
+    assert!(!stat.is_empty() && !stat.starts_with('T'), "{stat:?}");
 }
 
 // rivet: verifies REQ-ZW-062
