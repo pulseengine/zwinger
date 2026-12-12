@@ -1964,9 +1964,20 @@ fn the_proxy_runs_confined_in_its_own_process_and_the_supervisor_does_not() {
     let proxy = proxy_status.unwrap().expect("the proxy's /proc status");
     assert!(proxy.contains("NoNewPrivs:\t1"), "{proxy}");
     assert!(proxy.contains("Seccomp:\t2"), "{proxy}");
-    // Unconfined, so that it can still end the session and what it leaves (zwinger#120).
+    // The test may itself run under seccomp (a confined runner), so count filters against its
+    // own: the proxy adds its own, and the supervisor adds none, so that it can still end the
+    // session and what it leaves (zwinger#120).
+    let filters = |status: &str| -> u32 {
+        status
+            .lines()
+            .find_map(|l| l.strip_prefix("Seccomp_filters:"))
+            .and_then(|n| n.trim().parse().ok())
+            .unwrap_or_else(|| panic!("no Seccomp_filters line: {status}"))
+    };
+    let own = filters(&std::fs::read_to_string("/proc/self/status").unwrap());
     let sup_status = sup_status.expect("the supervisor's /proc status");
-    assert!(sup_status.contains("Seccomp:\t0"), "{sup_status}");
+    assert_eq!(filters(&sup_status), own, "the supervisor: {sup_status}");
+    assert!(filters(&proxy) > own, "the proxy: {proxy}");
 }
 
 // rivet: verifies REQ-ZW-062
