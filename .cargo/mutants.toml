@@ -30,12 +30,13 @@ exclude_re = [
     # src/protect.rs, is unit-tested.
     '\bsys::(namespaces|mount|read_only_recursive|namespace_probe|probe_child|cstring)\b',
     # network.allow (REQ-ZW-054): bringing lo up, passing the proxy's socket (sendmsg, recvmsg),
-    # fork with PR_SET_PDEATHSIG, waitpid, kill, signal dispositions, the supervisor's steps that
-    # wrap them, and the proxy's own Landlock and seccomp. Kernel-facing like confine; what they
-    # enforce is checked end to end by tests/linux.rs (network_allow_*, the_supervisor_serving_
-    # the_proxy_is_itself_confined), which must run their checks, not skip, where CI sets
-    # ZWINGER_REQUIRE_USERNS=1. The plan (plan_in's egress, explain, the summary), the namespace
-    # flags and the seccomp program they install are gated.
+    # fork with PR_SET_PDEATHSIG (the session's and the proxy's), waitpid, kill, signal
+    # dispositions, the supervisor's steps that wrap them, and the proxy's own Landlock and
+    # seccomp. Kernel-facing like confine; what they enforce is checked end to end by
+    # tests/linux.rs (network_allow_*, the_proxy_runs_confined_in_its_own_process_...,
+    # no_process_of_a_session_with_network_allow_outlives_run), which must run their checks,
+    # not skip, where CI sets ZWINGER_REQUIRE_USERNS=1. The plan (plan_in's egress, explain, the
+    # summary), the namespace flags and the seccomp program they install are gated.
     '\bsys::(loopback_up|send_fd|recv_fd|fork_with_parent_death|wait_exit|kill|ignore_terminal_signals)\b',
     # The session cgroup (REQ-ZW-058, DD-ZW-038): finding the delegated cgroup, creating and
     # joining the session cgroup, fork, waitpid, and reading the counters and cgroup.kill after
@@ -46,7 +47,7 @@ exclude_re = [
     # delegation_problem, keyed, cgroup_settings, check_session_limits, cgroup_reaching_grant,
     # Outcome.
     '\b(delegated_cgroup|session_cgroup|join_cgroup|end_cgroup|fork_session|wait_outcome)\b',
-    '\b(fork_supervisor|receive_listener|proxy_ready|await_proxy|wait_session|kill_session|ignore_terminal_signals|confine_proxy)\b',
+    '\b(fork_supervisor|fork_proxy|reap_proxy|receive_listener|proxy_ready|await_proxy|wait_session|kill_session|ignore_terminal_signals|confine_proxy)\b',
     # Code that sends signals (zwinger#120): the reaper's kill, child listing and parent
     # check, the subreaper prctl, waitpid polling and the SIGTERM handler. A mutant here can
     # turn SIGKILL on processes that are not the session's, and the mutants job runs as the
