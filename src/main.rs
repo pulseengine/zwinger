@@ -304,11 +304,20 @@ fn watch(
         );
     }
     // Every process the session started that is still running is now a child of this process.
-    if zwinger::linux::reap_orphans() {
+    if let Some(pids) = zwinger::linux::reap_orphans() {
         stats.left_running = true;
+        stats.left_pids.extend(pids);
     }
     if stats.left_running {
-        eprintln!("zwinger: {name}: a process of the session could not be ended");
+        let pids: Vec<String> = stats.left_pids.iter().map(i32::to_string).collect();
+        eprintln!(
+            "zwinger: {name}: a process of the session could not be ended (pids: {})",
+            if pids.is_empty() {
+                "not listed".to_string()
+            } else {
+                pids.join(" ")
+            }
+        );
     }
     let outcome = match outcome {
         Ok(o) => o,
@@ -345,6 +354,7 @@ fn watch(
                 oom_kills: stats.oom_kills,
                 pids_peak: stats.pids_peak,
                 left_running: stats.left_running,
+                left_pids: stats.left_pids,
             },
         );
     }

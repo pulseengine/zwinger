@@ -317,6 +317,10 @@ pub struct SessionEnd {
     /// not emptied the cgroup after the supervisor's wait. Left out when false.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub left_running: bool,
+    /// The PIDs left running, as far as zwinger could list them (zwinger#120), for an
+    /// operator to find before trusting what the session wrote. Left out when empty.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub left_pids: Vec<i32>,
 }
 
 impl SessionEnd {
@@ -384,6 +388,7 @@ mod tests {
             oom_kills: Some(1),
             pids_peak: None,
             left_running: false,
+            left_pids: Vec::new(),
         };
         let y = e.to_yaml();
         assert!(y.contains("signal: 9") && y.contains("oom_kills: 1"), "{y}");
@@ -396,12 +401,24 @@ mod tests {
             "memory_peak_bytes",
             "pids_peak",
             "left_running",
+            "left_pids",
         ] {
             assert!(
                 !y.contains(absent),
                 "{absent} written though not measured: {y}"
             );
         }
+        // REQ-ZW-062: the PIDs left running are named, for the operator.
+        e.left_running = true;
+        e.left_pids = vec![4242, 4243];
+        let y = e.to_yaml();
+        assert!(y.contains("left_running: true"), "{y}");
+        assert!(
+            y.contains("left_pids:") && y.contains("4242") && y.contains("4243"),
+            "{y}"
+        );
+        e.left_running = false;
+        e.left_pids.clear();
         e.memory_peak_bytes = Some(0);
         assert!(e.to_yaml().contains("memory_peak_bytes: 0"));
         e.left_running = true;

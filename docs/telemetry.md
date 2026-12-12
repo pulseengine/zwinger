@@ -25,5 +25,6 @@ On Linux without `network.allow`, zwinger's supervisor waits for the session, ki
 | `oom_kills` | `oom_kill` from memory.events |
 | `pids_peak` | pids.peak (Linux 6.1 and later) |
 | `left_running` | `true` when a process of the session was still live as the record was written: cgroup.kill had not emptied the cgroup within one second, or a process the supervisor adopted had not died within five (a process in uninterruptible sleep dies only when it wakes). The process stays confined, a cgroup is kept, and `run` exits 75. Left out otherwise |
+| `left_pids` | The PIDs still running when the record was written, as far as zwinger could list them (the kept cgroup's `cgroup.procs`, or the supervisor's children), so an operator can find them before trusting what the session wrote. Left out when empty |
 
 A counter the kernel does not offer is left out, never written as 0. A run with a start event and no end record ended without a supervisor that could write one: unmeasured, refused, or the supervisor was killed.
