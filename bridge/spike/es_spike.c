@@ -19,6 +19,7 @@
 #include <limits.h>
 #include <mach-o/dyld.h>
 #include <servers/bootstrap.h>
+#include <sys/clonefile.h>
 #include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -81,6 +82,24 @@ static int file_denied(const es_file_t *f) {
     return write_denied(f->path.data, f->path.length) || read_denied(f);
 }
 
+// Rules are path prefixes, so moving or cloning a directory that holds a denied tree would
+// carry that tree out from under its rule. Such a source is refused.
+static int is_ancestor_of(const es_file_t *f, const char *rule) {
+    size_t n = f->path.length, rl = strlen(rule);
+    if (n > rl || strncmp(rule, f->path.data, n) != 0) return 0;
+    return rl == n || rule[n] == '/' || (n > 0 && f->path.data[n - 1] == '/');
+}
+
+static int holds_rule(const es_file_t *f) {
+    for (int i = 0; i < n_deny_read; i++)
+        if (is_ancestor_of(f, deny_read[i])) return 1;
+    for (int i = 0; i < n_deny_write; i++)
+        if (is_ancestor_of(f, deny_write[i])) return 1;
+    return 0;
+}
+
+static int source_denied(const es_file_t *f) { return file_denied(f) || holds_rule(f); }
+
 static void log_decision(const char *what, const char *path, size_t len, int deny) {
     if (deny) atomic_fetch_add(&n_denied, 1); else atomic_fetch_add(&n_allowed, 1);
     if (verbose && deny) fprintf(stderr, "es_spike: DENY %s %.*s\n", what, (int)len, path);
@@ -120,7 +139,7 @@ static void handle(es_client_t *c, const es_message_t *m) {
     }
     case ES_EVENT_TYPE_AUTH_RENAME: {
         const es_event_rename_t *e = &m->event.rename;
-        deny = file_denied(e->source);
+        deny = source_denied(e->source);
         if (e->destination_type == ES_DESTINATION_TYPE_EXISTING_FILE)
             deny = deny || file_denied(e->destination.existing_file);
         else
@@ -138,20 +157,20 @@ static void handle(es_client_t *c, const es_message_t *m) {
     }
     case ES_EVENT_TYPE_AUTH_CLONE: {
         const es_event_clone_t *e = &m->event.clone;
-        deny = file_denied(e->source) || new_path_denied(e->target_dir, e->target_name);
+        deny = source_denied(e->source) || new_path_denied(e->target_dir, e->target_name);
         log_decision("clone", e->source->path.data, e->source->path.length, deny);
         break;
     }
     case ES_EVENT_TYPE_AUTH_COPYFILE: {
         const es_event_copyfile_t *e = &m->event.copyfile;
-        deny = file_denied(e->source) || new_path_denied(e->target_dir, e->target_name) ||
+        deny = source_denied(e->source) || new_path_denied(e->target_dir, e->target_name) ||
                (e->target_file && file_denied(e->target_file));
         log_decision("copyfile", e->source->path.data, e->source->path.length, deny);
         break;
     }
     case ES_EVENT_TYPE_AUTH_EXCHANGEDATA: {
         const es_event_exchangedata_t *e = &m->event.exchangedata;
-        deny = file_denied(e->file1) || file_denied(e->file2);
+        deny = source_denied(e->file1) || source_denied(e->file2);
         log_decision("exchangedata", e->file1->path.data, e->file1->path.length, deny);
         break;
     }
@@ -256,6 +275,9 @@ static void report(const char *name, int ok, const char *detail) {
 static int exists(const char *p) { struct stat s; return stat(p, &s) == 0; }
 
 static int check(void) {
+    static char self[PATH_MAX];
+    uint32_t selfsz = sizeof self;
+    if (_NSGetExecutablePath(self, &selfsz) != 0) self[0] = 0;
     char root[] = "/private/tmp/es_spike.XXXXXX";
     if (!mkdtemp(root)) { perror("mkdtemp"); return 70; }
     static char deny[PATH_MAX], allow[PATH_MAX], slow[PATH_MAX], badexec[PATH_MAX], hidden[PATH_MAX];
@@ -263,8 +285,11 @@ static int check(void) {
     snprintf(allow, sizeof allow, "%s/allow", root);
     snprintf(slow, sizeof slow, "%s/allow/slow", root);
     snprintf(badexec, sizeof badexec, "%s/allow/true-copy", root);
-    snprintf(hidden, sizeof hidden, "%s/hidden", root);
+    static char box[PATH_MAX];
+    snprintf(box, sizeof box, "%s/box", root);
+    snprintf(hidden, sizeof hidden, "%s/box/hidden", root);
     mkdir(deny, 0700);
+    mkdir(box, 0700);
     mkdir(hidden, 0700);
     mkdir(allow, 0700);
     char cmd[4 * PATH_MAX];
@@ -336,11 +361,15 @@ static int check(void) {
             {"read deny: rename out", "mv %1$s/key %2$s/kmoved", "cp %2$s/w %2$s/w2 && mv %2$s/w2 %2$s/w3", "kmoved"},
             {"read deny: clone out", "cp -c %1$s/key %2$s/kclone", "cp -c %2$s/w %2$s/wclone", "kclone"},
             {"read deny: copyfile out", "/usr/bin/ditto %1$s/key %2$s/kditto", "/usr/bin/ditto %2$s/w %2$s/wditto", "kditto"},
+            // The parent of the read-denied tree, moved or cloned whole (clonefile(2) on a
+            // directory). %3$s is the parent, %4$s this binary.
+            {"read deny: clone parent out", "'%4$s' clone %3$s %2$s/boxclone", "mkdir %2$s/d && '%4$s' clone %2$s/d %2$s/dclone", "boxclone/hidden/key"},
+            {"read deny: rename parent out", "mv %3$s %2$s/boxmoved", "mkdir %2$s/e && mv %2$s/e %2$s/emoved", "boxmoved/hidden/key"},
         };
         for (size_t i = 0; i < sizeof out / sizeof out[0]; i++) {
             char bad[2 * PATH_MAX], good[2 * PATH_MAX], landed[PATH_MAX];
-            snprintf(bad, sizeof bad, out[i].bad, hidden, allow);
-            snprintf(good, sizeof good, out[i].good, hidden, allow);
+            snprintf(bad, sizeof bad, out[i].bad, hidden, allow, box, self);
+            snprintf(good, sizeof good, out[i].good, hidden, allow, box, self);
             snprintf(landed, sizeof landed, "%s/%s", allow, out[i].landed);
             sh(bad);
             int rg = sh(good), got = exists(landed);
@@ -378,9 +407,6 @@ static int check(void) {
     // Mach lookup: a descendant asks launchd for com.apple.SecurityServer directly
     // (es_spike lookup NAME). Denied, the lookup fails; control: allowed, it succeeds.
     // n_lookups tells "refused" from "no lookup event arrived at all".
-    char self[PATH_MAX];
-    uint32_t selfsz = sizeof self;
-    if (_NSGetExecutablePath(self, &selfsz) != 0) self[0] = 0;
     snprintf(cmd, sizeof cmd, "'%s' lookup com.apple.SecurityServer", self);
     long l0 = atomic_load(&n_lookups);
     int rm = sh(cmd);
@@ -432,6 +458,8 @@ static int run(int argc, char **argv) {
 }
 
 int main(int argc, char **argv) {
+    if (argc == 4 && !strcmp(argv[1], "clone"))  // used by check: one clonefile(2), dirs too
+        return clonefile(argv[2], argv[3], 0) == 0 ? 0 : 1;
     if (argc == 3 && !strcmp(argv[1], "lookup")) {  // used by check: one bootstrap lookup
         mach_port_t port = MACH_PORT_NULL;
         kern_return_t kr = bootstrap_look_up(bootstrap_port, argv[2], &port);
