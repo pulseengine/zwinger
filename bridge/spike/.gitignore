@@ -1,3 +1,4 @@
 es_spike
 es_spike.app/
 *.provisionprofile
+.claude/
