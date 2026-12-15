@@ -3,7 +3,7 @@
 //
 // Two modes:
 //   es_spike check          the automated checks, each with a control; exit 0 only if all pass
-//   es_spike run [--deny-write DIR]... [--deny-exec PATH]... [--deny-service NAME]... -- CMD...
+//   es_spike run [--show-lookups] [--deny-write DIR]... [--deny-exec PATH]... [--deny-service NAME]... -- CMD...
 //                           confine CMD and its descendants, log every decision, for the manual
 //                           checks (keychain login, remote control, Bluetooth) in RUNBOOK.md
 //
@@ -40,6 +40,7 @@ static int n_deny_service;
 static const char *slow_path;
 static atomic_long n_denied, n_allowed, n_events, n_lookups;
 static int verbose = 1;
+static int show_lookups;  // run --show-lookups: print every Mach lookup, allowed or not
 
 static int under(const char *path, size_t len, const char *dir) {
     size_t d = strlen(dir);
@@ -144,6 +145,8 @@ static void handle(es_client_t *c, const es_message_t *m) {
                 strncmp(s.data, deny_service[i], s.length) == 0)
                 deny = 1;
         atomic_fetch_add(&n_lookups, 1);
+        if (show_lookups)
+            fprintf(stderr, "es_spike: lookup %.*s\n", (int)s.length, s.data);
         log_decision("mach-lookup", s.data, s.length, deny);
         respond(c, m, deny, false);  // lookups cannot be cached
         return;
@@ -331,6 +334,7 @@ static int check(void) {
 static int run(int argc, char **argv) {
     int i = 2;
     for (; i < argc && strcmp(argv[i], "--") != 0; i++) {
+        if (!strcmp(argv[i], "--show-lookups")) { show_lookups = 1; continue; }
         if (i + 1 >= argc) break;
         if (!strcmp(argv[i], "--deny-write") && n_deny_write < MAX_RULES) deny_write[n_deny_write++] = argv[++i];
         else if (!strcmp(argv[i], "--deny-exec") && n_deny_exec < MAX_RULES) deny_exec[n_deny_exec++] = argv[++i];
@@ -361,7 +365,7 @@ int main(int argc, char **argv) {
     if (argc >= 2 && !strcmp(argv[1], "check")) return check();
     if (argc >= 2 && !strcmp(argv[1], "run")) return run(argc, argv);
     fprintf(stderr, "usage: es_spike check\n"
-                    "       es_spike run [--deny-write DIR]... [--deny-exec PATH]... "
+                    "       es_spike run [--show-lookups] [--deny-write DIR]... [--deny-exec PATH]... "
                     "[--deny-service NAME]... -- CMD [ARG...]\n");
     return 2;
 }
