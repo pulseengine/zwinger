@@ -79,12 +79,12 @@ into zwinger#67. Each line is PASS or FAIL with what was seen:
 
 | Line | What it shows | Control |
 |---|---|---|
-| `1 detached descendant` | a grandchild that detaches (setsid, its parent exits, launchd adopts it) is still confined | the same detach writing into an allowed directory |
+| `1 detached descendant` | a grandchild that detaches (perl's `POSIX::setsid`, its parent exits, launchd adopts it) is still confined | the same detach writing into an allowed directory |
 | `1a`..`1e` | append, create, rename out, hard link out and unlink in the denied tree are refused | the same operation in the allowed tree |
 | `5 denial logged, session runs` | a refused write is logged and the next command still runs | |
 | `6 fail closed at deadline` | an open the client never answers is denied after the 1 s deadline, not allowed | an answered open in the same directory |
 | `exec deny` | a denied executable does not run | `/usr/bin/true` runs |
-| `mach lookup deny` | `security` cannot reach `com.apple.SecurityServer` when the lookup is denied | the same command with the lookup allowed |
+| `mach lookup deny` | a descendant's `bootstrap_look_up` of `com.apple.SecurityServer` fails when the lookup is denied; the line counts the lookup events seen | the same lookup allowed |
 | `INFO latency` | time added per open by the client | the same 2000 opens before the client existed |
 
 ## 3. Manual checks with `es_spike run`
