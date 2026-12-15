@@ -32,14 +32,16 @@ artifacts:
   - id: REQ-ZW-003
     type: requirement
     title: "macOS: enforcement through an Endpoint Security descendants client"
-    status: draft
+    status: approved
+    release: v0.3.0
     description: >
-      Confine the session's process tree with es_new_descendants_client (macOS 27) instead of the
-      deprecated sandbox-exec, covering file, exec and network events of every descendant. Subject
-      to the spike and Apple granting the ES entitlement. Until then a Seatbelt prototype
-      (src/macos.rs) confines zwinger run on macOS: it writes the profile as an SBPL
-      policy, applies it with sandbox_init and execs the session, and refuses with exit 78 what it
-      cannot enforce. The Endpoint Security client is pending.
+      Confine the session's process tree with es_new_descendants_client (macOS 27), answering
+      its events from the plan, with Seatbelt as the fallback where the client cannot start
+      (owner decision zwinger-es-backend, 2026-12-15). Apple granted the
+      entitlement; the spike passed all five zwinger#67 checks on a real Mac. Until the client
+      ships, the Seatbelt backend (src/macos.rs) confines zwinger run on macOS: it
+      writes the profile as an SBPL policy, applies it with sandbox_init and execs the session,
+      and refuses with exit 78 what it cannot enforce. Its parts are listed in artifacts/v0.3.yaml.
 
   - id: REQ-ZW-004
     type: requirement
@@ -249,7 +251,9 @@ artifacts:
       macOS uses es_new_descendants_client through a small C bridge (bridge/); Linux uses Landlock
       and seccomp. Both are supported, documented OS mechanisms, unlike sandbox-exec.
     decision: >
-      Spike the macOS bridge on a SIP-disabled macOS 27 VM before building it.
+      Spike the macOS bridge before building it. The spike ran on a real Mac with Apple's
+      entitlement (zwinger#67, #130) and passed; the owner chose the Endpoint Security backend
+      for v0.3 on 2026-12-15.
     rationale: >
       Apple calls the Seatbelt profile language "not API"; ES and Landlock are the supported paths.
     links:

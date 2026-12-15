@@ -1,0 +1,194 @@
+# v0.3.0: the Endpoint Security backend for macOS. Owner decision zwinger-es-backend, 2026-12-15
+# (zwinger#67): Endpoint Security becomes the macOS backend, Seatbelt stays the fallback where the
+# entitlement or the signed bundle is unavailable. The spike (bridge/spike) passed all five #67
+# checks on a real Mac; the requirements below carry over what it found.
+artifacts:
+  - id: DD-ZW-043
+    type: design-decision
+    title: "macOS backend: an Endpoint Security descendants client, Seatbelt as fallback"
+    status: approved
+    description: >
+      Owner decision zwinger-es-backend, 2026-12-15, over Endpoint Security for agent sessions
+      only and over staying on Seatbelt. The spike (zwinger#67, #130) ran on macOS 27.2.1 with
+      a development profile, no root and SIP on: 17 automated checks with planted escapes and
+      controls, keychain, remote control and Bluetooth by hand, and an interactive agent
+      session confined with read and write rules.
+    decision: >
+      run on macOS answers the session's Endpoint Security events from the same plan the
+      Seatbelt backend uses (macos::plan), in a supervisor that stays outside the session. The
+      session keeps Seatbelt free for its own use, so an agent's command sandbox nests inside.
+      Where the client cannot start (not entitled, not a signed bundle, macOS before 27), run
+      uses Seatbelt as today and says so in its summary and its record.
+    rationale: >
+      Seatbelt cannot nest (sandbox_init inside a Seatbelt sandbox fails), which is what option
+      C (#65) works around. Endpoint Security is a supported API; Apple calls SBPL "not API".
+    links:
+      - type: satisfies
+        target: REQ-ZW-003
+      - type: satisfies
+        target: REQ-ZW-064
+      - type: satisfies
+        target: REQ-ZW-065
+      - type: satisfies
+        target: REQ-ZW-066
+      - type: satisfies
+        target: REQ-ZW-067
+      - type: satisfies
+        target: REQ-ZW-068
+      - type: satisfies
+        target: REQ-ZW-069
+      - type: satisfies
+        target: REQ-ZW-070
+
+  - id: REQ-ZW-064
+    type: requirement
+    title: "Endpoint Security: every operation that reads, changes or relocates a file is decided"
+    status: draft
+    release: v0.3.0
+    description: >
+      The client subscribes to the AUTH events for open (read and write by fflag), create,
+      rename, link, unlink, truncate, clone, copyfile, exchangedata, setextattr, deleteextattr,
+      setacl, setmode, setowner, setflags, utimes, readdir and exec, and decides each from the
+      plan. Rules are path prefixes, so a rename, clone, copyfile or exchangedata whose source
+      is an ancestor of a deny_read, deny_write, noexec or protect path is refused: moving the
+      ancestor would carry the protected tree out from under its rule (found in the spike,
+      10f1f32). A hard link, rename, clone or copy of a read-denied file into a granted tree is
+      refused. An event the client does not answer before its deadline is denied
+      (ES_DEADLINE_MISS_MODE_FAIL_CLOSED). stat is not an event and stays allowed, as under
+      Seatbelt's file-test-existence. Falsified by any planted operation, with its control
+      passing, that makes a denied file readable or a non-granted path written.
+    links:
+      - type: constraint-satisfies
+        target: SC-ZW-2
+      - type: constraint-satisfies
+        target: SC-ZW-3
+      - type: constraint-satisfies
+        target: SC-ZW-18
+
+  - id: REQ-ZW-065
+    type: requirement
+    title: "Endpoint Security: no session process runs on once its client is gone"
+    status: draft
+    release: v0.3.0
+    description: >
+      A Seatbelt sandbox is attached to the process by the kernel; an Endpoint Security client
+      is a process, and when it exits nothing decides the session's events any more. So the
+      session must not outlive the client. The client denies the session signalling,
+      suspending or taking a task port of the supervisor (AUTH_SIGNAL, AUTH_PROC_SUSPEND_RESUME,
+      AUTH_GET_TASK, AUTH_GET_TASK_READ). Ending the client from outside the session (a
+      SIGKILL of the supervisor, a crash, es_delete_client) must end every session process. How
+      is an open design question, put to the owner; until it is answered this requirement blocks the
+      backend from becoming the default. Falsified by a session process that runs on, or opens
+      a file, after its client was killed.
+    links:
+      - type: constraint-satisfies
+        target: SC-ZW-1
+      - type: constraint-satisfies
+        target: SC-ZW-26
+
+  - id: REQ-ZW-066
+    type: requirement
+    title: "Endpoint Security: UNIX-socket connect and bind follow unix_sockets and unix_socket_dirs"
+    status: draft
+    release: v0.3.0
+    description: >
+      A UNIX-socket connect is not a file open, so the open rules do not cover it: in the spike
+      an agent reached ssh-agent's socket through an inherited SSH_AUTH_SOCK. The client
+      subscribes to AUTH_UIPC_CONNECT and AUTH_UIPC_BIND and allows them only in the session's
+      socket directory and unix_socket_dirs, as the Seatbelt backend does. Falsified by a
+      connect to a listening socket outside those directories that succeeds, with a connect
+      inside them as control.
+    links:
+      - type: constraint-satisfies
+        target: SC-ZW-17
+      - type: constraint-satisfies
+        target: SC-ZW-23
+
+  - id: REQ-ZW-067
+    type: requirement
+    title: "Endpoint Security: Mach lookups are allowed only from the base list and mach_lookup"
+    status: draft
+    release: v0.3.0
+    description: >
+      The client answers AUTH_BOOTSTRAP_LOOK_UP from the same allowlist the Seatbelt policy
+      emits: the base services, the resolver services when the network mode needs them, and the
+      profile's mach_lookup. A lookup cannot be cached, so each is answered. The keychain is one
+      service (com.apple.SecurityServer): allowing it gives the session every item whose access
+      list trusts the calling program, and denying it stops logins stored there (seen in the
+      spike). zwinger does not choose per item; allowing the service is listed in not_enforced
+      as "keychain items (whole service allowed)". Falsified by a lookup of a service outside
+      the list that succeeds, with a listed one as control.
+    links:
+      - type: constraint-satisfies
+        target: SC-ZW-16
+      - type: constraint-satisfies
+        target: SC-ZW-17
+
+  - id: REQ-ZW-068
+    type: requirement
+    title: "Endpoint Security: a setuid or setgid program does not run, and the refusal is reported"
+    status: draft
+    release: v0.3.0
+    description: >
+      Under the descendants client macOS kills a setuid program after its exec is authorized
+      (SIGKILL, exit 137, in the spike for /bin/ps), where the Seatbelt backend refuses the exec
+      (126). The client denies the exec of a set-id file itself, so the session sees an exec
+      error as under Seatbelt, and the denial is logged. Falsified by a set-id program that
+      runs, or that dies by an unexplained SIGKILL instead of a refused exec.
+    links:
+      - type: constraint-satisfies
+        target: SC-ZW-3
+
+  - id: REQ-ZW-069
+    type: requirement
+    title: "Which macOS backend confined a run is visible, and the fallback is never silent"
+    status: draft
+    release: v0.3.0
+    description: >
+      run's summary and its event name the backend (endpoint-security or seatbelt). When the
+      Endpoint Security client cannot start, run says why on stderr and confines with Seatbelt;
+      a profile option can make that a refusal (exit 78) instead. The event key is optional in
+      zwinger.event.v1 (seam zwinger-warte/event-nested-events: optional keys need no warte
+      release). Falsified by a run whose record or summary names a backend other than the one
+      that confined it.
+    links:
+      - type: constraint-satisfies
+        target: SC-ZW-1
+      - type: constraint-satisfies
+        target: SC-ZW-19
+
+  - id: REQ-ZW-070
+    type: requirement
+    title: "The network rules hold under the Endpoint Security backend"
+    status: draft
+    release: v0.3.0
+    description: >
+      Endpoint Security has no authorization event for IP sockets, so network.mode none and
+      network.allow are not enforced by the client. Today Seatbelt enforces them on macOS (only
+      the proxy's loopback port is reachable). How they are enforced under the new backend is an
+      open design question, put to the owner; until it is answered a run whose profile restricts the
+      network uses Seatbelt, or reports the network as not enforced, never neither. Falsified by
+      a TCP connect to an address the profile does not allow that succeeds while the run reports
+      the network as enforced.
+    links:
+      - type: constraint-satisfies
+        target: SC-ZW-5
+
+  - id: DD-ZW-044
+    type: design-decision
+    title: "Open: client death and network enforcement under Endpoint Security"
+    status: draft
+    description: >
+      Two forks for the owner, raised by the spike, before the backend is built: how a session
+      ends when its client is gone (REQ-ZW-065), and what enforces the network rules
+      (REQ-ZW-070). Options and a recommendation go to the owner as a decision card; this record
+      is updated with the answer.
+    decision: >
+      Pending.
+    rationale: >
+      Both are cases where the new backend would fail open where Seatbelt fails closed.
+    links:
+      - type: satisfies
+        target: REQ-ZW-065
+      - type: satisfies
+        target: REQ-ZW-070
