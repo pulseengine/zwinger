@@ -941,6 +941,45 @@ artifacts:
       - type: constraint-satisfies
         target: SC-ZW-14
 
+  - id: REQ-ZW-063
+    type: requirement
+    title: "A zwinger run inside a session writes its events where the outer record names them"
+    status: implemented
+    release: v0.2.0
+    description: >
+      zwinger#128, owner decision nested-dir (2026-12-15). Before confining, run creates
+      <stem>.nested/ beside its start record (mode 0700), in the events directory and so
+      outside every write grant, grants write to that directory alone, and sets
+      ZWINGER_EVENTS_DIR to it for the session. A zwinger run inside the session writes its
+      events there unchanged, and the outer start record names the directory in nested_events
+      (a file name, no path). Records in it are written from inside the session and prove only
+      what the session left there; the outer records stay out of its reach. When the directory
+      cannot be created, nested runs write no events, as before, and stderr says so.
+    links:
+      - type: constraint-satisfies
+        target: SC-ZW-6
+
+  - id: DD-ZW-042
+    type: design-decision
+    title: "Nested runs write their events into a directory per session"
+    status: approved
+    description: >
+      Owner decision nested-dir, 2026-12-15 (zwinger#128), over granting the outer events
+      directory (the session could forge or delete the outer records) and over forwarding inner
+      events to the supervisor over an inherited descriptor.
+    decision: >
+      The outer run creates <stem>.nested/ beside its start record before confining, grants
+      write to it alone, sets ZWINGER_EVENTS_DIR to it, and names it in its start record.
+    rationale: >
+      Whatever channel carries them, the inner records are produced inside the session and can
+      be forged by it, so a descriptor channel buys no trust; it would add a wire protocol and
+      make the supervisor read bytes from the session, which #127 relies on it never doing. A
+      directory is the pattern the proxy log already uses and works the same under Landlock
+      and Seatbelt.
+    links:
+      - type: satisfies
+        target: REQ-ZW-063
+
   - id: DD-ZW-039
     type: design-decision
     title: "Fill variables into the parsed template, not into its text"

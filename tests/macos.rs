@@ -1454,6 +1454,45 @@ fn network_allow_reaches_a_named_host_through_the_proxy_and_nothing_else() {
     assert!(evs.iter().all(|e| e["network"] == "proxy"), "{evs:?}");
 }
 
+// rivet: verifies REQ-ZW-063
+#[test]
+fn the_session_writes_only_into_the_nested_events_dir_its_record_names() {
+    // Seatbelt does not nest, so a real inner run cannot be shown here (it is on Linux); this
+    // shows the grant: ZWINGER_EVENTS_DIR points at the named directory, the session can write
+    // there and not into the outer events directory.
+    let sc = Scene::new("");
+    let dir = sc.path("o/events");
+    std::fs::create_dir_all(&dir).unwrap();
+    let script = format!(
+        "echo n > \"$ZWINGER_EVENTS_DIR/inner.yaml\" || exit 3; echo forged > {}/forged.yaml; echo \"$ZWINGER_EVENTS_DIR\"",
+        s(&dir)
+    );
+    let o = sc.run_env(&bash(&script), &[("ZWINGER_EVENTS_DIR", s(&dir))]);
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    assert!(
+        !dir.join("forged.yaml").exists(),
+        "the session wrote into the outer events dir"
+    );
+    let evs: Vec<serde_json::Value> = std::fs::read_dir(&dir)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .filter(|p| p.is_file() && p.extension().is_some_and(|x| x == "yaml"))
+        .map(|p| rivet_yaml::from_str(&std::fs::read_to_string(p).unwrap()).unwrap())
+        .collect();
+    assert_eq!(evs.len(), 1, "{evs:?}");
+    let name = evs[0]["nested_events"]
+        .as_str()
+        .expect("the record names the dir");
+    let nested = dir.join(name).canonicalize().unwrap();
+    assert!(nested.join("inner.yaml").is_file());
+    let told = String::from_utf8_lossy(&o.stdout);
+    assert_eq!(
+        told.trim(),
+        s(&nested),
+        "ZWINGER_EVENTS_DIR is the named directory"
+    );
+}
+
 // rivet: verifies REQ-ZW-054
 #[test]
 fn a_run_without_network_allow_starts_no_proxy() {
