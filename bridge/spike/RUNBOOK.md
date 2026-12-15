@@ -41,6 +41,13 @@ only from inside an app bundle, so the signed build is `es_spike.app`.
    did not accept the profile: the Mac is not in it, the certificate is not, or the bundle ID
    differs.
 
+**Safety on a Mac you use.** `es_spike` is not a system extension and installs nothing. Its
+client is `es_new_descendants_client`, which sees only the processes `es_spike` itself starts: the
+rest of the Mac sends it no events and cannot be slowed by it. An open it does not answer is
+denied after one second (`ES_DEADLINE_MISS_MODE_FAIL_CLOSED`, check 6), and only within that
+tree. The off switch is to end the process (Ctrl-C, or `pkill es_spike`). The client goes with
+it, and Endpoint Security then stops deciding for that tree.
+
 Then continue with parts 2 and 3, running `./es_spike.app/Contents/MacOS/es_spike` wherever they
 say `./es_spike`. Bluetooth (check 4) can be checked on this Mac.
 
