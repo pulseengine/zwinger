@@ -43,9 +43,19 @@ static int n_deny_service;
 static const char *slow_path;
 static atomic_long n_denied, n_allowed, n_events, n_lookups;
 static int verbose = 1;
-static int show_lookups;
+static int show_lookups;  // run --show-lookups: print every Mach lookup, allowed or not
 static FILE *logf;  // run --log FILE: decisions go there, not into the session's terminal
-#define LOG (logf ? logf : stderr)  // run --show-lookups: print every Mach lookup, allowed or not
+#define LOG (logf ? logf : stderr)
+
+// Paths and service names come from the session; control bytes are written as \xNN so a
+// name cannot forge or hide a log line, or drive the terminal.
+static void put_escaped(FILE *f, const char *p, size_t len) {
+    for (size_t i = 0; i < len; i++) {
+        unsigned char ch = (unsigned char)p[i];
+        if (ch < 0x20 || ch == 0x7f || ch == '\\') fprintf(f, "\\x%02x", ch);
+        else fputc(ch, f);
+    }
+}
 
 static int under(const char *path, size_t len, const char *dir) {
     size_t d = strlen(dir);
@@ -104,7 +114,13 @@ static int source_denied(const es_file_t *f) { return file_denied(f) || holds_ru
 
 static void log_decision(const char *what, const char *path, size_t len, int deny) {
     if (deny) atomic_fetch_add(&n_denied, 1); else atomic_fetch_add(&n_allowed, 1);
-    if (verbose && deny) fprintf(LOG, "es_spike: DENY %s %.*s\n", what, (int)len, path);
+    if (verbose && deny) {
+        flockfile(LOG);
+        fprintf(LOG, "es_spike: DENY %s ", what);
+        put_escaped(LOG, path, len);
+        fputc('\n', LOG);
+        funlockfile(LOG);
+    }
 }
 
 static void respond(es_client_t *c, const es_message_t *m, int deny, int cache) {
@@ -203,7 +219,13 @@ static void handle(es_client_t *c, const es_message_t *m) {
                 deny = 1;
         atomic_fetch_add(&n_lookups, 1);
         if (show_lookups)
-            fprintf(LOG, "es_spike: lookup %.*s\n", (int)s.length, s.data);
+        {
+            flockfile(LOG);
+            fputs("es_spike: lookup ", LOG);
+            put_escaped(LOG, s.data, s.length);
+            fputc('\n', LOG);
+            funlockfile(LOG);
+        }
         log_decision("mach-lookup", s.data, s.length, deny);
         respond(c, m, deny, false);  // lookups cannot be cached
         return;
@@ -439,7 +461,7 @@ static int run(int argc, char **argv) {
         if (!strcmp(argv[i], "--show-lookups")) { show_lookups = 1; continue; }
         if (i + 1 >= argc) break;
         if (!strcmp(argv[i], "--log")) {
-            logf = fopen(argv[++i], "a");
+            logf = fopen(argv[++i], "ae");  // close-on-exec: the confined command gets no handle on it
             if (!logf) { perror("es_spike: --log"); return 2; }
             setvbuf(logf, NULL, _IOLBF, 0);
         } else if (!strcmp(argv[i], "--deny-read") && n_deny_read < MAX_RULES) deny_read[n_deny_read++] = argv[++i];
