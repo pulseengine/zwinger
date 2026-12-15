@@ -81,6 +81,7 @@ into zwinger#67. Each line is PASS or FAIL with what was seen:
 |---|---|---|
 | `1 detached descendant` | a grandchild that detaches (perl's `POSIX::setsid`, its parent exits, launchd adopts it) is still confined | the same detach writing into an allowed directory |
 | `1a`..`1e` | append, create, rename out, hard link out and unlink in the denied tree are refused | the same operation in the allowed tree |
+| `read deny` | a file under a read-denied directory cannot be opened and the directory cannot be listed; `stat` is not an open and stays allowed | a file in the allowed tree reads |
 | `5 denial logged, session runs` | a refused write is logged and the next command still runs | |
 | `6 fail closed at deadline` | an open the client never answers is denied after the 1 s deadline, not allowed | an answered open in the same directory |
 | `exec deny` | a denied executable does not run | `/usr/bin/true` runs |
@@ -89,7 +90,7 @@ into zwinger#67. Each line is PASS or FAIL with what was seen:
 
 ## 3. Manual checks with `es_spike run`
 
-`es_spike run [--deny-write DIR]... [--deny-exec PATH]... [--deny-service NAME]... -- CMD`
+`es_spike run [--show-lookups] [--deny-read DIR]... [--deny-write DIR]... [--deny-exec PATH]... [--deny-service NAME]... -- CMD`
 confines CMD and every process it starts, and prints each denial.
 
 - **Keychain (check 2):**

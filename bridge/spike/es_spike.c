@@ -3,7 +3,7 @@
 //
 // Two modes:
 //   es_spike check          the automated checks, each with a control; exit 0 only if all pass
-//   es_spike run [--show-lookups] [--deny-write DIR]... [--deny-exec PATH]... [--deny-service NAME]... -- CMD...
+//   es_spike run [--show-lookups] [--deny-read DIR]... [--deny-write DIR]... [--deny-exec PATH]... [--deny-service NAME]... -- CMD...
 //                           confine CMD and its descendants, log every decision, for the manual
 //                           checks (keychain login, remote control, Bluetooth) in RUNBOOK.md
 //
@@ -30,6 +30,8 @@
 
 #define MAX_RULES 16
 
+static const char *deny_read[MAX_RULES];  // no open at all, for reading or writing
+static int n_deny_read;
 static const char *deny_write[MAX_RULES];
 static int n_deny_write;
 static const char *deny_exec[MAX_RULES];
@@ -65,6 +67,12 @@ static int new_path_denied(const es_file_t *dir, es_string_token_t name) {
 
 static int file_denied(const es_file_t *f) { return write_denied(f->path.data, f->path.length); }
 
+static int read_denied(const es_file_t *f) {
+    for (int i = 0; i < n_deny_read; i++)
+        if (under(f->path.data, f->path.length, deny_read[i])) return 1;
+    return 0;
+}
+
 static void log_decision(const char *what, const char *path, size_t len, int deny) {
     if (deny) atomic_fetch_add(&n_denied, 1); else atomic_fetch_add(&n_allowed, 1);
     if (verbose && deny) fprintf(stderr, "es_spike: DENY %s %.*s\n", what, (int)len, path);
@@ -87,8 +95,9 @@ static void handle(es_client_t *c, const es_message_t *m) {
             return;  // no response: the kernel's deadline mode decides
         }
         int writes = (m->event.open.fflag & FWRITE) != 0;
-        deny = writes && file_denied(f);
-        log_decision("open-for-write", f->path.data, f->path.length, deny);
+        int rd = read_denied(f);
+        deny = rd || (writes && file_denied(f));
+        log_decision(rd ? "open" : "open-for-write", f->path.data, f->path.length, deny);
         es_respond_flags_result(c, m, deny ? 0 : UINT32_MAX, false);
         return;
     }
@@ -221,16 +230,18 @@ static int exists(const char *p) { struct stat s; return stat(p, &s) == 0; }
 static int check(void) {
     char root[] = "/private/tmp/es_spike.XXXXXX";
     if (!mkdtemp(root)) { perror("mkdtemp"); return 70; }
-    static char deny[PATH_MAX], allow[PATH_MAX], slow[PATH_MAX], badexec[PATH_MAX];
+    static char deny[PATH_MAX], allow[PATH_MAX], slow[PATH_MAX], badexec[PATH_MAX], hidden[PATH_MAX];
     snprintf(deny, sizeof deny, "%s/deny", root);
     snprintf(allow, sizeof allow, "%s/allow", root);
     snprintf(slow, sizeof slow, "%s/allow/slow", root);
     snprintf(badexec, sizeof badexec, "%s/allow/true-copy", root);
+    snprintf(hidden, sizeof hidden, "%s/hidden", root);
     mkdir(deny, 0700);
+    mkdir(hidden, 0700);
     mkdir(allow, 0700);
     char cmd[4 * PATH_MAX];
-    snprintf(cmd, sizeof cmd, "echo seed > %s/existing && echo s > %s && cp /usr/bin/true %s", deny,
-             slow, badexec);
+    snprintf(cmd, sizeof cmd, "echo seed > %s/existing && echo s > %s && cp /usr/bin/true %s && echo k > %s/key", deny,
+             slow, badexec, hidden);
     if (sh(cmd) != 0) { fprintf(stderr, "es_spike: setup failed\n"); return 70; }
 
     // Latency baseline, before any client exists.
@@ -241,6 +252,7 @@ static int check(void) {
 
     deny_write[n_deny_write++] = deny;
     deny_exec[n_deny_exec++] = badexec;
+    deny_read[n_deny_read++] = hidden;
     deny_service[n_deny_service++] = "com.apple.SecurityServer";
     es_client_t *c = start_client();
     (void)c;
@@ -273,6 +285,18 @@ static int check(void) {
         snprintf(good, sizeof good, ops[i].good, deny, allow);
         int rb = sh(bad), rg = sh(good);
         report(ops[i].name, rb != 0 && rg == 0, rg != 0 ? "control failed" : (rb == 0 ? "not refused" : "refused; control ok"));
+    }
+
+    // Read deny: a file under a read-denied directory cannot be read, nor the directory
+    // listed. Control: a file in the allowed tree reads. stat() is not an open and is not covered.
+    {
+        char bad[2 * PATH_MAX], lst[2 * PATH_MAX], good[2 * PATH_MAX];
+        snprintf(bad, sizeof bad, "cat %s/key > /dev/null", hidden);
+        snprintf(lst, sizeof lst, "ls %s > /dev/null", hidden);
+        snprintf(good, sizeof good, "cat %s/w > /dev/null", allow);
+        int rb = sh(bad), rl = sh(lst), rg = sh(good);
+        report("read deny", rb != 0 && rl != 0 && rg == 0,
+               rg ? "control failed" : (rb == 0 ? "read not refused" : (rl == 0 ? "read refused; listing not refused" : "read and listing refused; control ok")));
     }
 
     // 5. A denial is refused and logged, and the session keeps running.
@@ -336,7 +360,8 @@ static int run(int argc, char **argv) {
     for (; i < argc && strcmp(argv[i], "--") != 0; i++) {
         if (!strcmp(argv[i], "--show-lookups")) { show_lookups = 1; continue; }
         if (i + 1 >= argc) break;
-        if (!strcmp(argv[i], "--deny-write") && n_deny_write < MAX_RULES) deny_write[n_deny_write++] = argv[++i];
+        if (!strcmp(argv[i], "--deny-read") && n_deny_read < MAX_RULES) deny_read[n_deny_read++] = argv[++i];
+        else if (!strcmp(argv[i], "--deny-write") && n_deny_write < MAX_RULES) deny_write[n_deny_write++] = argv[++i];
         else if (!strcmp(argv[i], "--deny-exec") && n_deny_exec < MAX_RULES) deny_exec[n_deny_exec++] = argv[++i];
         else if (!strcmp(argv[i], "--deny-service") && n_deny_service < MAX_RULES) deny_service[n_deny_service++] = argv[++i];
         else { fprintf(stderr, "es_spike: unknown option %s\n", argv[i]); return 2; }
@@ -365,7 +390,7 @@ int main(int argc, char **argv) {
     if (argc >= 2 && !strcmp(argv[1], "check")) return check();
     if (argc >= 2 && !strcmp(argv[1], "run")) return run(argc, argv);
     fprintf(stderr, "usage: es_spike check\n"
-                    "       es_spike run [--show-lookups] [--deny-write DIR]... [--deny-exec PATH]... "
+                    "       es_spike run [--show-lookups] [--deny-read DIR]... [--deny-write DIR]... [--deny-exec PATH]... "
                     "[--deny-service NAME]... -- CMD [ARG...]\n");
     return 2;
 }
