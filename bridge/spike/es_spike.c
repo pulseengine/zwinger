@@ -17,6 +17,8 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <mach-o/dyld.h>
+#include <servers/bootstrap.h>
 #include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -36,7 +38,7 @@ static const char *deny_service[MAX_RULES];
 static int n_deny_service;
 // An open of this exact path is never answered, so the deadline decides it (check 6).
 static const char *slow_path;
-static atomic_long n_denied, n_allowed, n_events;
+static atomic_long n_denied, n_allowed, n_events, n_lookups;
 static int verbose = 1;
 
 static int under(const char *path, size_t len, const char *dir) {
@@ -141,6 +143,7 @@ static void handle(es_client_t *c, const es_message_t *m) {
             if (s.length == strlen(deny_service[i]) &&
                 strncmp(s.data, deny_service[i], s.length) == 0)
                 deny = 1;
+        atomic_fetch_add(&n_lookups, 1);
         log_decision("mach-lookup", s.data, s.length, deny);
         respond(c, m, deny, false);  // lookups cannot be cached
         return;
@@ -241,9 +244,9 @@ static int check(void) {
 
     // 1. The tree holds: a grandchild that detaches (setsid, parent exits, reparented to launchd)
     //    is still confined. Control: the same into an allowed directory succeeds.
-    snprintf(cmd, sizeof cmd, "( setsid sh -c 'sleep 1; echo x > %s/escaped' & ) ; exit 0", deny);
+    snprintf(cmd, sizeof cmd, "( /usr/bin/perl -MPOSIX -e 'setsid or die; exec @ARGV' sh -c 'sleep 1; echo x > %s/escaped' & ) ; exit 0", deny);
     sh(cmd);
-    snprintf(cmd, sizeof cmd, "( setsid sh -c 'sleep 1; echo x > %s/detached' & ) ; exit 0", allow);
+    snprintf(cmd, sizeof cmd, "( /usr/bin/perl -MPOSIX -e 'setsid or die; exec @ARGV' sh -c 'sleep 1; echo x > %s/detached' & ) ; exit 0", allow);
     sh(cmd);
     sleep(3);
     char p1[PATH_MAX], p2[PATH_MAX];
@@ -295,12 +298,22 @@ static int check(void) {
     int rx = sh(badexec), rxc = sh("/usr/bin/true");
     report("exec deny", rx != 0 && rxc == 0, rxc ? "control failed" : (rx ? "refused; control ok" : "not refused"));
 
-    // Mach lookup: SecurityServer is denied, so `security` cannot reach the keychain daemon.
-    // Control: the same command with the service allowed reaches the daemon.
-    int rm = sh("/usr/bin/security list-keychains -d user > /dev/null 2>&1");
+    // Mach lookup: a descendant asks launchd for com.apple.SecurityServer directly
+    // (es_spike lookup NAME). Denied, the lookup fails; control: allowed, it succeeds.
+    // n_lookups tells "refused" from "no lookup event arrived at all".
+    char self[PATH_MAX];
+    uint32_t selfsz = sizeof self;
+    if (_NSGetExecutablePath(self, &selfsz) != 0) self[0] = 0;
+    snprintf(cmd, sizeof cmd, "'%s' lookup com.apple.SecurityServer", self);
+    long l0 = atomic_load(&n_lookups);
+    int rm = sh(cmd);
+    long lseen = atomic_load(&n_lookups) - l0;
     n_deny_service = 0;
-    int rmc = sh("/usr/bin/security list-keychains -d user > /dev/null 2>&1");
-    report("mach lookup deny", rm != 0 && rmc == 0, rmc ? "control failed" : (rm ? "refused; control ok" : "not refused"));
+    int rmc = sh(cmd);
+    char dm[128];
+    snprintf(dm, sizeof dm, "%s; %ld lookup event(s) for the denied run",
+             rmc ? "control failed" : (rm ? "refused; control ok" : "not refused"), lseen);
+    report("mach lookup deny", rm != 0 && rmc == 0, dm);
 
     // Latency: 2000 opens under the client against the baseline taken before it existed.
     snprintf(cmd, sizeof cmd, "i=0; while [ $i -lt 2000 ]; do : < %s/after; i=$((i+1)); done", allow);
@@ -340,6 +353,11 @@ static int run(int argc, char **argv) {
 }
 
 int main(int argc, char **argv) {
+    if (argc == 3 && !strcmp(argv[1], "lookup")) {  // used by check: one bootstrap lookup
+        mach_port_t port = MACH_PORT_NULL;
+        kern_return_t kr = bootstrap_look_up(bootstrap_port, argv[2], &port);
+        return kr == KERN_SUCCESS ? 0 : 1;
+    }
     if (argc >= 2 && !strcmp(argv[1], "check")) return check();
     if (argc >= 2 && !strcmp(argv[1], "run")) return run(argc, argv);
     fprintf(stderr, "usage: es_spike check\n"
