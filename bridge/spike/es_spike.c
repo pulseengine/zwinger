@@ -3,7 +3,7 @@
 //
 // Two modes:
 //   es_spike check          the automated checks, each with a control; exit 0 only if all pass
-//   es_spike run [--show-lookups] [--deny-read DIR]... [--deny-write DIR]... [--deny-exec PATH]... [--deny-service NAME]... -- CMD...
+//   es_spike run [--log FILE] [--show-lookups] [--deny-read DIR]... [--deny-write DIR]... [--deny-exec PATH]... [--deny-service NAME]... -- CMD...
 //                           confine CMD and its descendants, log every decision, for the manual
 //                           checks (keychain login, remote control, Bluetooth) in RUNBOOK.md
 //
@@ -43,7 +43,9 @@ static int n_deny_service;
 static const char *slow_path;
 static atomic_long n_denied, n_allowed, n_events, n_lookups;
 static int verbose = 1;
-static int show_lookups;  // run --show-lookups: print every Mach lookup, allowed or not
+static int show_lookups;
+static FILE *logf;  // run --log FILE: decisions go there, not into the session's terminal
+#define LOG (logf ? logf : stderr)  // run --show-lookups: print every Mach lookup, allowed or not
 
 static int under(const char *path, size_t len, const char *dir) {
     size_t d = strlen(dir);
@@ -102,7 +104,7 @@ static int source_denied(const es_file_t *f) { return file_denied(f) || holds_ru
 
 static void log_decision(const char *what, const char *path, size_t len, int deny) {
     if (deny) atomic_fetch_add(&n_denied, 1); else atomic_fetch_add(&n_allowed, 1);
-    if (verbose && deny) fprintf(stderr, "es_spike: DENY %s %.*s\n", what, (int)len, path);
+    if (verbose && deny) fprintf(LOG, "es_spike: DENY %s %.*s\n", what, (int)len, path);
 }
 
 static void respond(es_client_t *c, const es_message_t *m, int deny, int cache) {
@@ -201,7 +203,7 @@ static void handle(es_client_t *c, const es_message_t *m) {
                 deny = 1;
         atomic_fetch_add(&n_lookups, 1);
         if (show_lookups)
-            fprintf(stderr, "es_spike: lookup %.*s\n", (int)s.length, s.data);
+            fprintf(LOG, "es_spike: lookup %.*s\n", (int)s.length, s.data);
         log_decision("mach-lookup", s.data, s.length, deny);
         respond(c, m, deny, false);  // lookups cannot be cached
         return;
@@ -436,7 +438,11 @@ static int run(int argc, char **argv) {
     for (; i < argc && strcmp(argv[i], "--") != 0; i++) {
         if (!strcmp(argv[i], "--show-lookups")) { show_lookups = 1; continue; }
         if (i + 1 >= argc) break;
-        if (!strcmp(argv[i], "--deny-read") && n_deny_read < MAX_RULES) deny_read[n_deny_read++] = argv[++i];
+        if (!strcmp(argv[i], "--log")) {
+            logf = fopen(argv[++i], "a");
+            if (!logf) { perror("es_spike: --log"); return 2; }
+            setvbuf(logf, NULL, _IOLBF, 0);
+        } else if (!strcmp(argv[i], "--deny-read") && n_deny_read < MAX_RULES) deny_read[n_deny_read++] = argv[++i];
         else if (!strcmp(argv[i], "--deny-write") && n_deny_write < MAX_RULES) deny_write[n_deny_write++] = argv[++i];
         else if (!strcmp(argv[i], "--deny-exec") && n_deny_exec < MAX_RULES) deny_exec[n_deny_exec++] = argv[++i];
         else if (!strcmp(argv[i], "--deny-service") && n_deny_service < MAX_RULES) deny_service[n_deny_service++] = argv[++i];
@@ -452,7 +458,7 @@ static int run(int argc, char **argv) {
     }
     int st = 0;
     waitpid(p, &st, 0);
-    fprintf(stderr, "es_spike: %ld events, %ld allowed, %ld denied\n", atomic_load(&n_events),
+    fprintf(LOG, "es_spike: %ld events, %ld allowed, %ld denied\n", atomic_load(&n_events),
             atomic_load(&n_allowed), atomic_load(&n_denied));
     return WIFEXITED(st) ? WEXITSTATUS(st) : 128 + WTERMSIG(st);
 }
@@ -468,7 +474,7 @@ int main(int argc, char **argv) {
     if (argc >= 2 && !strcmp(argv[1], "check")) return check();
     if (argc >= 2 && !strcmp(argv[1], "run")) return run(argc, argv);
     fprintf(stderr, "usage: es_spike check\n"
-                    "       es_spike run [--show-lookups] [--deny-read DIR]... [--deny-write DIR]... [--deny-exec PATH]... "
+                    "       es_spike run [--log FILE] [--show-lookups] [--deny-read DIR]... [--deny-write DIR]... [--deny-exec PATH]... "
                     "[--deny-service NAME]... -- CMD [ARG...]\n");
     return 2;
 }

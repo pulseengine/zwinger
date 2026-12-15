@@ -91,7 +91,7 @@ into zwinger#67. Each line is PASS or FAIL with what was seen:
 
 ## 3. Manual checks with `es_spike run`
 
-`es_spike run [--show-lookups] [--deny-read DIR]... [--deny-write DIR]... [--deny-exec PATH]... [--deny-service NAME]... -- CMD`
+`es_spike run [--log FILE] [--show-lookups] [--deny-read DIR]... [--deny-write DIR]... [--deny-exec PATH]... [--deny-service NAME]... -- CMD`
 confines CMD and every process it starts, and prints each denial.
 
 - **Keychain (check 2):**
