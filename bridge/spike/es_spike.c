@@ -47,12 +47,13 @@ static int show_lookups;  // run --show-lookups: print every Mach lookup, allowe
 static FILE *logf;  // run --log FILE: decisions go there, not into the session's terminal
 #define LOG (logf ? logf : stderr)
 
-// Paths and service names come from the session; control bytes are written as \xNN so a
+// Paths and service names come from the session; every byte outside printable ASCII is
+// written as \xNN (C1 controls and bidi or zero-width characters included) so a
 // name cannot forge or hide a log line, or drive the terminal.
 static void put_escaped(FILE *f, const char *p, size_t len) {
     for (size_t i = 0; i < len; i++) {
         unsigned char ch = (unsigned char)p[i];
-        if (ch < 0x20 || ch == 0x7f || ch == '\\') fprintf(f, "\\x%02x", ch);
+        if (ch < 0x20 || ch >= 0x7f || ch == '\\') fprintf(f, "\\x%02x", ch);
         else fputc(ch, f);
     }
 }
