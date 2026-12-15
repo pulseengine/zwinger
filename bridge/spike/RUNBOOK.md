@@ -2,12 +2,47 @@
 
 `es_spike` answers one question: does `es_new_descendants_client` (macOS 27) confine one process
 tree well enough to become zwinger's macOS backend? It needs Apple's
-`com.apple.developer.endpoint-security.client` entitlement. Until Apple grants it, run it in a
-throwaway macOS 27 VM where SIP and AMFI are relaxed. Do not relax them on a Mac you use.
+`com.apple.developer.endpoint-security.client` entitlement. With Apple's grant, build it signed
+(part 0). Without it, run it in a throwaway macOS 27 VM where SIP and AMFI are relaxed (part 1).
+Do not relax them on a Mac you use.
 
 On a normal Mac the ad-hoc-signed binary is killed at start (`Killed: 9`, exit 137): AMFI refuses
 the restricted entitlement. An unsigned build reports `not entitled` and exits 70. Both are the
 expected refusals, not bugs.
+
+## 0. On your own Mac, with Apple's grant
+
+With the entitlement assigned to the team, no VM and no relaxed SIP or AMFI are needed. A
+restricted entitlement is honoured only with a provisioning profile, and macOS reads the profile
+only from inside an app bundle, so the signed build is `es_spike.app`.
+
+1. In the Apple Developer portal, Certificates, Identifiers & Profiles:
+   - **Devices:** register this Mac by its Provisioning UDID
+     (`system_profiler SPHardwareDataType | grep "Provisioning UDID"`), if it is not listed.
+   - **Identifiers:** a new App ID, explicit bundle ID `eu.pulseengine.zwinger.es-spike`, with
+     the Endpoint Security capability (under Capability Requests or Additional Capabilities,
+     where the granted capabilities appear).
+   - **Profiles:** a new macOS App Development profile for that App ID, with your Apple
+     Development certificate and this Mac. Download it as
+     `bridge/spike/es_spike.provisionprofile` (ignored by git).
+2. The signing identity: `security find-identity -v -p codesigning` lists it, for example
+   `Apple Development: Your Name (ABCDE12345)`. Xcode, Settings, Accounts creates one if none
+   is listed.
+3. Build and run:
+
+   ```sh
+   cd zwinger/bridge/spike
+   ./build.sh es_spike.provisionprofile "Apple Development: Your Name (ABCDE12345)"
+   ./es_spike.app/Contents/MacOS/es_spike check
+   ```
+
+   The script takes the entitlements from the profile and refuses a profile without the
+   Endpoint Security entitlement or with a wildcard App ID. `Killed: 9` at start means AMFI
+   did not accept the profile: the Mac is not in it, the certificate is not, or the bundle ID
+   differs.
+
+Then continue with parts 2 and 3, running `./es_spike.app/Contents/MacOS/es_spike` wherever they
+say `./es_spike`. Bluetooth (check 4) can be checked on this Mac.
 
 ## 1. A macOS 27 VM
 
