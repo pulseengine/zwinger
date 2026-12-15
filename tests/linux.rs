@@ -984,8 +984,13 @@ fn a_zwinger_run_inside_a_session_writes_its_event_where_the_outer_record_names_
     let dir = sc.path("o/events");
     std::fs::create_dir_all(&dir).unwrap();
     // Planted: the session also tries to forge a record in the outer events directory.
+    // The inner run creates its socket directory outside its own write grants (it has none):
+    // here a runtime directory inside the outer session's write grant.
+    let runtime = sc.path("w/rt");
+    std::fs::create_dir_all(&runtime).unwrap();
     let script = format!(
-        "{ZWINGER} run {} -- /bin/true; rc=$?; echo forged > {}/forged.yaml; exit $rc",
+        "XDG_RUNTIME_DIR={} {ZWINGER} run {} -- /bin/true; rc=$?; echo forged > {}/forged.yaml; exit $rc",
+        s(&runtime),
         s(&inner),
         s(&dir)
     );

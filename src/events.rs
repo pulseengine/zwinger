@@ -201,6 +201,8 @@ pub fn sha256_file(path: &Path) -> Option<String> {
 pub struct Pending {
     file: std::fs::File,
     path: PathBuf,
+    /// The nested events directory, once `nested_dir` made it; removed again by a refusal.
+    nested: Option<PathBuf>,
 }
 
 impl Pending {
@@ -221,7 +223,11 @@ impl Pending {
             .create_new(true)
             .mode(0o600)
             .open(&path)?;
-        Ok(Pending { file, path })
+        Ok(Pending {
+            file,
+            path,
+            nested: None,
+        })
     }
 
     /// Create a file beside the event, named like it with `ext` in place of `yaml` (mode 0600),
@@ -241,11 +247,14 @@ impl Pending {
     /// the events of zwinger runs inside the session (zwinger#128). It lies in the events
     /// directory, outside every write grant (`begin_in` checked that), and the caller grants
     /// write to it alone. On failure nested runs write no events, as before, and stderr says so.
-    pub fn nested_dir(&self) -> Option<PathBuf> {
+    pub fn nested_dir(&mut self) -> Option<PathBuf> {
         use std::os::unix::fs::DirBuilderExt;
         let dir = self.path.with_extension("nested");
         match std::fs::DirBuilder::new().mode(0o700).create(&dir) {
-            Ok(()) => dir.canonicalize().ok(),
+            Ok(()) => {
+                self.nested = Some(dir.clone());
+                dir.canonicalize().ok()
+            }
             Err(e) => {
                 eprintln!(
                     "zwinger: events: cannot create {}: {e}; runs inside the session write no events",
@@ -386,6 +395,12 @@ pub fn write_end(path: &Path, end: &SessionEnd) {
 
 /// Write `event` to `pending` if there is one, reporting (not failing on) any error.
 pub fn end(pending: Option<Pending>, event: &Event) {
+    // A refused run starts no session, so its nested events directory stays empty: remove it.
+    if event.verdict == Verdict::Refused
+        && let Some(n) = pending.as_ref().and_then(|p| p.nested.as_ref())
+    {
+        let _ = std::fs::remove_dir(n);
+    }
     if let Some(p) = pending
         && let Err(e) = p.finish(event)
     {
@@ -403,7 +418,7 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
         let dir = std::env::temp_dir().join(format!("zw-nested-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        let pe = Pending::create(&dir).unwrap();
+        let mut pe = Pending::create(&dir).unwrap();
         let nested = pe.nested_dir().expect("created");
         let stem = pe.path().file_stem().unwrap().to_owned();
         assert_eq!(

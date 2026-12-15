@@ -74,7 +74,7 @@ fn run(opened: &zwinger::inputs::Opened, path: &Path, cmd: &str, args: &[String]
         .writes()
         .filter_map(|(_, w)| w.canonicalize().ok())
         .collect();
-    let pending = events::begin(&grants);
+    let mut pending = events::begin(&grants);
     let sha = Some(opened.sha256.clone());
     // The profile and this executable are what the next run trusts: refuse them inside a
     // write grant (REQ-ZW-024).
@@ -108,7 +108,7 @@ fn run(opened: &zwinger::inputs::Opened, path: &Path, cmd: &str, args: &[String]
     // Nested runs (zwinger#128, owner decision nested-dir): `<event>.nested/` beside the start
     // record, created outside every write grant, then granted, so a zwinger run inside the
     // session writes its events there. The outer record stays out of the session's reach.
-    let nested = pending.as_ref().and_then(events::Pending::nested_dir);
+    let nested = pending.as_mut().and_then(events::Pending::nested_dir);
     let extra: Vec<std::path::PathBuf> = session_tmp.iter().chain(nested.iter()).cloned().collect();
     let with_extra;
     let p = if extra.is_empty() {
@@ -827,7 +827,7 @@ fn run(opened: &zwinger::inputs::Opened, path: &Path, cmd: &str, args: &[String]
         .writes()
         .filter_map(|(_, w)| w.canonicalize().ok())
         .collect();
-    let pending = events::begin(&grants);
+    let mut pending = events::begin(&grants);
     let sha = Some(opened.sha256.clone());
     // The profile and this executable are what the next run trusts: refuse them inside a
     // write grant (REQ-ZW-024).
@@ -861,7 +861,7 @@ fn run(opened: &zwinger::inputs::Opened, path: &Path, cmd: &str, args: &[String]
     // Nested runs (zwinger#128, owner decision nested-dir): `<event>.nested/` beside the start
     // record, created outside every write grant, then granted, so a zwinger run inside the
     // session writes its events there. The outer record stays out of the session's reach.
-    let nested = pending.as_ref().and_then(events::Pending::nested_dir);
+    let nested = pending.as_mut().and_then(events::Pending::nested_dir);
     let extra: Vec<std::path::PathBuf> = session_tmp.iter().chain(nested.iter()).cloned().collect();
     let with_extra;
     let p = if extra.is_empty() {
