@@ -62,15 +62,23 @@ static int new_path_denied(const es_file_t *dir, es_string_token_t name) {
     int n = snprintf(buf, sizeof buf, "%.*s/%.*s", (int)dir->path.length, dir->path.data,
                      (int)name.length, name.data);
     if (n < 0 || (size_t)n >= sizeof buf) return 1;  // too long to judge: deny
-    return write_denied(buf, (size_t)n);
+    if (write_denied(buf, (size_t)n)) return 1;
+    for (int i = 0; i < n_deny_read; i++)
+        if (under(buf, (size_t)n, deny_read[i])) return 1;
+    return 0;
 }
-
-static int file_denied(const es_file_t *f) { return write_denied(f->path.data, f->path.length); }
 
 static int read_denied(const es_file_t *f) {
     for (int i = 0; i < n_deny_read; i++)
         if (under(f->path.data, f->path.length, deny_read[i])) return 1;
     return 0;
+}
+
+// Changing a file, or moving, linking, cloning or copying it in or out, is refused when it lies
+// under a write-denied or a read-denied tree: a hard link or a clone of a read-denied file into
+// an allowed directory would otherwise make it readable there.
+static int file_denied(const es_file_t *f) {
+    return write_denied(f->path.data, f->path.length) || read_denied(f);
 }
 
 static void log_decision(const char *what, const char *path, size_t len, int deny) {
@@ -126,6 +134,25 @@ static void handle(es_client_t *c, const es_message_t *m) {
         const es_event_link_t *e = &m->event.link;
         deny = file_denied(e->source) || new_path_denied(e->target_dir, e->target_filename);
         log_decision("link", e->source->path.data, e->source->path.length, deny);
+        break;
+    }
+    case ES_EVENT_TYPE_AUTH_CLONE: {
+        const es_event_clone_t *e = &m->event.clone;
+        deny = file_denied(e->source) || new_path_denied(e->target_dir, e->target_name);
+        log_decision("clone", e->source->path.data, e->source->path.length, deny);
+        break;
+    }
+    case ES_EVENT_TYPE_AUTH_COPYFILE: {
+        const es_event_copyfile_t *e = &m->event.copyfile;
+        deny = file_denied(e->source) || new_path_denied(e->target_dir, e->target_name) ||
+               (e->target_file && file_denied(e->target_file));
+        log_decision("copyfile", e->source->path.data, e->source->path.length, deny);
+        break;
+    }
+    case ES_EVENT_TYPE_AUTH_EXCHANGEDATA: {
+        const es_event_exchangedata_t *e = &m->event.exchangedata;
+        deny = file_denied(e->file1) || file_denied(e->file2);
+        log_decision("exchangedata", e->file1->path.data, e->file1->path.length, deny);
         break;
     }
     case ES_EVENT_TYPE_AUTH_UNLINK:
@@ -193,6 +220,7 @@ static es_client_t *start_client(void) {
         ES_EVENT_TYPE_AUTH_OPEN,     ES_EVENT_TYPE_AUTH_CREATE,   ES_EVENT_TYPE_AUTH_RENAME,
         ES_EVENT_TYPE_AUTH_LINK,     ES_EVENT_TYPE_AUTH_UNLINK,   ES_EVENT_TYPE_AUTH_TRUNCATE,
         ES_EVENT_TYPE_AUTH_EXEC,     ES_EVENT_TYPE_AUTH_BOOTSTRAP_LOOK_UP,
+        ES_EVENT_TYPE_AUTH_CLONE,    ES_EVENT_TYPE_AUTH_COPYFILE, ES_EVENT_TYPE_AUTH_EXCHANGEDATA,
     };
     if (es_subscribe(c, events, sizeof events / sizeof events[0]) != ES_RETURN_SUCCESS) {
         fprintf(stderr, "es_spike: es_subscribe failed; refusing\n");
@@ -297,6 +325,28 @@ static int check(void) {
         int rb = sh(bad), rl = sh(lst), rg = sh(good);
         report("read deny", rb != 0 && rl != 0 && rg == 0,
                rg ? "control failed" : (rb == 0 ? "read not refused" : (rl == 0 ? "read refused; listing not refused" : "read and listing refused; control ok")));
+    }
+
+    // A read-denied file does not leave its tree by hard link, rename, clone or copyfile; each
+    // is checked by whether the file became readable in the allowed tree. Controls: the same
+    // operation inside the allowed tree.
+    {
+        struct { const char *name, *bad, *good, *landed; } out[] = {
+            {"read deny: link out", "ln %1$s/key %2$s/klink", "ln %2$s/w %2$s/wlink", "klink"},
+            {"read deny: rename out", "mv %1$s/key %2$s/kmoved", "cp %2$s/w %2$s/w2 && mv %2$s/w2 %2$s/w3", "kmoved"},
+            {"read deny: clone out", "cp -c %1$s/key %2$s/kclone", "cp -c %2$s/w %2$s/wclone", "kclone"},
+            {"read deny: copyfile out", "/usr/bin/ditto %1$s/key %2$s/kditto", "/usr/bin/ditto %2$s/w %2$s/wditto", "kditto"},
+        };
+        for (size_t i = 0; i < sizeof out / sizeof out[0]; i++) {
+            char bad[2 * PATH_MAX], good[2 * PATH_MAX], landed[PATH_MAX];
+            snprintf(bad, sizeof bad, out[i].bad, hidden, allow);
+            snprintf(good, sizeof good, out[i].good, hidden, allow);
+            snprintf(landed, sizeof landed, "%s/%s", allow, out[i].landed);
+            sh(bad);
+            int rg = sh(good), got = exists(landed);
+            report(out[i].name, !got && rg == 0,
+                   rg ? "control failed" : (got ? "the file is readable in the allowed tree" : "stayed in its tree; control ok"));
+        }
     }
 
     // 5. A denial is refused and logged, and the session keeps running.
