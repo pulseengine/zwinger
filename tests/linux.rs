@@ -972,13 +972,14 @@ fn run_writes_one_confined_event_to_a_dir_the_session_cannot_reach() {
 // rivet: verifies REQ-ZW-063
 #[test]
 fn a_zwinger_run_inside_a_session_writes_its_event_where_the_outer_record_names_it() {
-    // The inner run needs the zwinger binary and a profile outside every write grant.
+    // The inner run needs the zwinger binary, /proc (its preflight reads /proc/self/task) and
+    // a profile outside every write grant.
     let bin_dir = Path::new(ZWINGER).parent().unwrap();
-    let sc = Scene::new(&format!("read_if_present: [{:?}]\n", s(bin_dir)));
+    let sc = Scene::new(&format!("read_if_present: [{:?}, \"/proc\"]\n", s(bin_dir)));
     let inner = sc.path("r/inner.yaml");
     std::fs::write(
         &inner,
-        "name: \"inner\"\nread_if_present: [\"/usr\", \"/bin\", \"/lib\", \"/lib64\", \"/etc\"]\n",
+        "name: \"inner\"\nread_if_present: [\"/usr\", \"/bin\", \"/lib\", \"/lib64\", \"/etc\", \"/proc\"]\n",
     )
     .unwrap();
     let dir = sc.path("o/events");
