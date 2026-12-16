@@ -37,8 +37,8 @@ artifacts:
     description: >
       Confine the session's process tree with es_new_descendants_client (macOS 27), answering
       its events from the plan, with Seatbelt as the fallback where the client cannot start
-      (owner decision zwinger-es-backend, 2026-12-15). Apple granted the
-      entitlement; the spike passed all five zwinger#67 checks on a real Mac. Until the client
+      (owner decision zwinger-es-backend, 2026-12-15). Apple granted a development profile for the
+      entitlement; the spike ran on a real Mac and found 6 gaps, carried in v0.3. Until the client
       ships, the Seatbelt backend (src/macos.rs) confines zwinger run on macOS: it
       writes the profile as an SBPL policy, applies it with sandbox_init and execs the session,
       and refuses with exit 78 what it cannot enforce. Its parts are listed in artifacts/v0.3.yaml.

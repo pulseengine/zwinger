@@ -1,7 +1,7 @@
 # v0.3.0: the Endpoint Security backend for macOS. Owner decision zwinger-es-backend, 2026-12-15
 # (zwinger#67): Endpoint Security becomes the macOS backend, Seatbelt stays the fallback where the
-# entitlement or the signed bundle is unavailable. The spike (bridge/spike) passed all five #67
-# checks on a real Mac; the requirements below carry over what it found.
+# entitlement or the signed bundle is unavailable. The spike (bridge/spike) ran on a real Mac with
+# a development profile and found 6 gaps; the requirements below carry each of them.
 artifacts:
   - id: DD-ZW-043
     type: design-decision
@@ -12,7 +12,11 @@ artifacts:
       only and over staying on Seatbelt. The spike (zwinger#67, #130) ran on macOS 27.2.1 with
       a development profile, no root and SIP on: 17 automated checks with planted escapes and
       controls, keychain, remote control and Bluetooth by hand, and an interactive agent
-      session confined with read and write rules.
+      session confined with read and write rules. It found 6 gaps, each carried by a
+      requirement below: relocating an ancestor of a protected tree (REQ-ZW-064), linking or
+      copying a read-denied file out (REQ-ZW-064), UNIX-socket connects (REQ-ZW-066), the
+      keychain as one service (REQ-ZW-067), set-id programs killed (REQ-ZW-068) and no
+      authorization event for IP sockets (REQ-ZW-070).
     decision: >
       run on macOS answers the session's Endpoint Security events from the same plan the
       Seatbelt backend uses (macos::plan), in a supervisor that stays outside the session. The
@@ -42,21 +46,37 @@ artifacts:
 
   - id: REQ-ZW-064
     type: requirement
-    title: "Endpoint Security: every operation that reads, changes or relocates a file is decided"
+    title: "Endpoint Security: within the session's process tree, every operation that reads, changes or relocates a file is decided"
     status: draft
     release: v0.3.0
     description: >
-      The client subscribes to the AUTH events for open (read and write by fflag), create,
-      rename, link, unlink, truncate, clone, copyfile, exchangedata, setextattr, deleteextattr,
-      setacl, setmode, setowner, setflags, utimes, readdir and exec, and decides each from the
-      plan. Rules are path prefixes, so a rename, clone, copyfile or exchangedata whose source
+      Scope: the descendants client sees only processes the session starts. Work the session
+      hands to launchd or an XPC service runs outside that tree and is not decided here; it is
+      limited only by which services the session may reach (the Mach lookup rule, which also answers
+      AUTH_XPC_CONNECT). The client subscribes to the AUTH events for open (read and write by
+      fflag), create, rename, link, unlink, truncate, clone, copyfile, exchangedata,
+      setextattr, deleteextattr, getextattr, listextattr, setattrlist, setacl, setmode,
+      setowner, setflags, utimes, readdir, readlink, searchfs, fsgetpath, mount, remount,
+      file_provider_materialize, file_provider_update and exec, and decides each from the plan.
+      Reads (getextattr, listextattr, readlink, readdir, searchfs, fsgetpath) follow the read
+      rules, changes (setattrlist and the other set events) the write rules; mount and remount
+      are always denied. Not subscribed, and listed in not_enforced: getattrlist, which like
+      stat reveals metadata only and stays allowed as under Seatbelt's file-test-existence; and
+      mmap, which maps a descriptor whose open was already decided. Rules are path prefixes, so a rename, clone, copyfile or exchangedata whose source
       is an ancestor of a deny_read, deny_write, noexec or protect path is refused: moving the
       ancestor would carry the protected tree out from under its rule (found in the spike,
       10f1f32). A hard link, rename, clone or copy of a read-denied file into a granted tree is
-      refused. An event the client does not answer before its deadline is denied
-      (ES_DEADLINE_MISS_MODE_FAIL_CLOSED). stat is not an event and stays allowed, as under
-      Seatbelt's file-test-existence. Falsified by any planted operation, with its control
-      passing, that makes a denied file readable or a non-granted path written.
+      refused. The default deadline-miss mode is ES_DEADLINE_MISS_MODE_KILL (ESClient.h), so
+      the client sets ES_DEADLINE_MISS_MODE_FAIL_CLOSED and does not start if
+      es_set_deadline_miss_mode fails (the fallback rule then applies). Allowed results are answered
+      with cache false: a cached result is keyed on (executable, file), produces no further
+      AUTH event and survives a rename, so a cached allow would beat a path rule; only denials
+      may be cached. stat is not an event and stays allowed, as under Seatbelt's
+      file-test-existence. Falsified by any planted operation, with its control passing, that
+      makes a denied file readable or a non-granted path written. Controls: with the handler
+      stalled past the deadline, a planted open is denied and the session survives; after an
+      allowed open of a file, the file is moved under a deny_read path from outside the session
+      and a second open from the session is denied.
     links:
       - type: constraint-satisfies
         target: SC-ZW-2
@@ -79,7 +99,8 @@ artifacts:
       SIGKILL of the supervisor, a crash, es_delete_client) must end every session process. How
       is an open design question, put to the owner; until it is answered this requirement blocks the
       backend from becoming the default. Falsified by a session process that runs on, or opens
-      a file, after its client was killed.
+      a file, after its client was killed. Control: the same open succeeds while the client
+      runs.
     links:
       - type: constraint-satisfies
         target: SC-ZW-1
@@ -112,7 +133,7 @@ artifacts:
     description: >
       The client answers AUTH_BOOTSTRAP_LOOK_UP from the same allowlist the Seatbelt policy
       emits: the base services, the resolver services when the network mode needs them, and the
-      profile's mach_lookup. A lookup cannot be cached, so each is answered. The keychain is one
+      profile's mach_lookup. AUTH_XPC_CONNECT is answered from the same list by its service_name. A lookup cannot be cached, so each is answered. The keychain is one
       service (com.apple.SecurityServer): allowing it gives the session every item whose access
       list trusts the calling program, and denying it stops logins stored there (seen in the
       spike). zwinger does not choose per item; allowing the service is listed in not_enforced
@@ -126,15 +147,20 @@ artifacts:
 
   - id: REQ-ZW-068
     type: requirement
-    title: "Endpoint Security: a setuid or setgid program does not run, and the refusal is reported"
+    title: "Endpoint Security: a setuid or setgid program does not run, and its kill is reported by name"
     status: draft
     release: v0.3.0
     description: >
-      Under the descendants client macOS kills a setuid program after its exec is authorized
-      (SIGKILL, exit 137, in the spike for /bin/ps), where the Seatbelt backend refuses the exec
-      (126). The client denies the exec of a set-id file itself, so the session sees an exec
-      error as under Seatbelt, and the denial is logged. Falsified by a set-id program that
-      runs, or that dies by an unexplained SIGKILL instead of a refused exec.
+      Under the descendants client macOS kills a set-id program before it runs (SIGKILL, exit
+      137, in the spike for /bin/ps), where the Seatbelt backend refuses the exec (126). The
+      kernel does this without an exec event (ESClient.h, es_new_descendants_client: blocked
+      execs "generate no exec event"), so the client cannot refuse the exec itself and the
+      session sees a SIGKILL, not an exec error. The client reports it instead: on
+      ES_EVENT_TYPE_NOTIFY_EXIT of a process killed this way it names the set-id target on
+      stderr and in the run's record. An exec error, as under Seatbelt, is in scope only if a
+      spike shows a route that sees the exec. Falsified by a set-id program that runs, or by a
+      set-id kill the run does not name. Control: a non-set-id program with the same path
+      prefix runs.
     links:
       - type: constraint-satisfies
         target: SC-ZW-3
@@ -145,12 +171,17 @@ artifacts:
     status: draft
     release: v0.3.0
     description: >
-      run's summary and its event name the backend (endpoint-security or seatbelt). When the
-      Endpoint Security client cannot start, run says why on stderr and confines with Seatbelt;
-      a profile option can make that a refusal (exit 78) instead. The event key is optional in
+      run's summary and its event name the backend (endpoint-security or seatbelt). The client
+      cannot start when es_new_descendants_client returns anything but
+      ES_NEW_CLIENT_RESULT_SUCCESS (ERR_INVALID_ARGUMENT, ERR_INTERNAL, ERR_NOT_ENTITLED,
+      ERR_NOT_PERMITTED, ERR_NOT_PRIVILEGED, ERR_TOO_MANY_CLIENTS), when the API is absent
+      (macOS before 27), or when es_subscribe or es_set_deadline_miss_mode fails. Then run
+      names the cause on stderr and confines with Seatbelt; the profile option
+      require_endpoint_security: true makes it a refusal with exit 78 instead. The event key is optional in
       zwinger.event.v1 (seam zwinger-warte/event-nested-events: optional keys need no warte
       release). Falsified by a run whose record or summary names a backend other than the one
-      that confined it.
+      that confined it. Controls: an unentitled run prints the cause and records seatbelt; the
+      same run with require_endpoint_security: true exits 78.
     links:
       - type: constraint-satisfies
         target: SC-ZW-1
@@ -182,7 +213,10 @@ artifacts:
       Two forks for the owner, raised by the spike, before the backend is built: how a session
       ends when its client is gone (REQ-ZW-065), and what enforces the network rules
       (REQ-ZW-070). Options and a recommendation go to the owner as a decision card; this record
-      is updated with the answer.
+      is updated with the answer. Cost of the interim network rule: until the network fork is
+      answered, every profile that restricts the network runs under Seatbelt, so those
+      sessions cannot nest their own sandbox, which is the reason for this backend. This cost
+      belongs to the zwinger-es-network card.
     decision: >
       Pending.
     rationale: >
