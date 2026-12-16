@@ -34,7 +34,7 @@ Results that allow are answered with cache false (REQ-ZW-064).
 | AUTH_CREATE | subscribed | write rules | create in deny_write (create in a write grant) |
 | AUTH_DELETEEXTATTR | subscribed | write rules | remove an xattr in deny_write (in a write grant) |
 | AUTH_EXCHANGEDATA | subscribed | write rules on both files, ancestor rule | exchangedata with a deny_write file (two granted files) |
-| AUTH_EXEC | subscribed | exec rules: deny_read and noexec trees refused; set-id targets per REQ-ZW-068 | exec from noexec (exec from a granted dir) |
+| AUTH_EXEC | subscribed | exec rules: deny_read and noexec trees refused; a set-id target is killed by the kernel with no exec event (REQ-ZW-068) | exec from noexec (exec from a granted dir) |
 | AUTH_FCNTL | not-subscribed | acts on a descriptor the process already holds; Seatbelt does not restrict fcntl. regression: no | - |
 | AUTH_FILE_PROVIDER_MATERIALIZE | subscribed | write rules on the target | materialize into deny_write (into a write grant) |
 | AUTH_FILE_PROVIDER_UPDATE | subscribed | write rules on the target | update in deny_write (in a write grant) |

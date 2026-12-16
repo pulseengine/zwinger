@@ -167,15 +167,17 @@ artifacts:
     release: v0.3.0
     description: >
       Under the descendants client a set-id program dies by SIGKILL (exit 137, in the spike for
-      /bin/ps), where the Seatbelt backend refuses its exec (126). Two sources disagree on how:
-      ESClient.h says such execs are killed before they run and "generate no exec event", while
-      the spike counted one allowed event for that run. Before this is built, a spike run
-      settles it: es_spike run --deny-exec /bin/ps -- /bin/ps. If the exec event arrives, the
-      client denies AUTH_EXEC of any target with the set-uid or set-gid bit, the session sees
-      an exec error as under Seatbelt, and the denial names the target. If it does not, the
-      exiting process's es_message_t (ES_EVENT_TYPE_NOTIFY_EXIT carries only the exit status)
-      still names its pre-exec image, and the client reports a session process killed at exec
-      by the set-id rule, by pid and that image; the target is then not named. A caller with
+      /bin/ps), where the Seatbelt backend refuses its exec (126). The kernel kills it without
+      an exec event, as ESClient.h says ("generate no exec event"): on macOS 27.2.1,
+      es_spike run --deny-exec /bin/ps -- /bin/ps -A exited 137 with 1 event, allowed, 0
+      denied, where an AUTH_EXEC of /bin/ps would have matched the exact-path deny and failed
+      the exec with 126. (The spike logs only denials, so which event was allowed is not
+      known.) So the client cannot refuse the exec, and the session sees a SIGKILL, not an exec
+      error. The client reports it instead: it subscribes to ES_EVENT_TYPE_NOTIFY_EXIT, whose
+      es_message_t still names the process's pre-exec image (the event itself carries only the
+      exit status), and reports every session process that dies by SIGKILL with no signal it
+      authorized, by pid and that image, naming the set-id rule as a cause. The set-id target
+      itself is not named. A caller with
       effective uid 0 is exempt from the kernel's block, so the backend does not start under
       euid 0 (the fallback rule then applies). Falsified by a set-id program that runs, or a
       set-id kill the run does not report. Control: a non-set-id copy of the same program
