@@ -74,7 +74,7 @@ fn run(opened: &zwinger::inputs::Opened, path: &Path, cmd: &str, args: &[String]
         .writes()
         .filter_map(|(_, w)| w.canonicalize().ok())
         .collect();
-    let pending = events::begin(&grants);
+    let mut pending = events::begin(&grants);
     let sha = Some(opened.sha256.clone());
     // The profile and this executable are what the next run trusts: refuse them inside a
     // write grant (REQ-ZW-024).
@@ -105,17 +105,21 @@ fn run(opened: &zwinger::inputs::Opened, path: &Path, cmd: &str, args: &[String]
     } else {
         None
     };
-    let with_tmp;
-    let p = match &session_tmp {
-        Some(d) => {
-            with_tmp = {
-                let mut q = p.clone();
-                q.write.push(d.clone());
-                q
-            };
-            &with_tmp
-        }
-        None => p,
+    // Nested runs (zwinger#128, owner decision nested-dir): `<event>.nested/` beside the start
+    // record, created outside every write grant, then granted, so a zwinger run inside the
+    // session writes its events there. The outer record stays out of the session's reach.
+    let nested = pending.as_mut().and_then(events::Pending::nested_dir);
+    let extra: Vec<std::path::PathBuf> = session_tmp.iter().chain(nested.iter()).cloned().collect();
+    let with_extra;
+    let p = if extra.is_empty() {
+        p
+    } else {
+        with_extra = {
+            let mut q = p.clone();
+            q.write.extend(extra);
+            q
+        };
+        &with_extra
     };
     // network.allow (REQ-ZW-054, zwinger#14 option A): this process forks. The parent stays
     // outside the session as the supervisor and serves the proxy; the child becomes the
@@ -232,7 +236,7 @@ fn run(opened: &zwinger::inputs::Opened, path: &Path, cmd: &str, args: &[String]
         (NetworkMode::None, None) => "none",
         (NetworkMode::Unfiltered, _) => "unfiltered",
     };
-    let ev = Event::confined(
+    let mut ev = Event::confined(
         p.name.clone(),
         sha,
         Some(enf.abi),
@@ -242,6 +246,10 @@ fn run(opened: &zwinger::inputs::Opened, path: &Path, cmd: &str, args: &[String]
         plan.write.len(),
         plan.skipped.len(),
     );
+    ev.nested_events = nested
+        .as_deref()
+        .and_then(std::path::Path::file_name)
+        .map(|n| n.to_string_lossy().into_owned());
     events::end(pending, &ev);
     let mut command = std::process::Command::new(cmd);
     let removed = scrub_env(&mut command, &p.env_keep);
@@ -249,6 +257,9 @@ fn run(opened: &zwinger::inputs::Opened, path: &Path, cmd: &str, args: &[String]
     // Only returns on failure; the session is already confined either way.
     if let Some(d) = &session_tmp {
         command.env(zwinger::sockets::TMP_VAR, d);
+    }
+    if let Some(d) = &nested {
+        command.env(events::DIR_VAR, d);
     }
     if let Some(port) = enf.egress_port {
         // Plain HTTP is answered 405 by the proxy, which says why instead of timing out.
@@ -816,7 +827,7 @@ fn run(opened: &zwinger::inputs::Opened, path: &Path, cmd: &str, args: &[String]
         .writes()
         .filter_map(|(_, w)| w.canonicalize().ok())
         .collect();
-    let pending = events::begin(&grants);
+    let mut pending = events::begin(&grants);
     let sha = Some(opened.sha256.clone());
     // The profile and this executable are what the next run trusts: refuse them inside a
     // write grant (REQ-ZW-024).
@@ -847,17 +858,21 @@ fn run(opened: &zwinger::inputs::Opened, path: &Path, cmd: &str, args: &[String]
     } else {
         None
     };
-    let with_tmp;
-    let p = match &session_tmp {
-        Some(d) => {
-            with_tmp = {
-                let mut q = p.clone();
-                q.write.push(d.clone());
-                q
-            };
-            &with_tmp
-        }
-        None => p,
+    // Nested runs (zwinger#128, owner decision nested-dir): `<event>.nested/` beside the start
+    // record, created outside every write grant, then granted, so a zwinger run inside the
+    // session writes its events there. The outer record stays out of the session's reach.
+    let nested = pending.as_mut().and_then(events::Pending::nested_dir);
+    let extra: Vec<std::path::PathBuf> = session_tmp.iter().chain(nested.iter()).cloned().collect();
+    let with_extra;
+    let p = if extra.is_empty() {
+        p
+    } else {
+        with_extra = {
+            let mut q = p.clone();
+            q.write.extend(extra);
+            q
+        };
+        &with_extra
     };
     // network.allow (REQ-ZW-054, owner decision zwinger-embed): this process forks. The parent
     // stays outside the session and serves the proxy on a loopback port it bound first; the
@@ -992,7 +1007,7 @@ fn run(opened: &zwinger::inputs::Opened, path: &Path, cmd: &str, args: &[String]
         (NetworkMode::None, None) => "none",
         (NetworkMode::Unfiltered, _) => "unfiltered",
     };
-    let ev = Event::confined(
+    let mut ev = Event::confined(
         p.name.clone(),
         sha,
         None,
@@ -1005,6 +1020,10 @@ fn run(opened: &zwinger::inputs::Opened, path: &Path, cmd: &str, args: &[String]
         plan.write.len(),
         plan.skipped.len(),
     );
+    ev.nested_events = nested
+        .as_deref()
+        .and_then(std::path::Path::file_name)
+        .map(|n| n.to_string_lossy().into_owned());
     events::end(pending, &ev);
     let mut command = std::process::Command::new(cmd);
     let removed = scrub_env(&mut command, &p.env_keep);
@@ -1015,6 +1034,9 @@ fn run(opened: &zwinger::inputs::Opened, path: &Path, cmd: &str, args: &[String]
     // Only returns on failure; the session is already confined either way.
     if let Some(d) = &session_tmp {
         command.env(zwinger::sockets::TMP_VAR, d);
+    }
+    if let Some(d) = &nested {
+        command.env(events::DIR_VAR, d);
     }
     if let Some(port) = egress {
         // Plain HTTP is answered 405 by the proxy, which says why instead of timing out.

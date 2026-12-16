@@ -931,11 +931,10 @@ fn events_in(dir: &Path) -> Vec<serde_json::Value> {
     let Ok(rd) = std::fs::read_dir(dir) else {
         return Vec::new();
     };
-    rd.map(|e| {
-        let text = std::fs::read_to_string(e.unwrap().path()).unwrap();
-        rivet_yaml::from_str(&text).unwrap()
-    })
-    .collect()
+    rd.map(|e| e.unwrap().path())
+        .filter(|p| p.is_file() && p.extension().is_some_and(|x| x == "yaml"))
+        .map(|p| rivet_yaml::from_str(&std::fs::read_to_string(p).unwrap()).unwrap())
+        .collect()
 }
 
 // rivet: verifies REQ-ZW-014
@@ -957,7 +956,8 @@ fn run_writes_one_confined_event_to_a_dir_the_session_cannot_reach() {
     assert_eq!(e["profile"], "e2e");
     assert_eq!(e["landlock_abi"], abi);
     assert_eq!(e["network"], "none");
-    assert_eq!(e["write_grants"], 2);
+    // w, /dev/null and the nested events directory (REQ-ZW-063).
+    assert_eq!(e["write_grants"], 3);
     assert_eq!(
         e["profile_sha256"],
         zwinger::events::sha256_file(&sc.profile).unwrap()
@@ -967,6 +967,50 @@ fn run_writes_one_confined_event_to_a_dir_the_session_cannot_reach() {
         !text.contains(s(&sc.root.0)),
         "a path left the machine: {text}"
     );
+}
+
+// rivet: verifies REQ-ZW-063
+#[test]
+fn a_zwinger_run_inside_a_session_writes_its_event_where_the_outer_record_names_it() {
+    // The inner run needs the zwinger binary, /proc (its preflight reads /proc/self/task) and
+    // a profile outside every write grant.
+    let bin_dir = Path::new(ZWINGER).parent().unwrap();
+    let sc = Scene::new(&format!("read_if_present: [{:?}, \"/proc\"]\n", s(bin_dir)));
+    let inner = sc.path("r/inner.yaml");
+    std::fs::write(
+        &inner,
+        "name: \"inner\"\nread_if_present: [\"/usr\", \"/bin\", \"/lib\", \"/lib64\", \"/etc\", \"/proc\"]\n",
+    )
+    .unwrap();
+    let dir = sc.path("o/events");
+    std::fs::create_dir_all(&dir).unwrap();
+    // Planted: the session also tries to forge a record in the outer events directory.
+    // The inner run creates its socket directory outside its own write grants (it has none):
+    // here a runtime directory inside the outer session's write grant.
+    let runtime = sc.path("w/rt");
+    std::fs::create_dir_all(&runtime).unwrap();
+    let script = format!(
+        "XDG_RUNTIME_DIR={} {ZWINGER} run {} -- /bin/true; rc=$?; echo forged > {}/forged.yaml; exit $rc",
+        s(&runtime),
+        s(&inner),
+        s(&dir)
+    );
+    let o = sc.run_env(&bash(&script), &[("ZWINGER_EVENTS_DIR", s(&dir))]);
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    assert!(
+        !dir.join("forged.yaml").exists(),
+        "the session wrote into the outer events dir"
+    );
+    let outer = events_in(&dir);
+    assert_eq!(outer.len(), 1, "{outer:?}");
+    let name = outer[0]["nested_events"]
+        .as_str()
+        .expect("the outer record names the dir");
+    assert!(name.ends_with(".nested") && !name.contains('/'), "{name}");
+    let nested = events_in(&dir.join(name));
+    assert_eq!(nested.len(), 1, "{nested:?}");
+    assert_eq!(nested[0]["profile"], "inner");
+    assert_eq!(nested[0]["verdict"], "confined");
 }
 
 // rivet: verifies REQ-ZW-014

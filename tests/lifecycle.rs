@@ -169,10 +169,24 @@ fn session(profile: &str, cmd: &[&str]) -> (String, Option<String>, Option<i32>)
         .args(cmd)
         .output()
         .unwrap();
-    let events: Vec<PathBuf> = std::fs::read_dir(s.0.join("events"))
+    let entries: Vec<PathBuf> = std::fs::read_dir(s.0.join("events"))
         .unwrap()
         .map(|e| e.unwrap().path())
         .collect();
+    let events: Vec<&PathBuf> = entries
+        .iter()
+        .filter(|p| p.extension().is_some_and(|x| x == "yaml"))
+        .collect();
+    // Besides the record, only a confined run's nested events directory (REQ-ZW-063); a
+    // refused run leaves none.
+    let nested = entries.len() - events.len();
+    let refused = o.status.code() == Some(78);
+    assert_eq!(
+        nested,
+        usize::from(!refused),
+        "{entries:?}; stderr: {}",
+        String::from_utf8_lossy(&o.stderr)
+    );
     assert_eq!(
         events.len(),
         1,
@@ -180,7 +194,7 @@ fn session(profile: &str, cmd: &[&str]) -> (String, Option<String>, Option<i32>)
         String::from_utf8_lossy(&o.stderr)
     );
     let v: serde_json::Value =
-        rivet_yaml::from_str(&std::fs::read_to_string(&events[0]).unwrap()).unwrap();
+        rivet_yaml::from_str(&std::fs::read_to_string(events[0]).unwrap()).unwrap();
     (
         v["verdict"].as_str().unwrap().to_string(),
         v["category"].as_str().map(String::from),

@@ -47,6 +47,11 @@ pub struct Event {
     pub read_grants: usize,
     pub write_grants: usize,
     pub skipped_grants: usize,
+    /// The directory beside this record, `<stem>.nested`, where zwinger runs inside the session
+    /// write their events (zwinger#128). Its records are written from inside the session and
+    /// prove only what the session chose to leave there. Absent when none was created.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub nested_events: Option<String>,
 }
 
 /// Every refusal category an event can carry.
@@ -80,6 +85,7 @@ impl Event {
             read_grants: 0,
             write_grants: 0,
             skipped_grants: 0,
+            nested_events: None,
         }
     }
 
@@ -126,6 +132,9 @@ impl Event {
     }
 }
 
+/// The variable that names the events directory; a session's nested runs get theirs here.
+pub const DIR_VAR: &str = "ZWINGER_EVENTS_DIR";
+
 /// The directory events go to. `ZWINGER_EVENTS_DIR` wins (an empty value turns events off),
 /// then `$XDG_STATE_HOME/warte/zwinger`, then `$HOME/.local/state/warte/zwinger`. A relative
 /// value is ignored, as the XDG spec says.
@@ -148,7 +157,7 @@ pub fn resolve_dir(
 /// `resolve_dir` from this process's environment.
 pub fn default_dir() -> Option<PathBuf> {
     resolve_dir(
-        std::env::var_os("ZWINGER_EVENTS_DIR"),
+        std::env::var_os(DIR_VAR),
         std::env::var_os("XDG_STATE_HOME"),
         std::env::var_os("HOME"),
     )
@@ -192,6 +201,8 @@ pub fn sha256_file(path: &Path) -> Option<String> {
 pub struct Pending {
     file: std::fs::File,
     path: PathBuf,
+    /// The nested events directory, once `nested_dir` made it; removed again by a refusal.
+    nested: Option<PathBuf>,
 }
 
 impl Pending {
@@ -212,7 +223,11 @@ impl Pending {
             .create_new(true)
             .mode(0o600)
             .open(&path)?;
-        Ok(Pending { file, path })
+        Ok(Pending {
+            file,
+            path,
+            nested: None,
+        })
     }
 
     /// Create a file beside the event, named like it with `ext` in place of `yaml` (mode 0600),
@@ -226,6 +241,28 @@ impl Pending {
             .mode(0o600)
             .open(&path)?;
         Ok((file, path))
+    }
+
+    /// Create `<stem>.nested/` beside the start record (mode 0700; it must not exist yet), for
+    /// the events of zwinger runs inside the session (zwinger#128). It lies in the events
+    /// directory, outside every write grant (`begin_in` checked that), and the caller grants
+    /// write to it alone. On failure nested runs write no events, as before, and stderr says so.
+    pub fn nested_dir(&mut self) -> Option<PathBuf> {
+        use std::os::unix::fs::DirBuilderExt;
+        let dir = self.path.with_extension("nested");
+        match std::fs::DirBuilder::new().mode(0o700).create(&dir) {
+            Ok(()) => {
+                self.nested = Some(dir.clone());
+                dir.canonicalize().ok()
+            }
+            Err(e) => {
+                eprintln!(
+                    "zwinger: events: cannot create {}: {e}; runs inside the session write no events",
+                    dir.display()
+                );
+                None
+            }
+        }
     }
 
     /// The start record's path.
@@ -358,6 +395,12 @@ pub fn write_end(path: &Path, end: &SessionEnd) {
 
 /// Write `event` to `pending` if there is one, reporting (not failing on) any error.
 pub fn end(pending: Option<Pending>, event: &Event) {
+    // A refused run starts no session, so its nested events directory stays empty: remove it.
+    if event.verdict == Verdict::Refused
+        && let Some(n) = pending.as_ref().and_then(|p| p.nested.as_ref())
+    {
+        let _ = std::fs::remove_dir(n);
+    }
     if let Some(p) = pending
         && let Err(e) = p.finish(event)
     {
@@ -368,6 +411,41 @@ pub fn end(pending: Option<Pending>, event: &Event) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // rivet: verifies REQ-ZW-063
+    #[test]
+    fn the_nested_dir_lies_beside_its_record_private_and_is_made_once() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("zw-nested-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut pe = Pending::create(&dir).unwrap();
+        let nested = pe.nested_dir().expect("created");
+        let stem = pe.path().file_stem().unwrap().to_owned();
+        assert_eq!(
+            nested.file_name().unwrap(),
+            format!("{}.nested", stem.to_string_lossy()).as_str()
+        );
+        assert_eq!(nested.parent().unwrap(), dir.canonicalize().unwrap());
+        let mode = std::fs::metadata(&nested).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o700);
+        // A second call finds it present and refuses: the session never gets a directory that
+        // existed before this run decided on it.
+        assert!(pe.nested_dir().is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // rivet: verifies REQ-ZW-063
+    #[test]
+    fn a_record_names_its_nested_dir_only_when_there_is_one() {
+        let mut e = Event::refused(Some("p".into()), None, "path");
+        assert!(!e.to_yaml().contains("nested_events"), "{}", e.to_yaml());
+        e.nested_events = Some("1-2.nested".into());
+        assert!(
+            e.to_yaml().contains("nested_events: 1-2.nested"),
+            "{}",
+            e.to_yaml()
+        );
+    }
 
     // rivet: verifies REQ-ZW-058
     #[test]

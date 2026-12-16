@@ -4,11 +4,16 @@ Every `zwinger run` writes one YAML event (schema `zwinger.event.v1`, file `<nan
 - the profile name and sha256;
 - `confined` or `refused`, and for a refusal its category (`profile`, `path`, `carve-out`, `noexec`, `network`, `kernel`, `backend`);
 - the Landlock ABI, network mode and not-enforced list;
-- grant counts.
+- grant counts;
+- `nested_events`, the name of the directory where zwinger runs inside the session write their events (below), when there is one.
 
 Paths, arguments and command lines are not written. zwinger opens the file before confining, so the session needs no grant for the events directory. When a write grant covers the events directory, zwinger writes no event and says so on stderr, because the session could forge or delete events there. A failure to write an event is reported on stderr and changes nothing else.
 
 The directory is `ZWINGER_EVENTS_DIR` if set (empty turns events off), else `$XDG_STATE_HOME/warte/zwinger`, else `~/.local/state/warte/zwinger`. A systemd unit that runs as a service user sets `ZWINGER_EVENTS_DIR` to the directory the probe reads.
+
+## Runs inside a session
+
+A `zwinger run` inside a session cannot reach the outer events directory, by design. So before confining, the outer run creates `<nanos>-<pid>.nested/` beside its start record (mode 0700), grants the session write to that directory alone, and sets `ZWINGER_EVENTS_DIR` to it for the session. The inner run writes its events there unchanged, and the outer record names the directory in `nested_events` (zwinger#128). Records in it are written from inside the session: they show what the session left there, and the session can forge or remove them. The outer records stay out of its reach. A probe that ships nested records should mark them as reported from inside the session.
 
 ## The end record
 
