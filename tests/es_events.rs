@@ -41,7 +41,9 @@ fn rows(table: &str) -> Vec<(String, String, String)> {
 }
 
 /// Every way the table and the header disagree; empty when each header event has one valid row.
-fn problems(header: &str, table: &str) -> Vec<String> {
+/// `older_sdk`: the header predates the descendants client (macOS 27), so rows for events it does
+/// not define yet are not counted against it; every event it does define still needs a row.
+fn problems(header: &str, table: &str, older_sdk: bool) -> Vec<String> {
     let want = header_events(header);
     let rows = rows(table);
     let mut out = Vec::new();
@@ -53,7 +55,7 @@ fn problems(header: &str, table: &str) -> Vec<String> {
         if !seen.insert(event.clone()) {
             out.push(format!("{event}: more than one row"));
         }
-        if !want.contains(event) {
+        if !want.contains(event) && !older_sdk {
             out.push(format!("{event}: not an AUTH event in the header"));
         }
         if !DISPOSITIONS.contains(&disp.as_str()) {
@@ -84,7 +86,7 @@ const FAKE_HEADER: &str = "typedef enum {\n\tES_EVENT_TYPE_AUTH_EXEC,\n\tES_EVEN
 #[test]
 fn a_table_that_covers_the_header_passes() {
     let table = "| AUTH_EXEC | subscribed | exec rules | x |\n| AUTH_OPEN | subscribed | read rules | y |\n";
-    assert_eq!(problems(FAKE_HEADER, table), Vec::<String>::new());
+    assert_eq!(problems(FAKE_HEADER, table, false), Vec::<String>::new());
 }
 
 #[test]
@@ -92,7 +94,7 @@ fn a_header_event_without_a_row_fails() {
     // The negative control: delete one row and the check goes red.
     let table = "| AUTH_EXEC | subscribed | exec rules | x |\n";
     assert_eq!(
-        problems(FAKE_HEADER, table),
+        problems(FAKE_HEADER, table, false),
         vec!["AUTH_OPEN: in the header, no row in the table"]
     );
 }
@@ -100,7 +102,7 @@ fn a_header_event_without_a_row_fails() {
 #[test]
 fn a_row_for_an_unknown_event_a_bad_disposition_or_a_duplicate_fails() {
     let table = "| AUTH_EXEC | allowed | exec rules | x |\n| AUTH_OPEN | subscribed | read rules | y |\n| AUTH_OPEN | subscribed | read rules | y |\n| AUTH_NOPE | always-deny | r | z |\n";
-    let p = problems(FAKE_HEADER, table);
+    let p = problems(FAKE_HEADER, table, false);
     assert!(
         p.iter().any(|s| s.starts_with("AUTH_EXEC: disposition")),
         "{p:?}"
@@ -117,8 +119,25 @@ fn a_row_for_an_unknown_event_a_bad_disposition_or_a_duplicate_fails() {
 }
 
 #[test]
+fn an_older_sdk_tolerates_newer_rows_but_not_a_missing_one() {
+    // A row for an event newer than the header passes; a header event without a row still fails.
+    let table = "| AUTH_EXEC | subscribed | exec rules | x |\n| AUTH_XPC_CONNECT | subscribed | list | z |\n";
+    assert_eq!(
+        problems(FAKE_HEADER, table, true),
+        vec!["AUTH_OPEN: in the header, no row in the table"]
+    );
+    assert_eq!(
+        problems(FAKE_HEADER, table, false),
+        vec![
+            "AUTH_XPC_CONNECT: not an AUTH event in the header",
+            "AUTH_OPEN: in the header, no row in the table"
+        ]
+    );
+}
+
+#[test]
 fn an_empty_header_is_not_a_pass() {
-    assert!(!problems("", TABLE).is_empty());
+    assert!(!problems("", TABLE, false).is_empty());
 }
 
 #[test]
@@ -128,7 +147,7 @@ fn the_committed_table_has_one_valid_row_per_event_in_the_control_header() {
         .iter()
         .map(|(e, _, _)| format!("ES_EVENT_TYPE_{e},\n"))
         .collect();
-    assert_eq!(problems(&named, TABLE), Vec::<String>::new());
+    assert_eq!(problems(&named, TABLE, false), Vec::<String>::new());
 }
 
 // rivet: verifies REQ-ZW-071
@@ -144,10 +163,21 @@ fn every_auth_event_in_the_macos_sdk_has_one_disposition() {
         "xcrun --show-sdk-path failed: {out:?}"
     );
     let sdk = String::from_utf8(out.stdout).unwrap();
-    let path = std::path::Path::new(sdk.trim()).join("usr/include/EndpointSecurity/ESTypes.h");
+    let dir = std::path::Path::new(sdk.trim()).join("usr/include/EndpointSecurity");
+    let path = dir.join("ESTypes.h");
     let header = std::fs::read_to_string(&path)
         .unwrap_or_else(|e| panic!("cannot read {}: {e}", path.display()));
-    let p = problems(&header, TABLE);
+    let client = std::fs::read_to_string(dir.join("ESClient.h"))
+        .unwrap_or_else(|e| panic!("cannot read ESClient.h in {}: {e}", dir.display()));
+    let older_sdk = !client.contains("es_new_descendants_client");
+    if older_sdk {
+        eprintln!(
+            "{}: SDK predates es_new_descendants_client; checked only that each of its events \
+             has a row, not rows for newer events",
+            path.display()
+        );
+    }
+    let p = problems(&header, TABLE, older_sdk);
     assert!(
         p.is_empty(),
         "{} against docs/es-auth-events.md:\n{}",
