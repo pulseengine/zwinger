@@ -106,7 +106,17 @@ artifacts:
       SIGKILL of the supervisor, a crash, es_delete_client) must end every session process. Owner
       decision: a watchdog forked into the session tree waits on kqueue NOTE_EXIT
       for the supervisor and SIGKILLs every session process the moment it is gone; the client
-      protects the watchdog by the same tree rule while both live. Falsified by a session process that runs on, or
+      protects the watchdog by the same tree rule while both live. Three things the design must
+      cover. The watchdog is a session process, so the client denies signal, suspend, inspect
+      and task port against the watchdog's pid from every session process, not only targets
+      outside the tree. The kill must reach a process that left the tree: a double fork leaves
+      an orphan reparented to launchd, so the watchdog kills by the audit tokens (pid and
+      pidversion) the client reported from fork events while it lived, not by walking the
+      children at kill time. A client that stops without its process exiting (es_delete_client,
+      an es_subscribe error, a client error) makes the supervisor exit, which fires the
+      watchdog; an ESRCH when the watchdog registers NOTE_EXIT counts as the supervisor gone.
+      More falsifiers: a session process that signals the watchdog, then the supervisor is
+      killed, and a session process survives; a double-forked orphan that survives. Falsified by a session process that runs on, or
       opens a file, after its client was killed; or by a signal, suspend or task port that
       reaches a process outside the tree. Controls: the same open succeeds while the client
       runs; the same signal to a session child is delivered.
@@ -227,8 +237,13 @@ artifacts:
       macOS (only the proxy's loopback port is reachable). Owner decision: a Network
       Extension content filter (NEFilterDataProvider) decides each flow by the audit token of
       the process that opened it, against the profile's network rules, for processes in the
-      session's tree. Until the filter is built and its controls pass, a run whose profile
-      restricts the network uses Seatbelt. Falsified by a TCP connect to
+      session's tree. The filter fails closed: while a restricted session runs, a flow whose
+      process it cannot classify is dropped, and the supervisor registers a child's audit token
+      before the child's exec. Before each run the supervisor checks that the filter is
+      installed, approved and reachable; if not, the run uses Seatbelt, or exits 78 under
+      require_endpoint_security. Until the filter is built and its controls pass, a run whose
+      profile restricts the network uses Seatbelt. Also falsified by a fork followed at once by
+      a connect that races the registration and gets through. Falsified by a TCP connect to
       an address the profile does not allow that succeeds while the run reports the network as
       enforced. Control: a connect to the proxy's loopback port succeeds.
     links:
@@ -310,10 +325,15 @@ artifacts:
       Mac holds the key, signs, notarizes and staples the bundle for v0.3 and later.
     decision: >
       The runner runs as its own macOS user with its own keychain holding the Developer ID key;
-      neither the owner's account nor any agent session can read it. A runner group limited to
-      this repository admits only release.yml, and only on v* tags. Every agent session
-      profile on that Mac denies read of the runner user's home and the runner's work folder.
-      The signed bundle enters the release's cosign-signed SHA256SUMS and the build provenance,
+      neither the owner's account nor any agent session can read it. The runner user is not an
+      administrator, owns its own toolchain, and shares no Homebrew, cargo or other cache with
+      another user. A runner group limited to this repository admits only release.yml, and
+      only on v* tags; the job also checks the ref itself (a push of a refs/tags/v* ref) and
+      runs in a GitHub environment that needs the owner's approval. A repository ruleset lets
+      only the owner create v* tags. Every agent session profile on that Mac puts the runner
+      user's home, the runner's work folder and its toolchain in deny_read and deny_write. The
+      runner signs only an unsigned bundle whose digest matches the one the hosted build job
+      published with provenance, from a clean checkout. The signed bundle enters the release's cosign-signed SHA256SUMS and the build provenance,
       as the other assets do.
     rationale: >
       The private key stays on the owner's hardware and the step stays automated. Against it,
