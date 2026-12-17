@@ -103,9 +103,10 @@ artifacts:
       the supervisor included (AUTH_SIGNAL, AUTH_PROC_SUSPEND_RESUME, AUTH_PROC_CHECK,
       AUTH_GET_TASK, AUTH_GET_TASK_READ under the tree rule of docs/es-auth-events.md), as
       Seatbelt's (target same-sandbox) does. Ending the client from outside the session (a
-      SIGKILL of the supervisor, a crash, es_delete_client) must end every session process. How
-      is an open design question, put to the owner; until it is answered this requirement blocks
-      the backend from becoming the default. Falsified by a session process that runs on, or
+      SIGKILL of the supervisor, a crash, es_delete_client) must end every session process. Owner
+      decision: a watchdog forked into the session tree waits on kqueue NOTE_EXIT
+      for the supervisor and SIGKILLs every session process the moment it is gone; the client
+      protects the watchdog by the same tree rule while both live. Falsified by a session process that runs on, or
       opens a file, after its client was killed; or by a signal, suspend or task port that
       reaches a process outside the tree. Controls: the same open succeeds while the client
       runs; the same signal to a session child is delivered.
@@ -223,9 +224,11 @@ artifacts:
     description: >
       Endpoint Security has no authorization event for IP sockets (ESTypes.h), so network.mode
       none and network.allow are not enforced by the client. Today Seatbelt enforces them on
-      macOS (only the proxy's loopback port is reachable). How they are enforced under the new
-      backend is an open design question, put to the owner; until it is answered a run whose
-      profile restricts the network uses Seatbelt. Falsified by a TCP connect to
+      macOS (only the proxy's loopback port is reachable). Owner decision: a Network
+      Extension content filter (NEFilterDataProvider) decides each flow by the audit token of
+      the process that opened it, against the profile's network rules, for processes in the
+      session's tree. Until the filter is built and its controls pass, a run whose profile
+      restricts the network uses Seatbelt. Falsified by a TCP connect to
       an address the profile does not allow that succeeds while the run reports the network as
       enforced. Control: a connect to the proxy's loopback port succeeds.
     links:
@@ -262,22 +265,62 @@ artifacts:
 
   - id: DD-ZW-044
     type: design-decision
-    title: "Open: client death and network enforcement under Endpoint Security"
-    status: draft
+    title: "Client death ends the session through a watchdog; a Network Extension filter enforces the network"
+    status: approved
     description: >
-      Two forks for the owner, raised by the spike, before the backend is built: how a session
-      ends when its client is gone (REQ-ZW-065), and what enforces the network rules
-      (REQ-ZW-070). Options and a recommendation go to the owner as a decision card; this record
-      is updated with the answer. Cost of the interim network rule: until the network fork is
-      answered, every profile that restricts the network runs under Seatbelt, so those
-      sessions cannot nest their own sandbox, which is the reason for this backend. This cost
-      belongs to the zwinger-es-network card.
+      Two forks the spike raised, answered by the owner on decision cards
+      zwinger-es-client-death and zwinger-es-network (2026-12-17). A third card,
+      zwinger-session-keychain (2026-12-17), settles how a session gets its agent login.
     decision: >
-      Pending.
+      Client death (REQ-ZW-065): the client denies the session any signal, suspend or task-port
+      access to the supervisor; a watchdog forked into the session tree, like the macOS sweeper,
+      waits on kqueue NOTE_EXIT for the supervisor and SIGKILLs every session process when it is
+      gone, and the client protects the watchdog while it lives. Network (REQ-ZW-070): a
+      Network Extension content filter (NEFilterDataProvider) filters each flow by the audit
+      token of the process that opened it, against the profile's network rules; until it is
+      built, a profile that restricts the network keeps Seatbelt. Keychain: the keychain
+      service stays off the Mach and XPC allowlist; a session gets its login as a per-session
+      token set by the launcher, not through the keychain.
     rationale: >
-      Both are cases where the new backend would fail open where Seatbelt fails closed.
+      Both forks are places where the new backend would fail open where Seatbelt fails closed.
+      The owner's note on the network card: no deployment runs without network rules, and
+      Seatbelt cannot be the answer everywhere, since sessions that restrict the network then
+      cannot nest their own sandbox. Apple splits the job the same way: Endpoint Security for
+      files and processes, Network Extension for flows. Against the filter: a second
+      entitlement, a system extension that must be installed and approved, and much more code.
+      Against the watchdog: it is a session process, so the tree rule must keep the session
+      from killing it before the supervisor.
     links:
       - type: satisfies
         target: REQ-ZW-065
       - type: satisfies
         target: REQ-ZW-070
+      - type: satisfies
+        target: REQ-ZW-067
+
+  - id: DD-ZW-045
+    type: design-decision
+    title: "The signed Endpoint Security bundle is built by a hardened self-hosted runner on the owner's Mac"
+    status: approved
+    description: >
+      The Endpoint Security entitlement takes effect only in a bundle signed with the Developer
+      ID certificate, carrying the distribution provisioning profile, and notarized. The current
+      release signs the macOS binary ad hoc, which is enough for Seatbelt. Owner decision on
+      card zwinger-macos-signing (2026-12-17, option C): a self-hosted runner on the owner's
+      Mac holds the key, signs, notarizes and staples the bundle for v0.3 and later.
+    decision: >
+      The runner runs as its own macOS user with its own keychain holding the Developer ID key;
+      neither the owner's account nor any agent session can read it. A runner group limited to
+      this repository admits only release.yml, and only on v* tags. Every agent session
+      profile on that Mac denies read of the runner user's home and the runner's work folder.
+      The signed bundle enters the release's cosign-signed SHA256SUMS and the build provenance,
+      as the other assets do.
+    rationale: >
+      The private key stays on the owner's hardware and the step stays automated. Against it,
+      the recommended option kept the key in a protected GitHub environment: a runner on the
+      machine that also runs the agent sessions widens what a workflow, or a session that
+      escapes its profile, can reach. The separate user, the tag-only runner group and the
+      deny_read entries are what bound that.
+    links:
+      - type: satisfies
+        target: REQ-ZW-003
