@@ -4,7 +4,9 @@ The v0.3 macOS backend (REQ-ZW-064 to REQ-ZW-071) confines a session through an 
 descendants client. Seatbelt starts from `(deny default)`; an Endpoint Security client decides only
 the events it subscribes to, and everything else is allowed. So every AUTH event the SDK defines
 gets exactly one disposition here, and `tests/es_events.rs` fails when an event in the macOS SDK's
-`EndpointSecurity/ESTypes.h` has no row, or a row names an event the header does not define.
+`EndpointSecurity/ESTypes.h` has no row, or a row names an event the header does not define. On
+an SDK older than the descendants client (macOS 27), rows for events newer than that SDK are not
+checked; every event it does define still needs a row.
 
 Dispositions:
 
