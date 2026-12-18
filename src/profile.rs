@@ -300,22 +300,16 @@ pub fn session_link(stated: &Path, write_trees: &[PathBuf]) -> Result<Option<Pat
 /// directory above it belong to root and nobody else can write them.
 fn only_root_changes(dir: &Path) -> bool {
     use std::os::unix::fs::MetadataExt;
+    // An access control list can give more than the mode bits show. On Linux it cannot: the
+    // group bits hold the list's mask.
+    #[cfg(target_os = "macos")]
+    if dir.ancestors().any(crate::macos::acl_allows) {
+        return false;
+    }
     dir.ancestors().all(|d| {
         std::fs::symlink_metadata(d)
             .is_ok_and(|m| m.is_dir() && m.uid() == 0 && m.mode() & 0o022 == 0)
-            && !acl_allows(d)
     })
-}
-
-/// Whether an access control list gives anybody more than the mode bits show. On Linux it
-/// cannot: the group bits hold the list's mask.
-#[cfg(target_os = "macos")]
-fn acl_allows(dir: &Path) -> bool {
-    crate::macos::acl_allows(dir)
-}
-#[cfg(not(target_os = "macos"))]
-fn acl_allows(_: &Path) -> bool {
-    false
 }
 
 /// What resolving a path one component at a time met.
@@ -338,7 +332,8 @@ fn walk_links(stated: &Path, trusted: &dyn Fn(&Path) -> bool) -> Result<Walk, St
     // `at` is free of links throughout, so `..` is its parent.
     let mut at = PathBuf::from("/");
     let mut rest = parts(stated);
-    let mut hops = 0;
+    // One per link followed; a loop runs out of them.
+    let mut hops = 0..40;
     while let Some(c) = rest.pop() {
         match Path::new(&c).components().next() {
             Some(Component::RootDir) => {
@@ -368,8 +363,7 @@ fn walk_links(stated: &Path, trusted: &dyn Fn(&Path) -> bool) -> Result<Walk, St
         if !trusted(&at) {
             return Ok(Walk::Untrusted(next));
         }
-        hops += 1;
-        if hops > 40 {
+        if hops.next().is_none() {
             return Err(format!("{}: too many symlinks; refusing", stated.display()));
         }
         let target =

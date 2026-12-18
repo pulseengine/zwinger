@@ -141,11 +141,8 @@ const DENY_WRITE_OPS: &str = "file-write* network-bind";
 /// executable.
 const NOEXEC_OPS: &str = "process-exec file-map-executable";
 
-/// Whether an access control list on `path` allows anybody anything (`trusted_links`).
 #[cfg(target_os = "macos")]
-pub fn acl_allows(path: &Path) -> bool {
-    enforce::acl_allows(path)
-}
+pub use enforce::acl_allows;
 
 /// Canonicalize the longest existing prefix of `p` and append the rest, so a symlink anywhere
 /// above a not-yet-existing denied path is still seen (as `linux::plan` does).
