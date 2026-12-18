@@ -3,6 +3,7 @@ artifacts:
     type: requirement
     title: "The zwinger command line that re embeds keeps its meaning"
     status: approved
+    release: v0.2.0
     category: interface
     tags: [seam]
     description: |
@@ -44,14 +45,14 @@ artifacts:
     type: requirement
     title: "A confinement record names the CI runner, run or agent session it belongs to"
     status: approved
+    release: v0.2.0
     category: interface
     tags: [seam]
     description: |
       Agreed with warte, 2026-12-18. The values come from whoever starts zwinger, outside the
       session, and are labels, not proof. A runner confined as a service has one record for many
-      jobs: warte joins a job to it by the runner's name and the time window. Today zwinger
-      writes an end record only for a measured Linux session or one that left a process running,
-      so a run with a join key must write one always. Not built yet.
+      jobs: warte joins a job to it by the runner's name and the time window. A run with a
+      join key always writes its end record (REQ-ZW-073).
 
       ```seam
       format: 1
