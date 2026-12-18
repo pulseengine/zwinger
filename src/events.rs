@@ -52,6 +52,62 @@ pub struct Event {
     /// prove only what the session chose to leave there. Absent when none was created.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub nested_events: Option<String>,
+    /// What `run --join` was given (seam zwinger-warte/event-join-keys): the CI runner's name as
+    /// GitHub reports it, the CI run, the agent session. Labels from the caller, not proof.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ci_runner: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ci_run_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub agent_session_id: Option<String>,
+}
+
+/// The join keys of a run, from `--join KEY=VALUE` (REQ-ZW-073).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Join {
+    pub ci_runner: Option<String>,
+    pub ci_run_id: Option<String>,
+    pub agent_session_id: Option<String>,
+}
+
+/// The longest value a join key takes, in bytes.
+const MAX_JOIN_VALUE: usize = 128;
+
+impl Join {
+    /// Take one `KEY=VALUE`. An unknown key, a key given twice and a malformed value are errors.
+    pub fn set(&mut self, arg: &str) -> Result<(), String> {
+        let (key, value) = arg
+            .split_once('=')
+            .ok_or_else(|| format!("--join {arg}: expected KEY=VALUE"))?;
+        let (slot, ok): (_, fn(u8) -> bool) = match key {
+            // A runner's name may hold spaces.
+            "ci_runner" => (&mut self.ci_runner, |b| b == b' ' || b.is_ascii_graphic()),
+            "ci_run_id" => (&mut self.ci_run_id, |b| b.is_ascii_digit()),
+            "agent_session_id" => (&mut self.agent_session_id, |b| b.is_ascii_graphic()),
+            _ => {
+                return Err(format!(
+                    "--join {key}: unknown key; keys: ci_runner, ci_run_id, agent_session_id"
+                ));
+            }
+        };
+        if value.is_empty()
+            || value.len() > MAX_JOIN_VALUE
+            || value.trim() != value
+            || !value.bytes().all(ok)
+        {
+            return Err(format!("--join {key}: malformed value"));
+        }
+        if slot.is_some() {
+            return Err(format!("--join {key}: given twice"));
+        }
+        *slot = Some(value.to_string());
+        Ok(())
+    }
+
+    /// Whether any key was given. Such a run always writes its end record.
+    pub fn any(&self) -> bool {
+        *self != Join::default()
+    }
 }
 
 /// Every refusal category an event can carry.
@@ -86,6 +142,9 @@ impl Event {
             write_grants: 0,
             skipped_grants: 0,
             nested_events: None,
+            ci_runner: None,
+            ci_run_id: None,
+            agent_session_id: None,
         }
     }
 
@@ -203,6 +262,8 @@ pub struct Pending {
     path: PathBuf,
     /// The nested events directory, once `nested_dir` made it; removed again by a refusal.
     nested: Option<PathBuf>,
+    /// The run's join keys, written into whatever event ends this file.
+    join: Join,
 }
 
 impl Pending {
@@ -227,6 +288,7 @@ impl Pending {
             file,
             path,
             nested: None,
+            join: Join::default(),
         })
     }
 
@@ -265,6 +327,11 @@ impl Pending {
         }
     }
 
+    /// Write `join` into the event, confined or refused.
+    pub fn set_join(&mut self, join: &Join) {
+        self.join = join.clone();
+    }
+
     /// The start record's path.
     pub fn path(&self) -> &Path {
         &self.path
@@ -277,6 +344,12 @@ impl Pending {
 
     /// Write the event as one YAML document, in one write.
     pub fn finish(mut self, event: &Event) -> std::io::Result<()> {
+        let event = Event {
+            ci_runner: self.join.ci_runner.take(),
+            ci_run_id: self.join.ci_run_id.take(),
+            agent_session_id: self.join.agent_session_id.take(),
+            ..event.clone()
+        };
         let mut text = event.to_yaml();
         if !text.ends_with('\n') {
             text.push('\n');
@@ -367,6 +440,40 @@ impl SessionEnd {
     }
 }
 
+/// How a supervisor that measured nothing saw the session end.
+pub struct Ended {
+    pub duration_s: u64,
+    pub exit_code: Option<i32>,
+    pub signal: Option<i32>,
+    /// The PIDs left running, empty when they could not be listed; `None` when none was.
+    pub left: Option<Vec<i32>>,
+}
+
+/// Write the end record of an unmeasured session to `path` (from `end_path`).
+pub fn write_unmeasured_end(path: &Path, profile: &str, ended: Ended) {
+    let name = path.file_name().and_then(|n| n.to_str());
+    let Some(start) = name.and_then(|n| n.strip_suffix("-end.yaml")) else {
+        return;
+    };
+    write_end(
+        path,
+        &SessionEnd {
+            schema: END_SCHEMA,
+            zwinger_version: env!("CARGO_PKG_VERSION"),
+            start: start.to_string(),
+            profile: profile.to_string(),
+            duration_s: ended.duration_s,
+            exit_code: ended.exit_code,
+            signal: ended.signal,
+            memory_peak_bytes: None,
+            oom_kills: None,
+            pids_peak: None,
+            left_running: ended.left.is_some(),
+            left_pids: ended.left.unwrap_or_default(),
+        },
+    );
+}
+
 /// Where the end record of the run whose start record is `start` goes: the same directory,
 /// `<stem>-end.yaml`.
 pub fn end_path(start: &Path) -> Option<PathBuf> {
@@ -411,6 +518,62 @@ pub fn end(pending: Option<Pending>, event: &Event) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // rivet: verifies REQ-ZW-073
+    #[test]
+    fn join_takes_the_agreed_keys_once_and_refuses_everything_else() {
+        let mut j = Join::default();
+        assert!(!j.any());
+        j.set("ci_runner=rack 2/runner-19").unwrap();
+        assert!(j.any());
+        j.set("ci_run_id=50259547383").unwrap();
+        j.set("agent_session_id=a=b").unwrap();
+        assert_eq!(j.ci_runner.as_deref(), Some("rack 2/runner-19"));
+        assert_eq!(j.ci_run_id.as_deref(), Some("50259547383"));
+        assert_eq!(j.agent_session_id.as_deref(), Some("a=b"));
+        assert!(j.set("ci_runner=x").unwrap_err().contains("twice"));
+        let long = format!("ci_runner={}", "x".repeat(MAX_JOIN_VALUE + 1));
+        for bad in [
+            "ci_job_id=1",
+            "ci_runner",
+            "ci_runner=",
+            "ci_runner= x",
+            "ci_runner=a\nb",
+            "ci_runner=é",
+            "ci_run_id=12a",
+            "agent_session_id=a b",
+            &long,
+        ] {
+            assert!(Join::default().set(bad).is_err(), "{bad:?}");
+        }
+        let max = format!("ci_runner={}", "x".repeat(MAX_JOIN_VALUE));
+        assert!(Join::default().set(&max).is_ok());
+    }
+
+    // rivet: verifies REQ-ZW-073
+    #[test]
+    fn join_keys_are_in_the_event_of_a_refused_run_and_absent_when_not_given() {
+        let dir = std::env::temp_dir().join(format!("zw-join-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let write = |join: &Join| {
+            let mut p = Pending::create(&dir).unwrap();
+            p.set_join(join);
+            let path = p.path().to_path_buf();
+            end(Some(p), &Event::refused(Some("t".into()), None, "path"));
+            std::fs::read_to_string(path).unwrap()
+        };
+        let mut j = Join::default();
+        j.set("ci_run_id=123").unwrap();
+        let v: rivet_yaml::Value = rivet_yaml::from_str(&write(&j)).unwrap();
+        // A string of digits stays a string.
+        assert_eq!(v["ci_run_id"], "123");
+        assert_eq!(v["verdict"], "refused");
+        let none = write(&Join::default());
+        for key in ["ci_runner", "ci_run_id", "agent_session_id"] {
+            assert!(!none.contains(key), "{none}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     // rivet: verifies REQ-ZW-063
     #[test]

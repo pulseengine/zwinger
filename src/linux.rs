@@ -1571,12 +1571,6 @@ pub fn await_proxy(mut bridge: &std::os::unix::net::UnixStream) -> Result<(), St
     }
 }
 
-/// Supervisor: wait for the session and return its exit status (128 + signal when killed).
-#[cfg(target_os = "linux")]
-pub fn wait_session(child: i32) -> i32 {
-    sys::wait_exit(child).unwrap_or(crate::EXIT_REFUSED)
-}
-
 // ---- cgroup v2 per session (REQ-ZW-058, DD-ZW-038) ----
 
 /// Where cgroup v2 is mounted.
@@ -2515,28 +2509,6 @@ mod sys {
             }
         }
         Ok(pid)
-    }
-
-    /// Wait for `pid` and return its exit status the way a shell reports it: the code, or
-    /// 128 + the signal that ended it.
-    pub(super) fn wait_exit(pid: libc::pid_t) -> std::io::Result<i32> {
-        let mut status = 0;
-        loop {
-            // SAFETY: waits for a child of this process; status is a valid out pointer.
-            let rc = unsafe { libc::waitpid(pid, &mut status, 0) };
-            if rc == pid {
-                break;
-            }
-            let e = std::io::Error::last_os_error();
-            if e.kind() != std::io::ErrorKind::Interrupted {
-                return Err(e);
-            }
-        }
-        Ok(if libc::WIFEXITED(status) {
-            libc::WEXITSTATUS(status)
-        } else {
-            128 + libc::WTERMSIG(status)
-        })
     }
 
     /// Wait for `pid`: its exit code, or the signal that ended it.

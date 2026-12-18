@@ -21,7 +21,7 @@ Three planted bugs must each fail verification. Kani (CBMC) and Verus (Z3) check
 
 ## The supervised session's lifecycle
 
-`tests/session_model.rs` checks a model of a measured session (DD-ZW-038) with [Stateright](https://github.com/stateright/stateright), in every interleaving of the supervisor, the session, the kernel killing the session at any point, a process the command leaves behind (in the cgroup, or out of the process group with `setsid`), sessions with and without a cgroup, and the supervisor killed with SIGKILL. In each of the 474 reachable states:
+`tests/session_model.rs` checks a model of a measured session (DD-ZW-038) with [Stateright](https://github.com/stateright/stateright), in every interleaving of the supervisor, the session, the kernel killing the session at any point, a process the command leaves behind (in the cgroup, or out of the process group with `setsid`), sessions with and without a cgroup, runs with and without join keys, and the supervisor killed with SIGKILL. In each reachable state (467 without join keys, 465 with them):
 
 - at most one end record is written;
 - the end record is written only after the counters are read;
@@ -29,9 +29,10 @@ Three planted bugs must each fail verification. Kani (CBMC) and Verus (Z3) check
 - the command runs only confined, and inside its cgroup when it has one;
 - nothing of the session is live once its end record is written, unless the record says `left_running`;
 - a dead supervisor writes no end record;
+- a run with join keys has its end record when its supervisor leaves;
 - the supervisor leaves only when nothing of the session runs, or exits 75 to say it could not end it (zwinger#120).
 
-Seven planted bugs must each be found: the end record before the counters, a second write, exec before the cgroup join, an end record from the session, `left_running` left out, a fork without `PR_SET_CHILD_SUBREAPER` (an orphan goes to init), and a supervisor that leaves without reaping. Three cases must be reachable; the third is a process left by a session without a cgroup, ended by the reaper alone. A session killed before it writes its start record leaves that file empty, and its end record still names it. `end_cgroup` waits one second for the cgroup to empty, so a process in uninterruptible sleep can outlive the end record; the record then says `left_running: true`, and the cgroup is kept.
+Eight planted bugs must each be found: the end record before the counters, a second write, exec before the cgroup join, an end record from the session, `left_running` left out, a fork without `PR_SET_CHILD_SUBREAPER` (an orphan goes to init), a supervisor that leaves without reaping, and a run with join keys that gets no end record. Three cases must be reachable; the third is a process left by a session without a cgroup, ended by the reaper alone. A session killed before it writes its start record leaves that file empty, and its end record still names it. `end_cgroup` waits one second for the cgroup to empty, so a process in uninterruptible sleep can outlive the end record; the record then says `left_running: true`, and the cgroup is kept.
 
 `left_running` is tested through `linux::still_populated`, the wait `end_cgroup` uses, with a cgroup that never empties. A frozen cgroup cannot stand in for a stuck process on a runner: cgroup v2 lets a fatal signal kill a frozen process, and `a_frozen_session_cgroup_still_empties_so_freezing_cannot_stand_in_for_a_stuck_process` checks that on the CI kernels.
 
