@@ -8,7 +8,7 @@
 - if the carve-out rules accept a profile, every path beneath a `deny_read` or `deny_write` stays uncovered by the grants Landlock receives, except a read exception stated inside that `deny_read` (stated and resolved paths vary independently, so symlink aliasing is included).
 - if the noexec rule accepts a profile, no grant covering a path beneath a `noexec` tree keeps the execute right.
 
-Twelve planted bugs must each be rejected, so a proof that stopped looking fails the job. The trusted base is the classic-BPF model in `bpf_run`, the shared syscall constants, `within` (checked exhaustively against `Path::starts_with` by unit test) and Kani/CBMC; `tests/linux.rs` runs the same filter in real kernels.
+Twenty planted bugs must each be rejected, so a proof that stopped looking fails the job. The trusted base is the classic-BPF model in `bpf_run`, the shared syscall constants, `within` (checked exhaustively against `Path::starts_with` by unit test) and Kani/CBMC; `tests/linux.rs` runs the same filter in real kernels.
 
 `cargo verus verify` proves the path rules for paths of **any length** (`src/pathrules.rs`, CI job "Verus proofs"). Kani's carve-out and noexec harnesses cover paths of up to 4 bytes. The code inside `verus!` is the shipped code: a normal build erases the proofs, and `within` and the linux checkers call it. Verus proves:
 

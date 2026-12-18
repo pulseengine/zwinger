@@ -375,7 +375,33 @@ fn probe_entry() {
             "socket" => libc::socket(arg.parse().unwrap(), libc::SOCK_DGRAM, 0),
             "socketpair" => {
                 let mut fds = [0i32; 2];
-                libc::socketpair(libc::AF_UNIX, libc::SOCK_STREAM, 0, fds.as_mut_ptr())
+                let (family, kind) = arg.split_once(':').unwrap();
+                let (family, kind) = (family.parse().unwrap(), kind.parse().unwrap());
+                libc::socketpair(family, kind, 0, fds.as_mut_ptr())
+            }
+            // One datagram from a datagram pair to the socket at the path.
+            "pair_dgram_send" => {
+                let mut fds = [0i32; 2];
+                let rc = libc::socketpair(libc::AF_UNIX, libc::SOCK_DGRAM, 0, fds.as_mut_ptr());
+                if rc < 0 {
+                    rc
+                } else {
+                    let mut to: libc::sockaddr_un = std::mem::zeroed();
+                    to.sun_family = libc::AF_UNIX as libc::sa_family_t;
+                    assert!(arg.len() < to.sun_path.len());
+                    for (d, b) in to.sun_path.iter_mut().zip(arg.bytes()) {
+                        *d = b as libc::c_char;
+                    }
+                    let sent = libc::sendto(
+                        fds[0],
+                        b"x".as_ptr().cast(),
+                        1,
+                        0,
+                        (&raw const to).cast(),
+                        std::mem::size_of_val(&to) as libc::socklen_t,
+                    );
+                    if sent < 0 { -1 } else { 0 }
+                }
             }
             "io_uring" => {
                 let mut params = [0u8; 120];
@@ -577,12 +603,10 @@ fn io_uring_is_refused() {
 #[test]
 fn unix_sockets_follow_the_kernel_abi() {
     let sc = Scene::new("");
-    let pair = probe(&sc, "socketpair", "");
-    assert_eq!(
-        pair.status.code(),
-        Some(0),
-        "socketpair cannot reach another process"
-    );
+    for kind in [libc::SOCK_STREAM, libc::SOCK_SEQPACKET] {
+        let pair = probe(&sc, "socketpair", &format!("{}:{kind}", libc::AF_UNIX));
+        assert_eq!(pair.status.code(), Some(0), "type {kind}");
+    }
     let expect = if kernel_abi() >= zwinger::linux::UNIX_SOCKET_ABI {
         0
     } else {
@@ -590,6 +614,61 @@ fn unix_sockets_follow_the_kernel_abi() {
     };
     let fam = libc::AF_UNIX.to_string();
     assert_eq!(probe(&sc, "socket", &fam).status.code(), Some(expect));
+    let datagram = format!("{}:{}", libc::AF_UNIX, libc::SOCK_DGRAM);
+    assert_eq!(
+        probe_unconfined("socketpair", &datagram).status.code(),
+        Some(0),
+        "control"
+    );
+    assert_eq!(
+        probe(&sc, "socketpair", &datagram).status.code(),
+        Some(expect)
+    );
+    // Another family is refused by the filter. Unconfined the kernel decides: a pair, or
+    // EAFNOSUPPORT where it has no TIPC.
+    let tipc = format!("{}:{}", libc::AF_TIPC, libc::SOCK_STREAM);
+    let control = probe_unconfined("socketpair", &tipc).status.code();
+    assert!(
+        matches!(control, Some(0 | libc::EAFNOSUPPORT)),
+        "control: {control:?}"
+    );
+    assert_eq!(
+        probe(&sc, "socketpair", &tipc).status.code(),
+        Some(libc::EACCES)
+    );
+}
+
+// rivet: verifies REQ-ZW-006
+#[test]
+fn every_unix_pair_works_where_unix_sockets_are_allowed() {
+    let sc = Scene::new("network:\n  unix_sockets: \"unfiltered\"\n");
+    if user_manager_refuses(&sc, "every_unix_pair_works_where_unix_sockets_are_allowed") {
+        return;
+    }
+    for kind in [libc::SOCK_STREAM, libc::SOCK_SEQPACKET, libc::SOCK_DGRAM] {
+        let pair = probe(&sc, "socketpair", &format!("{}:{kind}", libc::AF_UNIX));
+        assert_eq!(pair.status.code(), Some(0), "type {kind}");
+    }
+}
+
+// rivet: verifies REQ-ZW-006
+#[test]
+fn a_datagram_pair_sends_nothing_outside_the_profile() {
+    let sc = Scene::new("");
+    let path = sc.path("o/peer.sock");
+    let peer = std::os::unix::net::UnixDatagram::bind(&path).unwrap();
+    peer.set_nonblocking(true).unwrap();
+    let mut b = [0u8; 4];
+    let control = probe_unconfined("pair_dgram_send", s(&path));
+    assert_eq!(control.status.code(), Some(0), "control");
+    assert_eq!(peer.recv(&mut b).unwrap(), 1, "control");
+    let o = probe(&sc, "pair_dgram_send", s(&path));
+    assert_eq!(o.status.code(), Some(libc::EACCES));
+    assert_eq!(
+        peer.recv(&mut b).unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock,
+        "a datagram left the session"
+    );
 }
 
 // rivet: verifies REQ-ZW-006
