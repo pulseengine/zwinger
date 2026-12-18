@@ -42,36 +42,35 @@ artifacts:
 
   - id: REQ-ZW-SEAM-WARTE-JOIN
     type: requirement
-    title: "A confinement record names the CI job or agent session it belongs to"
-    status: proposed
+    title: "A confinement record names the CI runner, run or agent session it belongs to"
+    status: approved
     category: interface
     tags: [seam]
     description: |
-      Proposal to warte. Today an event joins only to its own end record (`start`). A CI runner
-      confined as a service starts before it has a job, so the job's identifiers are not in the
-      environment of that zwinger run; only a run started per job can record them. The values
-      come from whoever starts zwinger, outside the session, and are labels: warte compares
-      them with its own list of jobs and sessions and does not take them as proof.
+      Agreed with warte, 2026-12-18. The values come from whoever starts zwinger, outside the
+      session, and are labels, not proof. A runner confined as a service has one record for many
+      jobs: warte joins a job to it by the runner's name and the time window. Today zwinger
+      writes an end record only for a measured Linux session or one that left a process running,
+      so a run with a join key must write one always. Not built yet.
 
       ```seam
       format: 1
       seam: zwinger-warte/event-join-keys
       kind: wire
-      status: options
+      status: decided
       provider:
         repo: pulseengine/zwinger
-        promise: "zwinger.event.v1 and zwinger.session-end.v1 gain the optional keys ci_run_id, ci_job_id and agent_session_id; a value is read before the session is confined, and a missing key means not given"
+        promise: "zwinger run --join KEY=VALUE adds the optional keys ci_runner (the runner's name exactly as GitHub reports it), ci_run_id and agent_session_id (the id in warte's sessions v1 list) to zwinger.event.v1; an unknown key or a malformed value is refused; a missing key means not given. time is the start in whole Unix seconds (UTC). A run given a join key always writes its end record unless its supervisor is killed; the end is time plus duration_s, and the end record joins by start and repeats no join key. zwinger never removes the event of a run it started"
       consumers:
         - repo: pulseengine/warte
-          binding: "the probe joins a record to a CI job or an agent session by these keys, and reports a job or session that has no record"
+          binding: "the probe joins a finished job to a service record by ci_runner and the window from time to time plus duration_s, with a tolerance; without an end record the window stays open until the runner's next event on that host; two matching records are shown as ambiguous; a job of a service record is shown as runner reported confined, not confined"
       interface:
         - kind: file
           path: src/events.rs
-          symbols: ["pub const SCHEMA: &str = \"zwinger.event.v1\";", "pub const END_SCHEMA: &str = \"zwinger.session-end.v1\";"]
-      options:
-        - {id: flags, summary: "zwinger run --join KEY=VALUE, given by the launcher; an unknown key or a malformed value is refused"}
-        - {id: environment, summary: "zwinger reads GITHUB_RUN_ID and an agent session variable from its own environment; GitHub sets no numeric job id there"}
-      recommendation: flags
-      open_questions:
-        - {q: "for a runner confined as a service, does warte join by runner and time window, or must zwinger start per job?", owner: pulseengine/warte}
+          symbols: ["pub const SCHEMA: &str = \"zwinger.event.v1\";", "pub const END_SCHEMA: &str = \"zwinger.session-end.v1\";", "pub time: u64,", "pub duration_s: u64,", "pub start: String,"]
+      decisions:
+        - summary: "the launcher passes the keys as --join flags; a service runner is joined by runner name and time window, so zwinger need not start per job; ci_job_id is dropped"
+          decided_by: "warte and zwinger sessions"
+          date: "2026-12-18"
+          ref: "zwinger#137"
       ```
