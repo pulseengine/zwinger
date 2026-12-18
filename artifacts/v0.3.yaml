@@ -315,32 +315,36 @@ artifacts:
 
   - id: DD-ZW-045
     type: design-decision
-    title: "The signed Endpoint Security bundle is built by a hardened self-hosted runner on the owner's Mac"
+    title: "A GitHub-hosted macOS job signs the Endpoint Security bundle with a key from a protected environment"
     status: approved
     description: >
       The Endpoint Security entitlement takes effect only in a bundle signed with the Developer
       ID certificate, carrying the distribution provisioning profile, and notarized. The current
       release signs the macOS binary ad hoc, which is enough for Seatbelt. Owner decision on
-      card zwinger-macos-signing (2026-12-17, option C): a self-hosted runner on the owner's
-      Mac holds the key, signs, notarizes and staples the bundle for v0.3 and later.
+      card 20261218T125109-092dac (2026-12-18, option hosted-env), for v0.3 and later. It
+      replaces an earlier reading of the owner's answer, which recorded a self-hosted runner on
+      the owner's Mac.
     decision: >
-      The runner runs as its own macOS user with its own keychain holding the Developer ID key;
-      neither the owner's account nor any agent session can read it. The runner user is not an
-      administrator, owns its own toolchain, and shares no Homebrew, cargo or other cache with
-      another user. A runner group limited to this repository admits only release.yml, and
-      only on v* tags; the job also checks the ref itself (a push of a refs/tags/v* ref) and
-      runs in a GitHub environment that needs the owner's approval. A repository ruleset lets
-      only the owner create v* tags. Every agent session profile on that Mac puts the runner
-      user's home, the runner's work folder and its toolchain in deny_read and deny_write. The
-      runner signs only an unsigned bundle whose digest matches the one the hosted build job
-      published with provenance, from a clean checkout. The signed bundle enters the release's cosign-signed SHA256SUMS and the build provenance,
-      as the other assets do.
+      A job of its own in release.yml, on a GitHub-hosted macOS runner, signs, notarizes and
+      staples the bundle. The Developer ID key, its password and the notarization credential are
+      secrets of one GitHub environment. The environment admits only v* tags and needs the
+      owner's approval for each run; a repository ruleset lets only the owner create v* tags.
+      The job builds nothing and runs no project code: it takes the unsigned bundle from the
+      build job, refuses it unless its digest matches the one that job published with
+      provenance, and uses only Apple's tools and actions pinned by commit. It imports the key
+      into a temporary keychain and deletes that at the end, also when a step fails. The signed
+      bundle enters the release's cosign-signed SHA256SUMS and the build provenance, as the
+      other assets do. Hosted macOS jobs are sometimes cancelled without getting a runner, so the
+      release is not published without the signed bundle: the run ends red, and the job can be
+      run again on the same unsigned bundle, changing nothing already published. The owner
+      creates the environment and enters the secrets.
     rationale: >
-      The private key stays on the owner's hardware and the step stays automated. Against it,
-      the recommended option kept the key in a protected GitHub environment: a runner on the
-      machine that also runs the agent sessions widens what a workflow, or a session that
-      escapes its profile, can reach. The separate user, the tag-only runner group and the
-      deny_read entries are what bound that.
+      No signing key and no CI runner is on the machine that also runs the agent sessions, so a
+      session that escapes its profile cannot reach either, and each run starts on a fresh
+      machine. Against it: the key is stored with GitHub, so whoever can change the environment
+      or release.yml and also gets the owner's approval can sign with it. The approval on each
+      run, the owner-only tags and a job without project code are what bound that. A leaked key
+      is revoked with Apple.
     links:
       - type: satisfies
         target: REQ-ZW-003
