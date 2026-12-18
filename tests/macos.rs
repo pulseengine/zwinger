@@ -1929,4 +1929,65 @@ fn a_run_with_join_keys_carries_them_and_always_writes_its_end_record() {
     assert_eq!(o.status.code(), Some(2), "{err}");
     assert!(err.contains("unknown key"), "{err}");
     assert!(start.is_none() && end.is_none() && !marker.exists());
+
+/// A process that is killed and reaped when the test ends, root's included.
+struct Root(std::process::Child);
+impl Drop for Root {
+    fn drop(&mut self) {
+        // Its standard input is the pipe it waits on: closing it ends the root process.
+        drop(self.0.stdin.take());
+        let _ = self.0.wait();
+    }
+}
+
+// rivet: verifies REQ-ZW-003
+/// kill(2) succeeds on a zombie whoever owns it, so another user's zombie must be told from a
+/// process of the session: else every run ends with status 75.
+#[test]
+fn a_zombie_of_root_is_not_a_process_of_the_session() {
+    use std::io::BufRead;
+    let can_sudo = Command::new("/usr/bin/sudo")
+        .args(["-n", "/usr/bin/true"])
+        .output()
+        .is_ok_and(|o| o.status.success());
+    if !can_sudo {
+        // CI must not pass without the zombie; a developer's machine may ask for a password.
+        assert!(std::env::var_os("CI").is_none(), "CI has no sudo -n");
+        eprintln!("SKIPPED: no sudo without a password, so no zombie of root");
+        return;
+    }
+    // Root's perl leaves an exited child unreaped, names it, and stays until stdin closes.
+    let mut root = Root(
+        Command::new("/usr/bin/sudo")
+            .args([
+                "-n",
+                "/usr/bin/perl",
+                "-e",
+                "$| = 1; my $p = fork // die; exit 0 if !$p; sleep 1; print \"$p\\n\"; <STDIN>;",
+            ])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    let mut line = String::new();
+    std::io::BufReader::new(root.0.stdout.take().unwrap())
+        .read_line(&mut line)
+        .unwrap();
+    let pid = line.trim().to_string();
+    let ps = Command::new("/bin/ps")
+        .args(["-o", "user=,stat=", "-p", &pid])
+        .output()
+        .unwrap();
+    let ps = String::from_utf8_lossy(&ps.stdout).into_owned();
+    assert!(
+        ps.contains("root") && ps.contains('Z'),
+        "not a zombie of root: {pid}: {ps:?}"
+    );
+
+    let s = Scene::new("");
+    let ok = s.run(&["/usr/bin/true"]);
+    assert_eq!(ok.status.code(), Some(0), "{ok:?}");
+    let failed = s.run(&["/bin/sh", "-c", "exit 7"]);
+    assert_eq!(failed.status.code(), Some(7), "{failed:?}");
 }

@@ -630,8 +630,8 @@ fn plan_in(p: &Profile, runtime_dir: &Path) -> Result<Plan, String> {
             })
             .collect()
     };
-    check_carve_outs(&read, &write, &denied(&p.deny_read), &denied(&p.deny_write))
-        .map_err(|e| e.to_string())?;
+    let (deny_read, deny_write) = (denied(&p.deny_read), denied(&p.deny_write));
+    check_carve_outs(&read, &write, &deny_read, &deny_write).map_err(|e| e.to_string())?;
     let noexec: Vec<PathBuf> = p.noexec.iter().map(|n| resolve(n)).collect();
     let all: Vec<&Grant> = read.iter().chain(write.iter()).collect();
     let paths: Vec<&Path> = all.iter().map(|g| g.resolved.as_path()).collect();
@@ -658,15 +658,15 @@ fn plan_in(p: &Profile, runtime_dir: &Path) -> Result<Plan, String> {
                 l.stated.display()
             ));
         }
-        if let Some(d) = p.deny_read.iter().find(|d| {
-            let d = resolve(d);
-            crate::profile::within(&d, &l.resolved) || crate::profile::within(&l.resolved, &d)
+        if let Some(d) = deny_read.iter().find(|d| {
+            crate::profile::within(&d.resolved, &l.resolved)
+                || crate::profile::within(&l.resolved, &d.resolved)
         }) {
             return Err(format!(
                 "list: {} overlaps deny_read {}, whose names a listing would show; list outside \
                  every deny_read tree",
                 l.stated.display(),
-                d.display()
+                d.stated.display()
             ));
         }
     }
@@ -682,6 +682,19 @@ fn plan_in(p: &Profile, runtime_dir: &Path) -> Result<Plan, String> {
             .map(|g| (g.stated.clone(), g.resolved.clone()))
             .collect::<Vec<_>>(),
     )?;
+    let grants = [&read, &write, &list, &socket_dirs].into_iter().flatten();
+    let grants = grants.map(|g| (g.field, g.stated.as_path(), g.resolved.as_path()));
+    let noexecs = p.noexec.iter().zip(&noexec);
+    let noexecs = noexecs.map(|(s, r)| ("noexec", s.as_path(), r.as_path()));
+    let denials = [("deny_read", &deny_read), ("deny_write", &deny_write)];
+    let denials = denials
+        .into_iter()
+        .flat_map(|(f, ds)| ds.iter().map(move |d| (f, d)));
+    let denials = denials.map(|(f, d)| (f, d.stated.as_path(), d.resolved.as_path()));
+    let protects = protect.iter();
+    let protects = protects.map(|r| ("protect", r.stated.as_path(), r.resolved.as_path()));
+    let used = grants.chain(noexecs).chain(denials).chain(protects);
+    crate::profile::confirm_links(p, used)?;
     Ok(Plan {
         read,
         write,

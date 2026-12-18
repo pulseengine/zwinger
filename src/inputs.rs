@@ -65,6 +65,7 @@ struct FileId {
     dev: u64,
     ino: u64,
     nlink: u64,
+    uid: u32,
 }
 
 /// Where a profile comes from: a file, or a built-in preset (REQ-ZW-030), each with the
@@ -118,7 +119,9 @@ pub fn open(source: &Source, vars: &[(String, String)]) -> Result<Opened, String
 }
 
 fn parse_opened(path: &Path, text: &str, file: FileId) -> Result<Opened, String> {
-    let profile = crate::profile::Profile::parse(path, text).map_err(|e| e.to_string())?;
+    let mut profile = crate::profile::Profile::parse(path, text).map_err(|e| e.to_string())?;
+    // REQ-ZW-072: root states what a session gets, so no link of another user may change it.
+    profile.trusted_links = Some(profile.trusted_links.unwrap_or(file.uid == 0));
     Ok(Opened {
         profile,
         sha256: sha256_hex(text.as_bytes()),
@@ -145,6 +148,7 @@ fn read_once(path: &Path) -> Result<(String, FileId), String> {
             dev: meta.dev(),
             ino: meta.ino(),
             nlink: meta.nlink(),
+            uid: meta.uid(),
         },
     ))
 }
@@ -320,6 +324,26 @@ mod tests {
         std::fs::create_dir_all(d.join("w")).unwrap();
         std::fs::create_dir_all(d.join("safe")).unwrap();
         Tmp(d)
+    }
+
+    // rivet: verifies REQ-ZW-072
+    #[test]
+    fn a_profile_owned_by_root_trusts_only_roots_links_unless_it_says_otherwise() {
+        let opened = |uid: u32, line: &str| {
+            let file = FileId {
+                dev: 0,
+                ino: 0,
+                nlink: 1,
+                uid,
+            };
+            let text = format!("name: t\n{line}");
+            let o = parse_opened(Path::new("t.yaml"), &text, file).unwrap();
+            o.profile.trusted_links
+        };
+        assert_eq!(opened(0, ""), Some(true));
+        assert_eq!(opened(501, ""), Some(false));
+        assert_eq!(opened(0, "trusted_links: false\n"), Some(false));
+        assert_eq!(opened(501, "trusted_links: true\n"), Some(true));
     }
 
     // rivet: verifies REQ-ZW-024
