@@ -1,0 +1,77 @@
+artifacts:
+  - id: REQ-ZW-SEAM-RE-CLI
+    type: requirement
+    title: "The zwinger command line that re embeds keeps its meaning"
+    status: approved
+    category: interface
+    tags: [seam]
+    description: |
+      zwinger's promise to re, which runs each tool call through the zwinger command line.
+
+      ```seam
+      format: 1
+      seam: zwinger-re/cli
+      kind: other
+      status: decided
+      provider:
+        repo: pulseengine/zwinger
+        promise: "the run and check subcommands, their exit codes 78 and 75, the zwinger-check/1 JSON record and the profile keys re writes keep their meaning; a change is announced to re's session before a tag carries it"
+      consumers:
+        - repo: pulseengine/re
+          binding: "re worker writes a profile (read_if_present, read, write, deny_read, session_tmp, network mode none), runs zwinger check PROFILE --format json --require ..., then zwinger run PROFILE -- re exec; exit 75 marks the worktree untrusted"
+          guard: tests/worker_zwinger.rs
+      interface:
+        - kind: file
+          path: src/lib.rs
+          symbols: ["pub const EXIT_REFUSED: i32 = 78;", "pub const EXIT_LEFT_RUNNING: i32 = 75;"]
+        - kind: file
+          path: src/main.rs
+          symbols: ["\"schema\": \"zwinger-check/1\"", "\"--require\" =>", "zwinger run (PROFILE | --preset NAME) [--var KEY=VALUE]... -- COMMAND [ARG...]"]
+        - kind: file
+          path: src/profile.rs
+          symbols: ["pub read_if_present: Vec<PathBuf>,", "pub deny_read: Vec<PathBuf>,", "pub session_tmp: bool,"]
+      decisions:
+        - summary: "re embeds zwinger through the CLI only, never as a library; zwinger is load-bearing for re's confinement"
+          decided_by: "owner, via the coordinator"
+          date: "2026-12-18"
+          ref: "zw-lb-1218"
+      open_questions:
+        - {q: "macOS: a zombie of root made a clean run end with exit 75 in v0.1.8; which release carries the fix (zwinger#136)?", owner: pulseengine/zwinger}
+        - {q: "the profile for the interactive re TUI waits on that release", owner: pulseengine/re}
+      ```
+
+  - id: REQ-ZW-SEAM-WARTE-JOIN
+    type: requirement
+    title: "A confinement record names the CI job or agent session it belongs to"
+    status: proposed
+    category: interface
+    tags: [seam]
+    description: |
+      Proposal to warte. Today an event joins only to its own end record (`start`). A CI runner
+      confined as a service starts before it has a job, so the job's identifiers are not in the
+      environment of that zwinger run; only a run started per job can record them. The values
+      come from whoever starts zwinger, outside the session, and are labels: warte compares
+      them with its own list of jobs and sessions and does not take them as proof.
+
+      ```seam
+      format: 1
+      seam: zwinger-warte/event-join-keys
+      kind: wire
+      status: options
+      provider:
+        repo: pulseengine/zwinger
+        promise: "zwinger.event.v1 and zwinger.session-end.v1 gain the optional keys ci_run_id, ci_job_id and agent_session_id; a value is read before the session is confined, and a missing key means not given"
+      consumers:
+        - repo: pulseengine/warte
+          binding: "the probe joins a record to a CI job or an agent session by these keys, and reports a job or session that has no record"
+      interface:
+        - kind: file
+          path: src/events.rs
+          symbols: ["pub const SCHEMA: &str = \"zwinger.event.v1\";", "pub const END_SCHEMA: &str = \"zwinger.session-end.v1\";"]
+      options:
+        - {id: flags, summary: "zwinger run --join KEY=VALUE, given by the launcher; an unknown key or a malformed value is refused"}
+        - {id: environment, summary: "zwinger reads GITHUB_RUN_ID and an agent session variable from its own environment; GitHub sets no numeric job id there"}
+      recommendation: flags
+      open_questions:
+        - {q: "for a runner confined as a service, does warte join by runner and time window, or must zwinger start per job?", owner: pulseengine/warte}
+      ```
