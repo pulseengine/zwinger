@@ -36,9 +36,12 @@ artifacts:
           decided_by: "owner, via the coordinator"
           date: "2026-12-18"
           ref: "zw-lb-1218"
+        - summary: "v0.1.9 is the first release in which a zombie of root no longer makes a clean macOS run end with exit 75"
+          decided_by: "zwinger session"
+          date: "2026-12-18"
+          ref: "zwinger#136"
       open_questions:
-        - {q: "macOS: a zombie of root made a clean run end with exit 75 in v0.1.8; which release carries the fix (zwinger#136)?", owner: pulseengine/zwinger}
-        - {q: "the profile for the interactive re TUI waits on that release", owner: pulseengine/re}
+        - {q: "the profile for the interactive re TUI waits on v0.1.9", owner: pulseengine/re}
       ```
 
   - id: REQ-ZW-SEAM-WARTE-JOIN
