@@ -1056,3 +1056,43 @@ artifacts:
     links:
       - type: satisfies
         target: REQ-ZW-062
+
+  - id: REQ-ZW-072
+    type: requirement
+    title: "A profile can refuse every path through a link that is not root's"
+    status: approved
+    release: v0.2.0
+    description: >
+      With trusted_links, a stated path is refused (exit 78) when resolving it meets a symlink
+      whose directory, or any directory above that one, is not owned by root or can be written
+      by group or others, by mode or by an access control list. The path the sandbox uses must
+      be the path that check ends at. Links behind links are checked too. It is on by default when root
+      owns the profile file, and a profile may state either value. Falsified by a run that is
+      granted the target of such a link while trusted_links is on. Control: a path through a
+      link in a directory only root can change is followed.
+    links:
+      - type: constraint-satisfies
+        target: SC-ZW-9
+      - type: constraint-satisfies
+        target: SC-ZW-2
+
+  - id: DD-ZW-046
+    type: design-decision
+    title: "Links are judged by who can change the directory they lie in"
+    status: approved
+    release: v0.2.0
+    description: >
+      Implements trusted_links in the check both planners share.
+    decision: >
+      untrusted_link resolves each stated path one component at a time and stops at the first
+      symlink in a directory that somebody other than root can change. inputs::open sets the
+      default from the owner of the profile file it read. confirm_links repeats the walk over
+      the finished plan and compares, so a link swapped while the plan was made is refused.
+      The agent presets name the cargo and rustup homes as variables with defaults.
+    rationale: >
+      The owner of a link says nothing about who can replace it; its directory does. Refusing
+      every path whose resolved form differs would refuse /tmp on macOS and /bin on Linux in
+      every root-owned profile.
+    links:
+      - type: satisfies
+        target: REQ-ZW-072

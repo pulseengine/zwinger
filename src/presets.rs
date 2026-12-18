@@ -31,11 +31,28 @@ pub fn names() -> Vec<&'static str> {
 
 pub use crate::template::{parse_var, placeholders};
 
+/// Variables of the presets that may be left out, and what they are then. Only `--preset` and
+/// `init` fill them in: a template file states every value it is given.
+const DEFAULTS: [(&str, &str); 2] = [("cargo_home", "~/.cargo"), ("rustup_home", "~/.rustup")];
+
+/// `vars`, plus the default of each variable `text` has and `vars` leaves out.
+fn with_defaults(text: &str, vars: &[(String, String)]) -> Vec<(String, String)> {
+    let has = placeholders(text);
+    let mut out = vars.to_vec();
+    for (k, v) in DEFAULTS {
+        if has.contains(k) && !vars.iter().any(|(given, _)| given == k) {
+            out.push((k.to_string(), v.to_string()));
+        }
+    }
+    out
+}
+
 /// Fill every placeholder of preset `name` from `vars` (crate::template's slot rules) and
 /// return the preset's text with the values in it, comments kept. The text is what `init`
 /// writes; it must parse to the same profile as the slot-checked rendering, or it is refused.
 pub fn render(name: &str, vars: &[(String, String)]) -> Result<String, String> {
     let text = get(name)?;
+    let vars = &with_defaults(text, vars);
     let source = format!("preset {name}");
     let checked = crate::template::render(&source, text, vars)?;
     let checked =
@@ -57,7 +74,9 @@ pub fn render(name: &str, vars: &[(String, String)]) -> Result<String, String> {
 /// The profile text `run` and `check` confine with for preset `name`: the slot-checked
 /// rendering (crate::template).
 pub fn rendered(name: &str, vars: &[(String, String)]) -> Result<String, String> {
-    crate::template::render(&format!("preset {name}"), get(name)?, vars)
+    let text = get(name)?;
+    let vars = with_defaults(text, vars);
+    crate::template::render(&format!("preset {name}"), text, &vars)
 }
 
 #[cfg(test)]
@@ -83,7 +102,9 @@ mod tests {
         }
         assert_eq!(
             placeholders(get("agent-macos").unwrap()),
-            ["proxy_port", "repo", "state"].map(String::from).into()
+            ["cargo_home", "proxy_port", "repo", "rustup_home", "state"]
+                .map(String::from)
+                .into()
         );
         assert_eq!(
             placeholders(get("github-runner").unwrap()),
@@ -116,6 +137,27 @@ mod tests {
         )
         .unwrap();
         assert!(out.contains("allow_loopback_ports: [3128]"), "{out}");
+        // The toolchain homes default to the usual places and can be named.
+        assert!(out.contains("- \"~/.cargo/bin\""), "{out}");
+        assert!(out.contains("- \"~/.rustup\""), "{out}");
+        let out = render(
+            "agent-macos",
+            &[
+                v("repo", "/Users/me/git/demo"),
+                v("state", "/Users/me/.agent"),
+                v("proxy_port", "3128"),
+                v("cargo_home", "/Volumes/x/.cargo"),
+                v("rustup_home", "/Volumes/x/.rustup"),
+            ],
+        )
+        .unwrap();
+        for p in [".cargo/bin", ".cargo/credentials.toml", ".rustup"] {
+            assert!(out.contains(&format!("- \"/Volumes/x/{p}\"")), "{out}");
+        }
+        assert!(
+            !out.contains("\"~/.cargo") && !out.contains("\"~/.rustup"),
+            "{out}"
+        );
         let out = render("tenant", &[v("binary", "/opt/tenants/a/bin/a")]).unwrap();
         let p = crate::profile::Profile::parse(std::path::Path::new("t.yaml"), &out).unwrap();
         assert_eq!(p.read, [std::path::PathBuf::from("/opt/tenants/a/bin/a")]);

@@ -141,6 +141,12 @@ const DENY_WRITE_OPS: &str = "file-write* network-bind";
 /// executable.
 const NOEXEC_OPS: &str = "process-exec file-map-executable";
 
+/// Whether an access control list on `path` allows anybody anything (`trusted_links`).
+#[cfg(target_os = "macos")]
+pub fn acl_allows(path: &Path) -> bool {
+    enforce::acl_allows(path)
+}
+
 /// Canonicalize the longest existing prefix of `p` and append the rest, so a symlink anywhere
 /// above a not-yet-existing denied path is still seen (as `linux::plan` does).
 fn resolve(p: &Path) -> PathBuf {
@@ -293,6 +299,7 @@ pub fn plan(p: &Profile) -> Result<Plan, String> {
             })
             .collect()
     };
+    let deny_read = denied(&p.deny_read);
     // `list`: directory listings only (REQ-ZW-046). Each entry must be a directory, and no
     // deny_read may lie inside one: a listing there would show what deny_read keeps unreadable.
     let mut no_skips_list = Vec::new();
@@ -305,15 +312,15 @@ pub fn plan(p: &Profile) -> Result<Plan, String> {
                 l.stated.display()
             ));
         }
-        if let Some(d) = p.deny_read.iter().find(|d| {
-            let d = resolve(d);
-            crate::profile::within(&d, &l.resolved) || crate::profile::within(&l.resolved, &d)
+        if let Some(d) = deny_read.iter().find(|d| {
+            crate::profile::within(&d.resolved, &l.resolved)
+                || crate::profile::within(&l.resolved, &d.resolved)
         }) {
             return Err(format!(
                 "list: {} overlaps deny_read {}, whose names a listing would show; list outside \
                  every deny_read tree",
                 l.stated.display(),
-                d.display()
+                d.stated.display()
             ));
         }
     }
@@ -329,16 +336,33 @@ pub fn plan(p: &Profile) -> Result<Plan, String> {
         write,
         list,
         skipped,
-        deny_read: denied(&p.deny_read),
+        deny_read,
         deny_write: denied(&p.deny_write),
         noexec: denied(&p.noexec),
         protect,
         socket_dirs,
     };
-    match grant_inside_deny(&plan).or_else(|| carve_inside_write(&plan)) {
-        Some(e) => Err(e),
-        None => Ok(plan),
+    if let Some(e) = grant_inside_deny(&plan).or_else(|| carve_inside_write(&plan)) {
+        return Err(e);
     }
+    let grants = [&plan.read, &plan.write, &plan.list, &plan.socket_dirs];
+    let grants = grants.into_iter().flatten();
+    let denials = [
+        ("deny_read", &plan.deny_read),
+        ("deny_write", &plan.deny_write),
+        ("noexec", &plan.noexec),
+    ];
+    let denials = denials
+        .into_iter()
+        .flat_map(|(f, ds)| ds.iter().map(move |d| (f, d)));
+    let protects = plan.protect.iter();
+    let protects = protects.map(|r| ("protect", r.stated.as_path(), r.resolved.as_path()));
+    let used = grants
+        .map(|g| (g.field, g.stated.as_path(), g.resolved.as_path()))
+        .chain(denials.map(|(f, d)| (f, d.stated.as_path(), d.resolved.as_path())))
+        .chain(protects);
+    crate::profile::confirm_links(p, used)?;
+    Ok(plan)
 }
 
 /// `s` as an SBPL string literal. A `"`, a `\` or a control character is refused, not escaped.
@@ -789,6 +813,52 @@ mod enforce {
     unsafe extern "C" {
         fn sandbox_init(profile: *const c_char, flags: u64, errorbuf: *mut *mut c_char) -> i32;
         fn sandbox_free_error(errorbuf: *mut c_char);
+        fn acl_get_link_np(path: *const c_char, kind: libc::c_int) -> *mut libc::c_void;
+        fn acl_get_entry(
+            acl: *mut libc::c_void,
+            which: libc::c_int,
+            entry: *mut *mut libc::c_void,
+        ) -> i32;
+        fn acl_get_tag_type(entry: *mut libc::c_void, tag: *mut libc::c_int) -> i32;
+        fn acl_free(acl: *mut libc::c_void) -> i32;
+    }
+
+    /// Whether `path` has an access control list that allows anybody anything. One that cannot
+    /// be read counts as allowing; entries that only deny do not.
+    pub fn acl_allows(path: &std::path::Path) -> bool {
+        use std::os::unix::ffi::OsStrExt;
+        // sys/acl.h: acl_type_t, acl_entry_id_t and acl_tag_t.
+        const ACL_TYPE_EXTENDED: libc::c_int = 0x100;
+        const ACL_FIRST_ENTRY: libc::c_int = 0;
+        const ACL_NEXT_ENTRY: libc::c_int = -1;
+        const ACL_EXTENDED_DENY: libc::c_int = 2;
+        let Ok(c) = CString::new(path.as_os_str().as_bytes()) else {
+            return true;
+        };
+        // SAFETY: c is a live NUL-terminated string; the list returned is freed below.
+        let acl = unsafe { acl_get_link_np(c.as_ptr(), ACL_TYPE_EXTENDED) };
+        if acl.is_null() {
+            // ENOENT: the path has no list (a path that does not exist was refused before).
+            return std::io::Error::last_os_error().raw_os_error() != Some(libc::ENOENT);
+        }
+        let mut allows = false;
+        let mut which = ACL_FIRST_ENTRY;
+        loop {
+            let mut entry = std::ptr::null_mut();
+            // SAFETY: acl is live and entry a valid out pointer. After the last entry it
+            // returns -1.
+            if unsafe { acl_get_entry(acl, which, &raw mut entry) } != 0 {
+                break;
+            }
+            which = ACL_NEXT_ENTRY;
+            let mut tag = 0;
+            // SAFETY: entry belongs to the live list; tag is a valid out pointer.
+            let rc = unsafe { acl_get_tag_type(entry, &raw mut tag) };
+            allows |= rc != 0 || tag != ACL_EXTENDED_DENY;
+        }
+        // SAFETY: acl came from acl_get_link_np and is not used again.
+        unsafe { acl_free(acl) };
+        allows
     }
 
     /// Apply `policy` (SBPL source: flags 0, not a named profile) to this process.
@@ -2325,6 +2395,28 @@ mod tests {
             &mut || false,
         );
         assert_eq!(left, Some(vec![]));
+    }
+
+    // rivet: verifies REQ-ZW-072
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn an_access_control_list_that_allows_is_found_and_one_that_denies_is_not() {
+        let t = tree();
+        let chmod = |args: &[&str]| {
+            let s = std::process::Command::new("/bin/chmod")
+                .args(args)
+                .arg(&t.0)
+                .status();
+            assert!(s.unwrap().success(), "chmod {args:?}");
+        };
+        chmod(&["-N"]);
+        assert!(!acl_allows(&t.0));
+        chmod(&["+a", "everyone deny delete"]);
+        assert!(!acl_allows(&t.0));
+        chmod(&["+a", "everyone allow add_file"]);
+        assert!(acl_allows(&t.0));
+        chmod(&["-N"]);
+        assert!(!acl_allows(&t.0));
     }
 
     // rivet: verifies REQ-ZW-062
