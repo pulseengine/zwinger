@@ -1929,6 +1929,7 @@ fn a_run_with_join_keys_carries_them_and_always_writes_its_end_record() {
     assert_eq!(o.status.code(), Some(2), "{err}");
     assert!(err.contains("unknown key"), "{err}");
     assert!(start.is_none() && end.is_none() && !marker.exists());
+}
 
 /// A process that is killed and reaped when the test ends, root's included.
 struct Root(std::process::Child);
