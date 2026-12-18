@@ -1366,17 +1366,34 @@ mod enforce {
         Some(buf)
     }
 
-    /// Whether `pid` is a zombie: dead, and not yet reaped by its parent.
+    /// Whether `pid` is a zombie: dead, and not yet reaped by its parent. Asked through
+    /// sysctl, which answers for every user's processes: proc_pidinfo refuses another user's,
+    /// and kill(2) succeeds on any zombie, so root's would pass for processes of the session.
     pub fn is_zombie(pid: i32) -> bool {
-        // SAFETY: proc_bsdinfo is plain data, valid when zeroed.
-        let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
-        let size = std::mem::size_of_val(&info) as i32;
-        // SAFETY: proc_pidinfo writes at most size bytes into info. The argument 1 asks for
-        // zombies too.
-        let n = unsafe {
-            libc::proc_pidinfo(pid, libc::PROC_PIDTBSDINFO, 1, (&raw mut info).cast(), size)
+        /// sizeof(struct kinfo_proc), and the offsets of kp_proc.p_stat and kp_proc.p_pid in it
+        /// (sys/sysctl.h, sys/proc.h; the same on arm64 and x86_64).
+        const SIZE: usize = 648;
+        const STAT: usize = 36;
+        const PID: usize = 40;
+        let mut mib = [libc::CTL_KERN, libc::KERN_PROC, libc::KERN_PROC_PID, pid];
+        let mut info = [0u8; SIZE];
+        let mut len = SIZE;
+        // SAFETY: sysctl reads the four integers of mib and writes at most len bytes into info.
+        let rc = unsafe {
+            libc::sysctl(
+                mib.as_mut_ptr(),
+                4,
+                info.as_mut_ptr().cast(),
+                &raw mut len,
+                std::ptr::null_mut(),
+                0,
+            )
         };
-        n == size && info.pbi_status == libc::SZOMB
+        // No such process leaves len 0. The PID read back guards the offsets.
+        rc == 0
+            && len == SIZE
+            && info[PID..PID + 4] == pid.to_ne_bytes()
+            && u32::from(info[STAT]) == libc::SZOMB
     }
 
     /// Mark every inherited descriptor above 2 close-on-exec: Seatbelt checks opens, not
