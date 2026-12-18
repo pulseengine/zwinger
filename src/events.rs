@@ -563,10 +563,14 @@ mod tests {
             std::fs::read_to_string(path).unwrap()
         };
         let mut j = Join::default();
+        j.set("ci_runner=runner-19").unwrap();
         j.set("ci_run_id=123").unwrap();
+        j.set("agent_session_id=s-1").unwrap();
         let v: rivet_yaml::Value = rivet_yaml::from_str(&write(&j)).unwrap();
         // A string of digits stays a string.
+        assert_eq!(v["ci_runner"], "runner-19");
         assert_eq!(v["ci_run_id"], "123");
+        assert_eq!(v["agent_session_id"], "s-1");
         assert_eq!(v["verdict"], "refused");
         let none = write(&Join::default());
         for key in ["ci_runner", "ci_run_id", "agent_session_id"] {
