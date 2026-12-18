@@ -303,16 +303,33 @@ fn only_root_changes(dir: &Path) -> bool {
     dir.ancestors().all(|d| {
         std::fs::symlink_metadata(d)
             .is_ok_and(|m| m.is_dir() && m.uid() == 0 && m.mode() & 0o022 == 0)
+            && !acl_allows(d)
     })
 }
 
-/// The first symlink met while resolving `stated` whose directory is not `trusted`. Links are
-/// expanded one by one, so one behind a trusted link is found too. A path that stops existing
-/// grants nothing and holds no link.
-fn untrusted_link(
-    stated: &Path,
-    trusted: &dyn Fn(&Path) -> bool,
-) -> Result<Option<PathBuf>, String> {
+/// Whether an access control list gives anybody more than the mode bits show. On Linux it
+/// cannot: the group bits hold the list's mask.
+#[cfg(target_os = "macos")]
+fn acl_allows(dir: &Path) -> bool {
+    crate::macos::acl_allows(dir)
+}
+#[cfg(not(target_os = "macos"))]
+fn acl_allows(_: &Path) -> bool {
+    false
+}
+
+/// What resolving a path one component at a time met.
+#[derive(Debug, PartialEq, Eq)]
+enum Walk {
+    /// A symlink in a directory that is not trusted.
+    Untrusted(PathBuf),
+    /// No such link: the path it resolves to, the rest appended where it stops existing.
+    Resolved(PathBuf),
+}
+
+/// Resolve `stated`, stopping at the first symlink whose directory is not `trusted`. Links are
+/// expanded one by one, so one behind a trusted link is found too.
+fn walk_links(stated: &Path, trusted: &dyn Fn(&Path) -> bool) -> Result<Walk, String> {
     use std::path::Component;
     let parts = |p: &Path| -> Vec<std::ffi::OsString> {
         let v = p.components().map(|c| c.as_os_str().to_owned());
@@ -338,7 +355,10 @@ fn untrusted_link(
         let next = at.join(&c);
         let m = match std::fs::symlink_metadata(&next) {
             Ok(m) => m,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                let whole = rest.iter().rev().fold(next, |acc, c| acc.join(c));
+                return Ok(Walk::Resolved(normalize(&whole)));
+            }
             Err(e) => return Err(format!("{}: {e}; refusing", next.display())),
         };
         if !m.file_type().is_symlink() {
@@ -346,7 +366,7 @@ fn untrusted_link(
             continue;
         }
         if !trusted(&at) {
-            return Ok(Some(next));
+            return Ok(Walk::Untrusted(next));
         }
         hops += 1;
         if hops > 40 {
@@ -356,7 +376,53 @@ fn untrusted_link(
             std::fs::read_link(&next).map_err(|e| format!("{}: {e}; refusing", next.display()))?;
         rest.extend(parts(&target));
     }
-    Ok(None)
+    Ok(Walk::Resolved(normalize(&at)))
+}
+
+fn untrusted(field: &str, stated: &Path, link: &Path) -> String {
+    format!(
+        "{field}: {} goes through the symlink {}, which somebody other than root could have \
+         made; trusted_links refuses it (on by default for a profile owned by root); name the \
+         target instead",
+        stated.display(),
+        link.display()
+    )
+}
+
+/// With `trusted_links`, walk each path of a finished plan again and refuse unless the walk
+/// ends at the very path the plan uses (REQ-ZW-072). The plan resolved its paths before or
+/// after the walk that refuses untrusted links, so on its own that walk would miss a link
+/// swapped in between. Both planners call this last.
+pub fn confirm_links<'a>(
+    p: &Profile,
+    used: impl Iterator<Item = (&'static str, &'a Path, &'a Path)>,
+) -> Result<(), String> {
+    if p.trusted_links != Some(true) {
+        return Ok(());
+    }
+    confirm_links_with(used, &only_root_changes)
+}
+
+fn confirm_links_with<'a>(
+    used: impl Iterator<Item = (&'static str, &'a Path, &'a Path)>,
+    trusted: &dyn Fn(&Path) -> bool,
+) -> Result<(), String> {
+    for (field, stated, resolved) in used {
+        match walk_links(stated, trusted).map_err(|e| format!("{field}: {e}"))? {
+            Walk::Untrusted(link) => return Err(untrusted(field, stated, &link)),
+            Walk::Resolved(r) if r != resolved => {
+                return Err(format!(
+                    "{field}: {} resolved to {} and then to {}; it changed while zwinger \
+                     checked it, or is spelled differently on disk; refusing",
+                    stated.display(),
+                    resolved.display(),
+                    r.display()
+                ));
+            }
+            Walk::Resolved(_) => {}
+        }
+    }
+    Ok(())
 }
 
 /// With `trusted_links`, refuse every stated path that goes through a link somebody other than
@@ -367,16 +433,10 @@ fn refuse_untrusted_links(p: &Profile, trusted: &dyn Fn(&Path) -> bool) -> Resul
     }
     for (field, paths) in p.path_fields() {
         for stated in paths {
-            if let Some(link) =
-                untrusted_link(stated, trusted).map_err(|e| format!("{field}: {e}"))?
+            if let Walk::Untrusted(link) =
+                walk_links(stated, trusted).map_err(|e| format!("{field}: {e}"))?
             {
-                return Err(format!(
-                    "{field}: {} goes through the symlink {}, which somebody other than root \
-                     could have made; trusted_links refuses it (on by default for a profile \
-                     owned by root); name the target instead",
-                    stated.display(),
-                    link.display()
-                ));
+                return Err(untrusted(field, stated, &link));
             }
         }
     }
@@ -1445,7 +1505,32 @@ network:
         // Stands in for root's directories, which a test cannot make.
         let sys = root.join("sys");
         let trusted = |d: &Path| within(d, &sys);
-        let found = |p: &str| untrusted_link(&root.join(p), &trusted);
+        let walk = |p: &str| walk_links(&root.join(p), &trusted);
+        let found = |p: &str| {
+            walk(p).map(|w| match w {
+                Walk::Untrusted(l) => Some(l),
+                Walk::Resolved(_) => None,
+            })
+        };
+        let resolved = |p: &str| Ok(Walk::Resolved(root.join(p)));
+        assert_eq!(walk("sys/ok/sub"), resolved("mine/repo/sub"));
+        assert_eq!(walk("sys/rel/absent/x"), resolved("mine/repo/absent/x"));
+        // The path a plan uses must be the one the walk ends at.
+        let confirm = |stated: &str, used: &str| {
+            let (stated, used) = (root.join(stated), root.join(used));
+            confirm_links_with(
+                [("write", stated.as_path(), used.as_path())].into_iter(),
+                &trusted,
+            )
+        };
+        assert!(confirm("sys/ok", "mine/repo").is_ok());
+        assert!(confirm("mine/repo", "mine/repo").is_ok());
+        // Resolved through a link that was gone again when the first walk looked.
+        let e = confirm("mine/repo", "other").unwrap_err();
+        assert!(e.contains("changed while zwinger checked it"), "{e}");
+        // The link is back.
+        let e = confirm("mine/swapped", "other").unwrap_err();
+        assert!(e.contains("somebody other than root"), "{e}");
         assert_eq!(found("mine/repo/sub"), Ok(None));
         assert_eq!(found("sys/ok/sub"), Ok(None));
         assert_eq!(found("sys/rel/sub"), Ok(None));

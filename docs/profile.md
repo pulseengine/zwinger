@@ -128,7 +128,9 @@ On Linux a profile with `allow_loopback_ports` is refused (exit 78): Landlock fi
 
 Every run resolves the profile's paths again. zwinger always refuses a path that goes through a symlink inside one of the session's own write trees. `trusted_links: true` goes further: it refuses a path through any symlink that somebody other than root could have made, that is, one whose directory, or a directory above it, is not owned by root or is writable by group or others. Links such as `/tmp` and `/etc` on macOS or `/bin` on Linux are root's and are followed.
 
-It is on by default when root owns the profile file, and off otherwise. A root-owned profile that names, say, a home directory through a user's link is refused (exit 78) with the link named: state the target, or set `trusted_links: false`.
+An access control list that allows anything counts as writable too. The paths are checked once more when the plan is complete, against the paths the sandbox will use, so state each path with the upper and lower case it has on disk.
+
+It is on by default when root owns the profile file, and off otherwise. A root-owned profile that names, say, a home directory through a user's link is refused (exit 78) with the link named: state the target, or set `trusted_links: false`. The agent presets take `cargo_home` and `rustup_home` for toolchains that live elsewhere.
 
 ## What the session receives
 
