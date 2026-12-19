@@ -1,0 +1,103 @@
+# Every mutant, on main: each night, and for the commit of a release. A pull request runs only the
+# mutants on its changed lines (ci.yml), so this is what sees a weakened test or a changed workflow.
+# release.yml refuses a tag whose commit has no green run of this workflow.
+name: Mutants (full)
+
+on:
+  schedule:
+    - cron: "11 1 * * *"
+  push:
+    branches: [main]
+    # A release changes the version here, so its commit gets a run without a step by hand.
+    paths: ["Cargo.toml"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: mutants-full-${{ github.sha }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  RUSTFLAGS: -D warnings
+  RUST_TOOLCHAIN: 1.99.1
+  CARGO_MUTANTS_VERSION: 27.0.0
+
+jobs:
+  full:
+    name: cargo mutants (all)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable branch; toolchain pinned below
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: mutants
+
+      - name: Cache cargo-mutants binary
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/cargo-mutants
+          key: cargo-mutants-${{ runner.os }}-${{ runner.arch }}-${{ env.CARGO_MUTANTS_VERSION }}
+
+      - name: Install cargo-mutants (pinned, job-scoped)
+        env:
+          RUSTFLAGS: ""
+        run: |
+          ROOT="$RUNNER_TEMP/cargo-mutants"
+          if [ ! -x "$ROOT/bin/cargo-mutants" ]; then
+            cargo install --locked --root "$ROOT" cargo-mutants --version "$CARGO_MUTANTS_VERSION"
+          fi
+          v="$("$ROOT/bin/cargo-mutants" mutants --version)"
+          echo "$v"
+          [[ "$v" == "cargo-mutants $CARGO_MUTANTS_VERSION" ]]
+          echo "$ROOT/bin" >> "$GITHUB_PATH"
+
+      # As in the Linux confinement job: lifted on the throwaway VM, so the protect: and
+      # network.allow tests run their checks in the baseline and against every mutant.
+      - name: Allow unprivileged user namespaces
+        run: |
+          if [ -e /proc/sys/kernel/apparmor_restrict_unprivileged_userns ]; then
+            sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          fi
+          unshare --user --map-root-user --mount true && echo "user and mount namespaces: available"
+
+      # Fails on any missed or timed-out mutant; a run that tests nothing is also a failure. The
+      # limit in the step makes a slow run fail; the job's own limit would cancel it.
+      - name: Mutate
+        env:
+          ZWINGER_REQUIRE_USERNS: "1"
+        run: |
+          set -o pipefail
+          timeout 150m cargo mutants --no-shuffle -j 2 -f src/profile.rs -f src/linux.rs -f src/events.rs -f src/macos.rs | tee mutants.log
+          grep -Eq '^[1-9][0-9]* mutants tested' mutants.log
+
+      - name: Upload mutants report
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: mutants-out
+          path: mutants.out
+          if-no-files-found: ignore
+
+  # A cancelled run is not a verdict and is not reported as red, so this job turns it into a
+  # failure.
+  verdict:
+    name: The full run ended green
+    needs: full
+    if: always()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - env:
+          RESULT: ${{ needs.full.result }}
+        run: |
+          echo "full run: $RESULT"
+          test "$RESULT" = success

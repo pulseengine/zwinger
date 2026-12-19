@@ -287,50 +287,36 @@ jobs:
 
   mutants:
     # The profile parser, the Linux planner (refusals, ABI decisions, seccomp program) and the
-    # macOS planner and Seatbelt policy generator with zero missed mutants.
+    # macOS planner and Seatbelt policy generator with zero missed mutants, on the lines the
+    # pull request changes. mutants-full.yml runs all of them each night and for a release; it is
+    # what sees a pull request that only weakens a test.
     # Exclusions and their reasons are in .cargo/mutants.toml.
     # Hosted runner: mutated code runs on a throwaway VM, not on the shared host.
     name: cargo mutants (parser + planner)
+    if: github.event_name != 'push'
     runs-on: ubuntu-24.04
     timeout-minutes: 75
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          # The merge commit and both parents, for the next step.
+          # The merge commit and both parents: the change is the first parent to the merge.
           fetch-depth: 2
 
-      # A pull request that changes only documents skips the steps below, and the job still reports
-      # its result. Pushes and the merge queue always run them. The target branch's version of the
-      # script decides, so a change to it is not judged by itself.
-      - name: Can this change affect the result?
-        id: need
-        run: |
-          script="$RUNNER_TEMP/mutants-needed.sh"
-          if git show HEAD^1:.github/mutants-needed.sh > "$script"; then
-            bash "$script" | tee -a "$GITHUB_OUTPUT"
-          else
-            echo "needed=true" | tee -a "$GITHUB_OUTPUT"
-          fi
-
       - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable branch; toolchain pinned below
-        if: steps.need.outputs.needed != 'false'
         with:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
 
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        if: steps.need.outputs.needed != 'false'
         with:
           key: mutants
 
       - name: Cache cargo-mutants binary
-        if: steps.need.outputs.needed != 'false'
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ runner.temp }}/cargo-mutants
           key: cargo-mutants-${{ runner.os }}-${{ runner.arch }}-${{ env.CARGO_MUTANTS_VERSION }}
 
       - name: Install cargo-mutants (pinned, job-scoped)
-        if: steps.need.outputs.needed != 'false'
         env:
           RUSTFLAGS: ""
         run: |
@@ -346,25 +332,22 @@ jobs:
       # As in the Linux confinement job: lifted on the throwaway VM, so the protect: and
       # network.allow tests run their checks in the baseline and against every mutant.
       - name: Allow unprivileged user namespaces
-        if: steps.need.outputs.needed != 'false'
         run: |
           if [ -e /proc/sys/kernel/apparmor_restrict_unprivileged_userns ]; then
             sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
           fi
           unshare --user --map-root-user --mount true && echo "user and mount namespaces: available"
 
-      # Fails on any missed or timed-out mutant; a run that tests nothing is also a failure.
-      - name: Mutate
-        if: steps.need.outputs.needed != 'false'
+      - name: The check refuses a planted weak test
+        run: .github/mutants-changed-control.sh
+
+      - name: Mutate the changed lines
         env:
           ZWINGER_REQUIRE_USERNS: "1"
-        run: |
-          set -o pipefail
-          cargo mutants --no-shuffle -j 2 -f src/profile.rs -f src/linux.rs -f src/events.rs -f src/macos.rs | tee mutants.log
-          grep -Eq '^[1-9][0-9]* mutants tested' mutants.log
+        run: .github/mutants-changed.sh HEAD^1 HEAD src/profile.rs src/linux.rs src/events.rs src/macos.rs
 
       - name: Upload mutants report
-        if: always() && steps.need.outputs.needed != 'false'
+        if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: mutants-out

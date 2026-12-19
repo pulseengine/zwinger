@@ -55,6 +55,9 @@ jobs:
     name: Tag matches Cargo.toml version
     runs-on: ubuntu-24.04
     timeout-minutes: 10
+    permissions:
+      contents: read
+      actions: read
     outputs:
       version: ${{ steps.compare.outputs.version }}
     steps:
@@ -75,6 +78,15 @@ jobs:
           echo "tag $VERSION, Cargo.toml $CARGO"
           test "$VERSION" = "v$CARGO"
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+      - name: This commit has a green full mutants run
+        if: github.event_name != 'pull_request'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          n="$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/mutants-full.yml/runs?head_sha=$GITHUB_SHA&branch=main&status=success" -q .total_count)"
+          echo "green full mutants runs of $GITHUB_SHA on main: $n"
+          test "$n" -ge 1
 
   # Static musl binaries for Linux: a launcher with no dynamic loader runs on any glibc or musl
   # host, CI runners and the Raspberry Pi alike. Both are built natively, so each smoke test executes its own tarball.
