@@ -24,8 +24,8 @@ env:
   CARGO_TERM_COLOR: always
   RUSTFLAGS: -D warnings
   RUST_TOOLCHAIN: 1.99.1
-  # rivet v0.41.1, the rivet in the varve layer pinned by varve.toml (2026.11.10).
-  RIVET_REV: 29ca43828c8060af135fcd47ecff4c48662d1567
+  # rivet v0.43.3, the release Cargo.toml takes rivet-yaml from.
+  RIVET_REV: 3422f42e8461b17ec08dcfb6be215535cc9ede38
   # spar v0.49.0, the spar in the same varve layer.
   SPAR_REV: da271e963955c97eae59dc1884a3ffb34142da39
   CARGO_MUTANTS_VERSION: 27.0.0
@@ -52,9 +52,11 @@ jobs:
           # may come from a fork. Routing is not a security boundary; the org's runner-group
           # policy and fork-PR approval are.
           - name: self-hosted x64
+            skips: self-hosted-x64
             runs-on: ${{ (github.event_name == 'push' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository)) && '["self-hosted","linux","x64","rust-cpu"]' || '"ubuntu-24.04"' }}
           # aarch64: the seccomp syscall table zwinger ships for the Raspberry Pi target.
           - name: hosted aarch64
+            skips: hosted-aarch64
             runs-on: '"ubuntu-24.04-arm"'
             # A throwaway VM: unprivileged user namespaces are allowed here, so protect:
             # (REQ-ZW-039) is enforced, and its tests must run their checks, not skip.
@@ -103,15 +105,11 @@ jobs:
         run: rm -rf target/tmp/skipped && cargo test --locked --no-fail-fast
 
       # A test that cannot run its checks on this kernel records why (tests/linux.rs skipped());
-      # each record becomes a notice and a summary line, so a skip is not read as a pass.
+      # each record becomes a notice and a summary line, so a skip is not read as a pass. A skip
+      # that the machine's list does not name fails the job.
       - name: Skipped tests
         if: always()
-        run: |
-          shopt -s nullglob
-          for f in target/tmp/skipped/*; do
-            echo "::notice title=Test skipped on this kernel::$(cat "$f")"
-            echo "- skipped: $(cat "$f")" >> "$GITHUB_STEP_SUMMARY"
-          done
+        run: .github/check-skips.sh target/tmp/skipped ".github/skips/${{ matrix.skips }}.txt"
 
       - name: Confine a process and show the refusals
         run: |
@@ -156,7 +154,7 @@ jobs:
       - name: Session-cgroup tests
         env:
           ZWINGER_REQUIRE_CGROUP: "1"
-        run: cargo test --locked --no-fail-fast --test linux -- a_session_over_its_memory a_session_cannot_start_more_processes
+        run: cargo test --locked --no-fail-fast --test linux -- a_session_over_its_memory a_session_cannot_start_more_processes a_frozen_session_cgroup
 
   rivet:
     name: Rivet traceability
@@ -188,7 +186,7 @@ jobs:
           fi
           v="$("$ROOT/bin/rivet" --version)"
           echo "$v"
-          [[ "$v" == "rivet 0.41.1 (${RIVET_REV:0:8}"* ]]
+          [[ "$v" == "rivet 0.43.3 (${RIVET_REV:0:8}"* ]]
           echo "$ROOT/bin" >> "$GITHUB_PATH"
 
       - name: Validate artifacts
@@ -291,27 +289,48 @@ jobs:
     # The profile parser, the Linux planner (refusals, ABI decisions, seccomp program) and the
     # macOS planner and Seatbelt policy generator with zero missed mutants.
     # Exclusions and their reasons are in .cargo/mutants.toml.
+    # Hosted runner: mutated code runs on a throwaway VM, not on the shared host.
     name: cargo mutants (parser + planner)
-    runs-on: ${{ (github.event_name == 'push' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository)) && fromJSON('["self-hosted","linux","x64","rust-cpu"]') || 'ubuntu-24.04' }}
+    runs-on: ubuntu-24.04
     timeout-minutes: 75
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # The merge commit and both parents, for the next step.
+          fetch-depth: 2
+
+      # A pull request that changes only documents skips the steps below, and the job still reports
+      # its result. Pushes and the merge queue always run them. The target branch's version of the
+      # script decides, so a change to it is not judged by itself.
+      - name: Can this change affect the result?
+        id: need
+        run: |
+          script="$RUNNER_TEMP/mutants-needed.sh"
+          if git show HEAD^1:.github/mutants-needed.sh > "$script"; then
+            bash "$script" | tee -a "$GITHUB_OUTPUT"
+          else
+            echo "needed=true" | tee -a "$GITHUB_OUTPUT"
+          fi
 
       - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable branch; toolchain pinned below
+        if: steps.need.outputs.needed != 'false'
         with:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
 
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        if: steps.need.outputs.needed != 'false'
         with:
           key: mutants
 
       - name: Cache cargo-mutants binary
+        if: steps.need.outputs.needed != 'false'
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ runner.temp }}/cargo-mutants
           key: cargo-mutants-${{ runner.os }}-${{ runner.arch }}-${{ env.CARGO_MUTANTS_VERSION }}
 
       - name: Install cargo-mutants (pinned, job-scoped)
+        if: steps.need.outputs.needed != 'false'
         env:
           RUSTFLAGS: ""
         run: |
@@ -324,15 +343,28 @@ jobs:
           [[ "$v" == "cargo-mutants $CARGO_MUTANTS_VERSION" ]]
           echo "$ROOT/bin" >> "$GITHUB_PATH"
 
+      # As in the Linux confinement job: lifted on the throwaway VM, so the protect: and
+      # network.allow tests run their checks in the baseline and against every mutant.
+      - name: Allow unprivileged user namespaces
+        if: steps.need.outputs.needed != 'false'
+        run: |
+          if [ -e /proc/sys/kernel/apparmor_restrict_unprivileged_userns ]; then
+            sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          fi
+          unshare --user --map-root-user --mount true && echo "user and mount namespaces: available"
+
       # Fails on any missed or timed-out mutant; a run that tests nothing is also a failure.
       - name: Mutate
+        if: steps.need.outputs.needed != 'false'
+        env:
+          ZWINGER_REQUIRE_USERNS: "1"
         run: |
           set -o pipefail
           cargo mutants --no-shuffle -j 2 -f src/profile.rs -f src/linux.rs -f src/events.rs -f src/macos.rs | tee mutants.log
           grep -Eq '^[1-9][0-9]* mutants tested' mutants.log
 
       - name: Upload mutants report
-        if: always()
+        if: always() && steps.need.outputs.needed != 'false'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: mutants-out

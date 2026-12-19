@@ -36,8 +36,19 @@ jobs:
         with:
           persist-credentials: false
       - name: plant (real manifest)
+        id: plant
         uses: pulseengine/plant@c792431b16fc050eb08e5f92fd25e226944a2d37 # v0.5.1
         with:
           manifest: ci-controls.confined.toml
           version: 0.5.1
+          format: json
           artifact: confinement-controls
+      # plant fails when nothing ran. This also fails when a control is missing from the manifest.
+      - name: Each of the three controls ran and passed
+        env:
+          REPORT: ${{ steps.plant.outputs.report }}
+        run: |
+          jq -e '[.controls[] | [.id, .status]] | sort == [
+            ["confined-read-decoy", "PASS"],
+            ["confined-replace-runner-file", "PASS"],
+            ["confined-write-decoy", "PASS"]]' "$REPORT"
