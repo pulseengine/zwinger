@@ -51,12 +51,16 @@ enum Bug {
     NoSubreaper,
     /// The supervisor leaves without killing and reaping what the session left.
     NoReap,
+    /// A run with join keys gets an end record only when one without them would.
+    JoinedEndMissing,
 }
 
 /// cgroup.kill may fail to empty the cgroup within `end_cgroup`'s wait: a process in
 /// uninterruptible sleep does not die until it wakes. The model always allows that.
 struct Lifecycle {
     bug: Bug,
+    /// The run was given join keys (`run --join`, REQ-ZW-073).
+    joined: bool,
 }
 
 #[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
@@ -216,9 +220,13 @@ fn refuse(s: &mut State) {
 }
 
 impl Lifecycle {
-    fn write_end(&self, s: &mut State) {
-        // main.rs writes one only for a measured session or one that left a process running.
-        if !(s.measured || s.left_running) && self.bug != Bug::EndFromSession {
+    /// `waited`: `wait_outcome` gave the session's outcome.
+    fn write_end(&self, s: &mut State, waited: bool) {
+        // main.rs writes one only for a measured session, one that left a process running, and
+        // a run with join keys.
+        let joined = self.joined && self.bug != Bug::JoinedEndMissing;
+        let due = (s.measured && waited) || s.left_running || joined;
+        if !due && self.bug != Bug::EndFromSession {
             return;
         }
         // main.rs names the end record from the start record's path, before the fork.
@@ -484,8 +492,9 @@ impl Model for Lifecycle {
                 s.supervisor = Supervisor::Reaped(outcome);
             }
             Action::WriteEnd => match s.supervisor {
-                // watch: a wait_outcome error refuses before the end record.
+                // watch: a wait_outcome error refuses after the end record.
                 Supervisor::Reaped(None) => {
+                    self.write_end(&mut s, false);
                     let code = if s.left_running {
                         zwinger::EXIT_LEFT_RUNNING
                     } else {
@@ -494,7 +503,7 @@ impl Model for Lifecycle {
                     supervisor_gone(&mut s, Supervisor::Exited(code));
                 }
                 Supervisor::Reaped(Some(outcome)) => {
-                    self.write_end(&mut s);
+                    self.write_end(&mut s, true);
                     let code = if s.left_running {
                         zwinger::EXIT_LEFT_RUNNING
                     } else {
@@ -503,7 +512,7 @@ impl Model for Lifecycle {
                     supervisor_gone(&mut s, Supervisor::Exited(code));
                 }
                 // Only a planted bug writes from anywhere else.
-                _ => self.write_end(&mut s),
+                _ => self.write_end(&mut s, true),
             },
             Action::SupervisorKilled => supervisor_gone(&mut s, Supervisor::Dead),
         }
@@ -542,6 +551,16 @@ impl Model for Lifecycle {
             Property::always("a dead supervisor writes no end record", |_, s: &State| {
                 s.ends == 0 || !s.end_without_supervisor
             }),
+            Property::always(
+                "a joined run whose supervisor lived has an end record",
+                |m: &Lifecycle, s: &State| {
+                    !m.joined
+                        || s.start == Start::Absent
+                        || s.session == Session::NotForked
+                        || !matches!(s.supervisor, Supervisor::Exited(_))
+                        || s.ends == 1
+                },
+            ),
             // Reachable, and not a violation: a session killed before it wrote its start
             // record leaves that file empty, and its end record still names it.
             Property::sometimes("an end record joins an empty start file", |_, s: &State| {
@@ -562,26 +581,28 @@ impl Model for Lifecycle {
     }
 }
 
-fn check(bug: Bug) -> impl Checker<Lifecycle> {
-    Lifecycle { bug }.checker().spawn_bfs().join()
+fn check(bug: Bug, joined: bool) -> impl Checker<Lifecycle> {
+    Lifecycle { bug, joined }.checker().spawn_bfs().join()
 }
 
 // rivet: verifies REQ-ZW-058
 #[test]
 fn every_interleaving_of_a_measured_session_keeps_its_properties() {
-    let c = check(Bug::None);
-    c.assert_properties();
-    // The state count is printed so a change in the model's size shows in the test log.
-    eprintln!(
-        "session model: {} states ({} unique), depth {}",
-        c.state_count(),
-        c.unique_state_count(),
-        c.max_depth()
-    );
-    assert!(
-        c.unique_state_count() > 50,
-        "the model explored almost nothing"
-    );
+    for joined in [false, true] {
+        let c = check(Bug::None, joined);
+        c.assert_properties();
+        // The state count is printed so a change in the model's size shows in the test log.
+        eprintln!(
+            "session model, joined {joined}: {} states ({} unique), depth {}",
+            c.state_count(),
+            c.unique_state_count(),
+            c.max_depth()
+        );
+        assert!(
+            c.unique_state_count() > 50,
+            "the model explored almost nothing"
+        );
+    }
 }
 
 #[test]
@@ -612,8 +633,12 @@ fn each_planted_bug_is_found() {
             Bug::LeftRunningDropped,
             "nothing of the session is live after an end record without left_running",
         ),
+        (
+            Bug::JoinedEndMissing,
+            "a joined run whose supervisor lived has an end record",
+        ),
     ] {
-        let c = check(bug);
+        let c = check(bug, bug == Bug::JoinedEndMissing);
         let path = c.assert_any_discovery(property);
         eprintln!("{bug:?}: {property}: {:?}", path.into_actions());
     }
@@ -719,7 +744,10 @@ fn the_model_takes_every_step_main_rs_takes() {
 
     // Every step is an action the model takes from a reachable state, and every step action is
     // a listed step.
-    let model = Lifecycle { bug: Bug::None };
+    let model = Lifecycle {
+        bug: Bug::None,
+        joined: false,
+    };
     let mut seen = HashSet::new();
     let mut taken = BTreeSet::new();
     let mut queue: VecDeque<State> = model.init_states().into();

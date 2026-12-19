@@ -37,7 +37,7 @@
 # configured with --disableupdate and updated by redeploy.
 #
 # UNIX sockets stay confined (the default). Below Landlock ABI 9 that refuses socket(AF_UNIX)
-# with EACCES; from ABI 9 it allows connecting only in the per-session socket directory and
+# and datagram socketpairs with EACCES; from ABI 9 it allows connecting only in the per-session socket directory and
 # unix_socket_dirs. The runner starts without them (its runtime tolerates the refusal), but jobs
 # that need them fail: docker, an ssh-agent, D-Bus, some test harnesses. Adding
 # `unix_sockets: unfiltered` under network allows them, and then a job can connect to any UNIX

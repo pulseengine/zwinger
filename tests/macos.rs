@@ -1847,6 +1847,90 @@ fn a_setuid_program_does_not_run_in_a_session() {
     );
 }
 
+/// A run with `--join` flags `join`; returns its output, its start event and its end record.
+fn joined_run(
+    sc: &Scene,
+    dir: &Path,
+    join: &[&str],
+    script: &str,
+) -> (Output, Option<String>, Option<String>) {
+    let _ = std::fs::remove_dir_all(dir);
+    std::fs::create_dir_all(dir).unwrap();
+    let mut c = Command::new(ZWINGER);
+    c.env("ZWINGER_EVENTS_DIR", s(dir)).arg("run");
+    for j in join {
+        c.args(["--join", j]);
+    }
+    let o = c
+        .arg(&sc.profile)
+        .args(["--", "/bin/sh", "-c", script])
+        .output()
+        .unwrap();
+    let (mut start, mut end) = (None, None);
+    for p in std::fs::read_dir(dir).unwrap().map(|e| e.unwrap().path()) {
+        let name = p.file_name().unwrap().to_str().unwrap().to_string();
+        if name.ends_with("-end.yaml") {
+            end = Some(std::fs::read_to_string(&p).unwrap());
+        } else if name.ends_with(".yaml") {
+            start = Some((name, std::fs::read_to_string(&p).unwrap()));
+        }
+    }
+    if let (Some((name, _)), Some(end)) = (&start, &end) {
+        assert!(
+            end.contains(name.trim_end_matches(".yaml")),
+            "{name}: {end}"
+        );
+    }
+    (o, start.map(|(_, text)| text), end)
+}
+
+// rivet: verifies REQ-ZW-073
+#[test]
+fn a_run_with_join_keys_carries_them_and_always_writes_its_end_record() {
+    const T: &str = "a_run_with_join_keys_carries_them_and_always_writes_its_end_record";
+    let keys = ["ci_runner=rack 2/r-7", "ci_run_id=4711"];
+    // Default signals, one process only, and with a proxy: each ends the session its own way.
+    for extra in [
+        "",
+        "signals: self\n",
+        "network:\n  allow: [\"example.com\"]\n",
+    ] {
+        let sc = Scene::new(extra);
+        let dir = sc.path("o/events");
+        for (script, status, how) in [
+            ("exit 3", 3, "exit_code: 3"),
+            ("kill -9 $$", 137, "signal: 9"),
+        ] {
+            let (o, start, end) = joined_run(&sc, &dir, &keys, script);
+            let err = String::from_utf8_lossy(&o.stderr);
+            assert_eq!(o.status.code(), Some(status), "{extra:?} {err}");
+            let start = start.expect("a start event");
+            assert!(start.contains("rack 2/r-7"), "{start}");
+            assert!(start.contains("4711"), "{start}");
+            assert!(!start.contains("agent_session_id"), "{start}");
+            let end = end.unwrap_or_else(|| panic!("{T}: no end record: {extra:?} {script}"));
+            assert!(end.contains(how), "{extra:?} {end}");
+            assert!(!end.contains("ci_run"), "{end}");
+        }
+    }
+    let sc = Scene::new("");
+    let dir = sc.path("o/events");
+    // Control: without a key the event has none, and an unmeasured run has no end record.
+    let (o, start, end) = joined_run(&sc, &dir, &[], "exit 0");
+    assert_eq!(o.status.code(), Some(0));
+    assert!(!start.expect("a start event").contains("ci_run"));
+    let measured = String::from_utf8_lossy(&o.stderr).contains("session ended");
+    assert_eq!(end.is_some(), measured, "{end:?}");
+    // A bad key is a usage error: nothing runs and no event is written.
+    let marker = sc.path("w/ran");
+    let script = format!("echo x > {}", s(&marker));
+    let (o, start, end) = joined_run(&sc, &dir, &["ci_job_id=1"], &script);
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert_eq!(o.status.code(), Some(2), "{err}");
+    assert!(err.contains("unknown key"), "{err}");
+    assert!(start.is_none() && end.is_none() && !marker.exists());
+}
+
 /// A process that is killed and reaped when the test ends, root's included.
 struct Root(std::process::Child);
 impl Drop for Root {

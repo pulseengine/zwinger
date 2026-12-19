@@ -90,8 +90,8 @@ artifacts:
       socket(AF_UNIX) is allowed only when Landlock confines where it can connect: pathname
       sockets through ResolveUnix (ABI 9) granted on write trees only, abstract sockets and
       signals through scoping (ABI 6). On older kernels socket(AF_UNIX) fails with EACCES;
-      socketpair(2) stays available. ioctl(2) with TIOCSTI or TIOCLINUX fails with EPERM on
-      every fd, because fds 0-2 may be the caller's terminal and pushing input into it would run
+      socketpair(2) stays available for stream and seqpacket pairs and fails with EACCES for a
+      datagram pair. ioctl(2) with TIOCSTI or TIOCLINUX fails with EPERM on every fd, because fds 0-2 may be the caller's terminal and pushing input into it would run
       commands in the unconfined shell after the session exits.
 
   - id: REQ-ZW-007
@@ -274,7 +274,7 @@ artifacts:
       every right of that ABI under the crate's HardRequirement level, never best effort. Where
       an older ABI leaves a channel open that the profile closes, the backend either refuses (ABI
       below 3) or closes the channel with seccomp (all non-UNIX sockets, io_uring, and AF_UNIX
-      below ABI 9). The seccomp program is a classic-BPF filter of at most 20 instructions written out in
+      below ABI 9). The seccomp program is a classic-BPF filter written out in
       src/linux.rs and run through an interpreter in its unit tests on every platform.
     decision: >
       Landlock (landlock crate 0.4.8) for paths and ports; a hand-written seccomp filter for
@@ -516,9 +516,9 @@ artifacts:
       ABI, enforcement() refuses below 3, allows network sockets only under mode unfiltered and
       AF_UNIX only when Landlock confines it or the profile opts out, and never requests a
       Landlock right the ABI lacks. Inputs are symbolic over their full range; loop unwinding is
-      bounded at 30 with unwinding assertions on. Eight planted-bug controls (TIOCSTI, TIOCLINUX,
-      x32, io_uring, EPERM to allow, EACCES to allow, the arch check, the AF_UNIX test) must each
-      fail (should_panic). cover! statements show every verdict is reachable. Trusted base:
+      bounded with unwinding assertions on. Planted-bug controls (among them TIOCSTI, TIOCLINUX,
+      x32, io_uring, EPERM to allow, EACCES to allow, the arch check, the AF_UNIX test, the
+      socketpair type and its check) must each fail (should_panic). cover! statements show every verdict is reachable. Trusted base:
       bpf_run (this repository's classic-BPF model; the kernel interpreter is checked by
       tests/linux.rs), the shared syscall constants, and Kani/CBMC. The spec was reviewed against
       REQ-ZW-005/006/009 by a separate reviewer before it was relied on.

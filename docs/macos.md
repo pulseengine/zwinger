@@ -24,7 +24,7 @@ Limits:
 
 - The session can signal the sweeper, since they share a sandbox. The kernel reports every such signal to the supervisor, which kills the command at once. If the sweeper still runs, or was only stopped, it ends the rest of the session as usual. If it was killed, `run` exits 75 ("not listed"), and processes the session left may still run.
 - If the supervisor is itself killed (SIGKILL) between such a signal and its reaction, or while the user has suspended it on a terminal, a session without its sweeper runs on.
-- With `signals: self` the sweeper could signal nothing, so none is started and the command is execed in place. `check` and the start record list "ending processes the session leaves running" as not enforced.
+- With `signals: self` the sweeper could signal nothing, so none is started and the command is execed in place. A run with `--join` still forks, so that a supervisor can write its end record; it ends nothing the session leaves. `check` and the start record list "ending processes the session leaves running" as not enforced.
 - The sweeper cannot signal another user's process. Seatbelt refuses to exec setuid programs, so the session cannot start one (tests/macos.rs).
 - zwinger refuses (exit 78) when the sandboxed process can still signal the supervisor, since a sweeper there would reach the user's other processes.
 

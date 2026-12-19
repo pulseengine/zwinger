@@ -1057,6 +1057,41 @@ artifacts:
       - type: satisfies
         target: REQ-ZW-062
 
+  - id: REQ-ZW-073
+    type: requirement
+    title: "A run's events can be joined to a CI job or an agent session"
+    status: approved
+    release: v0.2.0
+    description: >
+      run --join KEY=VALUE writes ci_runner, ci_run_id or agent_session_id into the start event,
+      of a refused run too. An unknown key, a key given twice or a malformed value is a usage
+      error and nothing runs. Once its session is forked, a run with a join key always writes its
+      end record unless its supervisor is killed. Falsified by a joined run whose supervisor
+      exited and left no end record. Control: a run without keys carries none of them.
+    links:
+      - type: constraint-satisfies
+        target: SC-ZW-9
+
+  - id: DD-ZW-047
+    type: design-decision
+    title: "The caller states the join keys; the end record names only its start event"
+    status: approved
+    release: v0.2.0
+    description: >
+      Agreed with warte on 2026-12-18 (seam zwinger-warte/event-join-keys).
+    decision: >
+      The keys are flags, not environment variables, so an inherited environment cannot label a
+      run by accident. They are labels from the caller and zwinger checks their form only. The
+      supervisor writes the end record of every forked run that has a key, whatever ended the
+      session; on macOS a profile with signals self forks for that record alone.
+    rationale: >
+      warte joins a finished CI job to a service runner's record by runner name and time window,
+      so an end that is sometimes missing would leave the window open. The rule is a property of
+      tests/session_model.rs with a planted bug of its own.
+    links:
+      - type: satisfies
+        target: REQ-ZW-073
+
   - id: REQ-ZW-072
     type: requirement
     title: "A profile can refuse every path through a link that is not root's"

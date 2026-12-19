@@ -3,7 +3,7 @@ use std::process::ExitCode;
 use zwinger::events::{self, Event};
 use zwinger::{EXIT_REFUSED, profile::Profile};
 
-const USAGE: &str = "usage: zwinger init --preset NAME [--var KEY=VALUE]... [--output FILE]\n       zwinger init --list\n       zwinger check (PROFILE | --preset NAME) [--var KEY=VALUE]... [--require read:PATH|write:PATH]... [--format text|json]\n       zwinger explain PROFILE PATH|tcp:PORT|udp:PORT\n       zwinger run (PROFILE | --preset NAME) [--var KEY=VALUE]... -- COMMAND [ARG...]\n       zwinger proxy --listen 127.0.0.1:PORT --allow HOST [--allow HOST]... [--log FILE]";
+const USAGE: &str = "usage: zwinger init --preset NAME [--var KEY=VALUE]... [--output FILE]\n       zwinger init --list\n       zwinger check (PROFILE | --preset NAME) [--var KEY=VALUE]... [--require read:PATH|write:PATH]... [--format text|json]\n       zwinger explain PROFILE PATH|tcp:PORT|udp:PORT\n       zwinger run (PROFILE | --preset NAME) [--var KEY=VALUE]... -- COMMAND [ARG...]\n         run also takes [--join ci_runner=NAME|ci_run_id=ID|agent_session_id=ID]... before --\n       zwinger proxy --listen 127.0.0.1:PORT --allow HOST [--allow HOST]... [--log FILE]";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -31,10 +31,14 @@ fn main() -> ExitCode {
             Ok(a) => {
                 let path = a.source.path();
                 match zwinger::inputs::open(&a.source.0, &a.vars) {
-                    Ok(o) => run(&o, path, &a.command[0], &a.command[1..]),
+                    Ok(o) => run(&o, path, &a.join, &a.command[0], &a.command[1..]),
                     Err(e) => {
                         let sha = events::sha256_file(path);
-                        events::end(events::begin(&[]), &Event::refused(None, sha, "profile"));
+                        let mut pending = events::begin(&[]);
+                        if let Some(pe) = &mut pending {
+                            pe.set_join(&a.join);
+                        }
+                        events::end(pending, &Event::refused(None, sha, "profile"));
                         refuse(&e)
                     }
                 }
@@ -63,7 +67,13 @@ fn main() -> ExitCode {
 }
 
 #[cfg(target_os = "linux")]
-fn run(opened: &zwinger::inputs::Opened, path: &Path, cmd: &str, args: &[String]) -> ExitCode {
+fn run(
+    opened: &zwinger::inputs::Opened,
+    path: &Path,
+    join: &events::Join,
+    cmd: &str,
+    args: &[String],
+) -> ExitCode {
     let p = &opened.profile;
     use std::os::unix::process::CommandExt;
     use zwinger::profile::NetworkMode;
@@ -75,6 +85,9 @@ fn run(opened: &zwinger::inputs::Opened, path: &Path, cmd: &str, args: &[String]
         .filter_map(|(_, w)| w.canonicalize().ok())
         .collect();
     let mut pending = events::begin(&grants);
+    if let Some(pe) = &mut pending {
+        pe.set_join(join);
+    }
     let sha = Some(opened.sha256.clone());
     // The profile and this executable are what the next run trusts: refuse them inside a
     // write grant (REQ-ZW-024).
@@ -156,7 +169,9 @@ fn run(opened: &zwinger::inputs::Opened, path: &Path, cmd: &str, args: &[String]
                 return refuse(&e);
             }
             Ok((c, zwinger::linux::Forked::Supervisor { child, bridge })) => {
-                return supervise(&p.name, child, bridge, c.1, c.0);
+                let end = pending.as_ref().and_then(|pe| events::end_path(pe.path()));
+                let end = end.filter(|_| join.any());
+                return supervise(&p.name, child, bridge, c.1, c.0, end);
             }
             Ok((_, zwinger::linux::Forked::Session(b))) => bridge = Some(b),
         }
@@ -193,7 +208,9 @@ fn run(opened: &zwinger::inputs::Opened, path: &Path, cmd: &str, args: &[String]
                 return refuse(&e);
             }
             // The session writes the start record; this process writes the end record.
-            Ok(Some(child)) => return watch(&p.name, child, cgroup.as_deref(), end, started),
+            Ok(Some(child)) => {
+                return watch(&p.name, child, cgroup.as_deref(), end, join.any(), started);
+            }
             Ok(None) => {
                 if let Some(cg) = &cgroup
                     && let Err(e) = zwinger::linux::join_cgroup(cg)
@@ -295,6 +312,7 @@ fn watch(
     child: i32,
     cgroup: Option<&Path>,
     end: Option<std::path::PathBuf>,
+    joined: bool,
     started: std::time::Instant,
 ) -> ExitCode {
     zwinger::linux::ignore_terminal_signals();
@@ -335,27 +353,16 @@ fn watch(
             }
         );
     }
-    let outcome = match outcome {
-        Ok(o) => o,
-        Err(e) if stats.left_running => {
-            eprintln!("zwinger: {e}");
-            return ExitCode::from(zwinger::EXIT_LEFT_RUNNING as u8);
-        }
-        Err(e) => return refuse(&e),
-    };
-    // The end record is for a measured session, and for any session that left a process
-    // running; an ordinary unmeasured run keeps its single start record.
-    if let Some(path) = end.filter(|_| cgroup.is_some() || stats.left_running)
+    // The end record is for a measured session, one that left a process running, and one with
+    // join keys; an ordinary unmeasured run keeps its single start record.
+    let measured = cgroup.is_some() && outcome.is_ok();
+    if let Some(path) = end.filter(|_| measured || stats.left_running || joined)
         && let Some(start) = path
             .file_name()
             .and_then(|n| n.to_str())
             .and_then(|n| n.strip_suffix("-end.yaml"))
     {
-        use zwinger::linux::Outcome;
-        let (exit_code, signal) = match outcome {
-            Outcome::Exited(c) => (Some(c), None),
-            Outcome::Signalled(s) => (None, Some(s)),
-        };
+        let (exit_code, signal) = exit_or_signal(&outcome);
         events::write_end(
             &path,
             &events::SessionEnd {
@@ -374,6 +381,14 @@ fn watch(
             },
         );
     }
+    let outcome = match outcome {
+        Ok(o) => o,
+        Err(e) if stats.left_running => {
+            eprintln!("zwinger: {e}");
+            return ExitCode::from(zwinger::EXIT_LEFT_RUNNING as u8);
+        }
+        Err(e) => return refuse(&e),
+    };
     if stats.left_running {
         return ExitCode::from(zwinger::EXIT_LEFT_RUNNING as u8);
     }
@@ -394,21 +409,24 @@ fn supervise(
     bridge: std::os::unix::net::UnixStream,
     policy: zwinger::proxy::Policy,
     log: (std::fs::File, std::path::PathBuf),
+    end: Option<std::path::PathBuf>,
 ) -> ExitCode {
-    use zwinger::linux::{kill_session, wait_session};
+    use zwinger::linux::{kill_session, wait_outcome};
+    let started = std::time::Instant::now();
     zwinger::linux::ignore_terminal_signals();
     zwinger::linux::forward_termination(child);
     // End the session before it execs: it reads EOF on the bridge and refuses; SIGKILL too.
     let stop = |bridge: &std::os::unix::net::UnixStream| {
         let _ = bridge.shutdown(std::net::Shutdown::Both);
         kill_session(child);
-        wait_session(child);
-        let _ = zwinger::linux::reap_orphans();
+        let outcome = wait_outcome(child);
+        let left = zwinger::linux::reap_orphans();
+        joined_end(end.as_deref(), name, &outcome, left, started);
     };
     let listener = match zwinger::linux::receive_listener(&bridge) {
         Ok(Some(l)) => l,
         // The session refused before it listened, and said why.
-        Ok(None) => return ended(name, wait_session(child)),
+        Ok(None) => return ended(name, &wait_outcome(child), end.as_deref(), started),
         Err(e) => {
             stop(&bridge);
             return refuse(&e);
@@ -433,18 +451,59 @@ fn supervise(
         Ok(Some(proxy)) => proxy,
     };
     drop((listener, stop_r, bridge));
-    let code = wait_session(child);
+    let outcome = wait_outcome(child);
     // EOF on the pipe: the proxy flushes its audit log and exits.
     drop(stop_w);
     zwinger::linux::reap_proxy(proxy);
-    ended(name, code)
+    ended(name, &outcome, end.as_deref(), started)
+}
+
+/// How a session ended, as the end record says it: neither when waiting for it failed.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn exit_or_signal(outcome: &Result<zwinger::linux::Outcome, String>) -> (Option<i32>, Option<i32>) {
+    use zwinger::linux::Outcome;
+    match outcome {
+        Ok(Outcome::Exited(c)) => (Some(*c), None),
+        Ok(Outcome::Signalled(s)) => (None, Some(*s)),
+        Err(_) => (None, None),
+    }
+}
+
+/// Write the end record of a session without counters to `end`, if it gets one. A run with join
+/// keys gets one however its session ended (REQ-ZW-073).
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn joined_end(
+    end: Option<&Path>,
+    name: &str,
+    outcome: &Result<zwinger::linux::Outcome, String>,
+    left: Option<Vec<i32>>,
+    started: std::time::Instant,
+) {
+    let Some(path) = end else { return };
+    let (exit_code, signal) = exit_or_signal(outcome);
+    let ended = events::Ended {
+        duration_s: started.elapsed().as_secs(),
+        exit_code,
+        signal,
+        left,
+    };
+    events::write_unmeasured_end(path, name, ended);
 }
 
 /// After the session: end every process it left behind (zwinger#120), and leave with its exit
-/// status, or `EXIT_LEFT_RUNNING` with the PIDs named when one could not be ended.
+/// status, or `EXIT_LEFT_RUNNING` with the PIDs named when one could not be ended. `end` is
+/// where the end record goes, for a run with join keys.
 #[cfg(target_os = "linux")]
-fn ended(name: &str, code: i32) -> ExitCode {
-    if let Some(pids) = zwinger::linux::reap_orphans() {
+fn ended(
+    name: &str,
+    outcome: &Result<zwinger::linux::Outcome, String>,
+    end: Option<&Path>,
+    started: std::time::Instant,
+) -> ExitCode {
+    let left = zwinger::linux::reap_orphans();
+    joined_end(end, name, outcome, left.clone(), started);
+    let code = outcome.as_ref().map_or(zwinger::EXIT_REFUSED, |o| o.code());
+    if let Some(pids) = left {
         let pids: Vec<String> = pids.iter().map(i32::to_string).collect();
         eprintln!(
             "zwinger: {name}: a process of the session could not be ended (pids: {})",
@@ -570,6 +629,7 @@ impl SourceArgs {
 struct RunArgs {
     source: ProfileSource,
     vars: Vec<(String, String)>,
+    join: events::Join,
     command: Vec<String>,
 }
 
@@ -584,8 +644,13 @@ impl RunArgs {
             return Err("run needs a COMMAND after --".into());
         }
         let mut src = SourceArgs::default();
+        let mut join = events::Join::default();
         let mut it = head.iter();
         while let Some(a) = it.next() {
+            if a == "--join" {
+                join.set(it.next().ok_or("--join needs KEY=VALUE")?)?;
+                continue;
+            }
             if !src.take(a, &mut it)? {
                 return Err(format!("run: unknown flag {a}"));
             }
@@ -594,6 +659,7 @@ impl RunArgs {
         Ok(RunArgs {
             source,
             vars,
+            join,
             command: command.to_vec(),
         })
     }
@@ -818,7 +884,13 @@ fn preflight(
 
 /// macOS (Seatbelt prototype): apply the policy, then exec, as on Linux.
 #[cfg(target_os = "macos")]
-fn run(opened: &zwinger::inputs::Opened, path: &Path, cmd: &str, args: &[String]) -> ExitCode {
+fn run(
+    opened: &zwinger::inputs::Opened,
+    path: &Path,
+    join: &events::Join,
+    cmd: &str,
+    args: &[String],
+) -> ExitCode {
     let p = &opened.profile;
     use std::os::unix::process::CommandExt;
     use zwinger::profile::NetworkMode;
@@ -828,6 +900,9 @@ fn run(opened: &zwinger::inputs::Opened, path: &Path, cmd: &str, args: &[String]
         .filter_map(|(_, w)| w.canonicalize().ok())
         .collect();
     let mut pending = events::begin(&grants);
+    if let Some(pe) = &mut pending {
+        pe.set_join(join);
+    }
     let sha = Some(opened.sha256.clone());
     // The profile and this executable are what the next run trusts: refuse them inside a
     // write grant (REQ-ZW-024).
@@ -942,7 +1017,7 @@ fn run(opened: &zwinger::inputs::Opened, path: &Path, cmd: &str, args: &[String]
                     log,
                     ready: w,
                 };
-                return supervise(&p.name, child, proxy, sweeper, end);
+                return supervise(&p.name, child, proxy, sweeper, end, join.any());
             }
             Ok((_, _, listener, port, (r, w), None)) => {
                 // The sweeper must see end-of-file when the supervisor dies.
@@ -963,7 +1038,8 @@ fn run(opened: &zwinger::inputs::Opened, path: &Path, cmd: &str, args: &[String]
                 egress = Some(port);
             }
         }
-    } else if sweeper.is_some() {
+    } else if sweeper.is_some() || join.any() {
+        // With `signals: self` there is no sweeper; a run with join keys forks for its end record.
         match zwinger::macos::fork_supervisor() {
             Err(e) => {
                 events::end(
@@ -977,7 +1053,7 @@ fn run(opened: &zwinger::inputs::Opened, path: &Path, cmd: &str, args: &[String]
                 drop(pending);
                 let started = std::time::Instant::now();
                 let outcome = zwinger::macos::wait_session(child, false, sweeper.as_mut());
-                return finish(&p.name, outcome, sweeper, end, started);
+                return finish(&p.name, outcome, sweeper, end, join.any(), started);
             }
             Ok(None) => drop(sweeper.take()),
         }
@@ -1083,6 +1159,7 @@ fn supervise(
     proxy: Proxy,
     mut sweeper: Option<zwinger::macos::Sweeper>,
     end: Option<std::path::PathBuf>,
+    joined: bool,
 ) -> ExitCode {
     use std::io::Write;
     let begun = std::time::Instant::now();
@@ -1104,7 +1181,14 @@ fn supervise(
     if let Err(e) = started {
         let msg = format!("network.allow: the proxy did not start: {e}");
         eprintln!("zwinger: refused: {msg}");
-        let _ = zwinger::macos::wait_session(child, true, None);
+        let outcome = zwinger::macos::wait_session(child, true, None);
+        joined_end(
+            end.as_deref().filter(|_| joined),
+            name,
+            &outcome,
+            None,
+            begun,
+        );
         return ExitCode::from(zwinger::EXIT_REFUSED as u8);
     }
     eprintln!(
@@ -1112,7 +1196,7 @@ fn supervise(
         path.display()
     );
     let outcome = zwinger::macos::wait_session(child, true, sweeper.as_mut());
-    let code = finish(name, outcome, sweeper, end, begun);
+    let code = finish(name, outcome, sweeper, end, joined, begun);
     if !audit.finish(std::time::Duration::from_secs(2)) {
         eprintln!(
             "zwinger: {name}: the proxy's audit log {} was not flushed at the end",
@@ -1131,15 +1215,20 @@ fn finish(
     outcome: Result<zwinger::linux::Outcome, String>,
     sweeper: Option<zwinger::macos::Sweeper>,
     end: Option<std::path::PathBuf>,
+    joined: bool,
     started: std::time::Instant,
 ) -> ExitCode {
-    use zwinger::linux::Outcome;
     let left = sweeper.and_then(zwinger::macos::Sweeper::sweep);
     if let Err(e) = &outcome {
         eprintln!("zwinger: {name}: {e}");
     }
+    let code = match &outcome {
+        Ok(o) => o.code(),
+        Err(_) => 1,
+    };
+    let end = end.filter(|_| left.is_some() || joined);
+    joined_end(end.as_deref(), name, &outcome, left.clone(), started);
     let Some(left_pids) = left else {
-        let code = outcome.map_or(1, Outcome::code);
         return ExitCode::from(u8::try_from(code).unwrap_or(1));
     };
     let pids: Vec<String> = left_pids.iter().map(i32::to_string).collect();
@@ -1151,35 +1240,6 @@ fn finish(
             pids.join(" ")
         }
     );
-    if let Some(path) = end
-        && let Some(start) = path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .and_then(|n| n.strip_suffix("-end.yaml"))
-    {
-        let (exit_code, signal) = match outcome {
-            Ok(Outcome::Exited(c)) => (Some(c), None),
-            Ok(Outcome::Signalled(s)) => (None, Some(s)),
-            Err(_) => (None, None),
-        };
-        events::write_end(
-            &path,
-            &events::SessionEnd {
-                schema: events::END_SCHEMA,
-                zwinger_version: env!("CARGO_PKG_VERSION"),
-                start: start.to_string(),
-                profile: name.to_string(),
-                duration_s: started.elapsed().as_secs(),
-                exit_code,
-                signal,
-                memory_peak_bytes: None,
-                oom_kills: None,
-                pids_peak: None,
-                left_running: true,
-                left_pids,
-            },
-        );
-    }
     ExitCode::from(zwinger::EXIT_LEFT_RUNNING as u8)
 }
 
