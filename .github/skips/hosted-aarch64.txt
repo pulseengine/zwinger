@@ -1,0 +1,7 @@
+# Tests that may skip on the hosted aarch64 runner (Landlock ABI 8), and why.
+# Its user has a systemd manager; most self-hosted x64 runners run these tests.
+unfiltered_unix_sockets_reach_sockets_outside_the_profile: refused where the user has a systemd manager
+every_unix_pair_works_where_unix_sockets_are_allowed: refused where the user has a systemd manager
+the_runner_profile_decides_unix_sockets_as_its_header_says (opt-in half): refused where the user has a systemd manager
+# Runs on no CI machine yet.
+unix_sockets_connect_only_in_socket_directories: needs Landlock ABI 9

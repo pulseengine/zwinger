@@ -34,7 +34,6 @@ jobs:
     # tests/macos.rs makes zwinger apply its policy with sandbox_init and exec probes that must
     # be refused. sandbox_init cannot be nested, so this cannot run inside another sandbox.
     # Intel while GitHub's hosted Apple silicon pool is short; Seatbelt is the same on both.
-    # Back to macos-15 once the pool recovers.
     name: macOS confinement (seatbelt)
     runs-on: macos-15-intel
     timeout-minutes: 30

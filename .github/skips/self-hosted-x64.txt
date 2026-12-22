@@ -1,0 +1,18 @@
+# Tests that may skip on the self-hosted x64 runners (Linux 6.8, Landlock ABI 4), and why.
+# These hosts refuse unprivileged user namespaces; the hosted aarch64 job runs these tests.
+network_allow_reaches_a_named_host_through_the_proxy_and_nothing_else: needs user namespaces
+no_process_of_a_session_with_network_allow_outlives_run: needs user namespaces
+the_proxy_runs_confined_in_its_own_process_and_the_supervisor_does_not: needs user namespaces
+a_run_with_join_keys_carries_them_and_always_writes_its_end_record: needs user namespaces
+protect_keeps_hooks_and_config_read_only: needs user namespaces
+protect_nested: needs user namespaces
+# Most of these runners have no user systemd manager; the linux-cgroup-x64 job runs these tests.
+a_frozen_session_cgroup_still_empties_so_freezing_cannot_stand_in_for_a_stuck_process: needs a delegated cgroup
+a_session_cannot_start_more_processes_than_its_limit: needs a delegated cgroup
+a_session_over_its_memory_is_ended_and_its_peak_is_recorded: needs a delegated cgroup
+# The runner that has one skips these instead; the others run them.
+unfiltered_unix_sockets_reach_sockets_outside_the_profile: refused where the user has a systemd manager
+every_unix_pair_works_where_unix_sockets_are_allowed: refused where the user has a systemd manager
+the_runner_profile_decides_unix_sockets_as_its_header_says (opt-in half): refused where the user has a systemd manager
+# Runs on no CI machine yet.
+unix_sockets_connect_only_in_socket_directories: needs Landlock ABI 9
