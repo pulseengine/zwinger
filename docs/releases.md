@@ -2,7 +2,7 @@
 
 Tagged releases publish static Linux binaries (`x86_64-unknown-linux-musl`, `aarch64-unknown-linux-musl`), a macOS binary for Apple silicon (`aarch64-apple-darwin`, ad-hoc signed, Seatbelt backend), a CycloneDX SBOM and a docs archive. All of them are listed in `SHA256SUMS.txt`, which is signed with cosign keyless; the archives also carry SLSA build provenance.
 
-On macOS, zwinger is published for Apple silicon only. The binary declares macOS 11.0 as its minimum, and the release job checks that value. Before a release the packaged binary runs on macOS 15; the test suite runs on GitHub's current hosted macOS (`macos-latest`). Older versions are not tested.
+On macOS, zwinger is published for Apple silicon only. The binary declares macOS 11.0 as its minimum, and the release job checks that value. Before a release the packaged binary runs on macOS 15; the test suite runs on macOS 15 on an Intel machine. Older versions are not tested.
 
 To verify a download and pin it by sha256:
 

@@ -365,7 +365,10 @@ jobs:
           export TMPDIR="$HOME/mt"
           mkdir -p "$TMPDIR"
           cargo mutants --no-shuffle -j 2 -f src/profile.rs -f src/linux.rs -f src/events.rs -f src/macos.rs | tee mutants.log
+          # As many tested as found, so a run cut short is not read as a full one.
+          found="$(awk '/^Found [0-9]+ mutants to test/ { print $2 }' mutants.log)"
           grep -Eq '^[1-9][0-9]* mutants tested' mutants.log
+          grep -Eq "^$found mutants tested" mutants.log
 
       - name: Upload mutants report
         if: always() && steps.need.outputs.needed != 'false'

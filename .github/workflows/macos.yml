@@ -33,9 +33,9 @@ jobs:
     # The Seatbelt prototype (src/macos.rs, REQ-ZW-003, DD-ZW-007) on a hosted macOS runner:
     # tests/macos.rs makes zwinger apply its policy with sandbox_init and exec probes that must
     # be refused. sandbox_init cannot be nested, so this cannot run inside another sandbox.
-    # Apple silicon, as the released binary.
+    # Intel while GitHub's hosted Apple silicon pool is short; Seatbelt is the same on both.
     name: macOS confinement (seatbelt)
-    runs-on: macos-latest
+    runs-on: macos-15-intel
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

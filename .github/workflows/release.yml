@@ -169,12 +169,13 @@ jobs:
           path: ${{ env.ARCHIVE }}
           retention-days: 7
 
-  # macOS (Seatbelt backend), built on Apple silicon. The binary links only the system libraries;
-  # smoke-macos runs the packaged binary on macOS 15 for a tag, before it ships.
+  # macOS (Seatbelt backend). Cross-compiled for Apple silicon on an Intel runner while GitHub's
+  # hosted Apple silicon pool is short. The binary links only the system libraries; smoke-macos
+  # runs the packaged binary on Apple silicon with macOS 15 for a tag, before it ships.
   build-macos:
     name: Build aarch64-apple-darwin
     needs: [version-guard]
-    runs-on: macos-latest
+    runs-on: macos-15-intel
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
