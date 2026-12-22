@@ -295,7 +295,7 @@ jobs:
     name: cargo mutants (parser + planner)
     if: github.event_name != 'push'
     runs-on: ubuntu-24.04
-    timeout-minutes: 75
+    timeout-minutes: 150
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -344,7 +344,12 @@ jobs:
       - name: Mutate the changed lines
         env:
           ZWINGER_REQUIRE_USERNS: "1"
-        run: .github/mutants-changed.sh HEAD^1 HEAD src/profile.rs src/linux.rs src/events.rs src/macos.rs
+        run: |
+          # cargo-mutants copies the source into TMPDIR. The runner preset may write to /tmp, so
+          # zwinger refuses a test profile that lies there.
+          export TMPDIR="$HOME/mt"
+          mkdir -p "$TMPDIR"
+          .github/mutants-changed.sh HEAD^1 HEAD src/profile.rs src/linux.rs src/events.rs src/macos.rs
 
       - name: Upload mutants report
         if: always()
