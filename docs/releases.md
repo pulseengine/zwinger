@@ -4,6 +4,8 @@ Tagged releases publish static Linux binaries (`x86_64-unknown-linux-musl`, `aar
 
 On macOS, zwinger is published for Apple silicon only. The binary declares macOS 11.0 as its minimum, and the release job checks that value. Before a release the packaged binary runs on macOS 15; the test suite runs on macOS 15 on an Intel machine. Older versions are not tested.
 
+A tag builds and signs the files and leaves the release as a draft. A maintainer checks the files, completes the text and publishes it.
+
 To verify a download and pin it by sha256:
 
 ```sh
