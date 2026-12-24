@@ -392,6 +392,6 @@ jobs:
           if gh release view "$VERSION" >/dev/null 2>&1; then
             gh release upload "$VERSION" --clobber release-assets/*
           else
-            gh release create "$VERSION" --title "zwinger $VERSION" --generate-notes \
+            gh release create "$VERSION" --draft --title "zwinger $VERSION" --generate-notes \
               release-assets/*
           fi
