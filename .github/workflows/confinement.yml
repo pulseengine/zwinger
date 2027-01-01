@@ -38,7 +38,7 @@ jobs:
       - name: plant (stand-in manifest)
         id: plant
         continue-on-error: true
-        uses: pulseengine/plant@c792431b16fc050eb08e5f92fd25e226944a2d37 # v0.5.1
+        uses: pulseengine/plant@c911a7f8f9856fc6afcd43c079b83ade04d7699d # v0.7.0
         with:
           manifest: ci-controls.confined.stand-in.toml
           version: 0.5.1
